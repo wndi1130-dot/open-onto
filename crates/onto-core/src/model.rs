@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 /// Ledger format version supported by this binary.
-pub const LEDGER_VERSION: u16 = 3;
+pub const LEDGER_VERSION: u16 = 4;
+pub const LEDGER_VERSION_V3: u16 = 3;
 pub const LEDGER_VERSION_V2: u16 = 2;
 pub const LEDGER_VERSION_V1: u16 = 1;
 
@@ -54,6 +55,46 @@ ids!(
     HyperLinkId,
     MeasurementId,
 );
+
+/// Domain-separated SHA-256 of a byte span in one normalized text. Identical copies of a text
+/// share it, whatever their address, observer or prompt. `None` if the digest or span is malformed.
+pub fn span_hash(text_sha256: &str, span: Span) -> Option<String> {
+    if !is_digest(text_sha256) || span.start >= span.end {
+        return None;
+    }
+    let mut bytes = b"onto.span.v1\0".to_vec();
+    for i in (0..64).step_by(2) {
+        bytes.push(u8::from_str_radix(text_sha256.get(i..i + 2)?, 16).ok()?);
+    }
+    bytes.extend(span.start.to_be_bytes());
+    bytes.extend(span.end.to_be_bytes());
+    Some(crate::store::sha256_hex(&bytes))
+}
+
+/// 64 lowercase hex digits.
+pub(crate) fn is_digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Observer lineage of a provider model name: its first run of letters after any vendor path
+/// (`glm-5.4` and `vendor/glm-4` are both `glm`). A declared correlation, not proof that two
+/// lineages are independent.
+pub fn model_family(model: &str) -> String {
+    let name = model.rsplit('/').next().unwrap_or(model);
+    let family: String = name
+        .chars()
+        .skip_while(|c| !c.is_alphabetic())
+        .take_while(|c| c.is_alphabetic())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if family.is_empty() {
+        "unknown".into()
+    } else {
+        family
+    }
+}
 
 /// UTC milliseconds since Unix epoch (`i64` for `rusqlite` compatibility).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -259,12 +300,15 @@ pub enum Event {
     Measurement(Measurement),
     Frame(EpistemicFrame),
     ScaleAnchor(ScaleAnchor),
+    // ── v3.0 관측자 출처 (LEDGER_VERSION = 4, 1종 추가) ──
+    Observations(ObservationBlock),
 }
 
 impl Event {
     pub fn min_version(&self) -> u16 {
         match self {
             Self::Queued { event, .. } => event.min_version(),
+            Self::Observations(_) => 4,
             Self::HyperLink(_) | Self::Measurement(_) | Self::Frame(_) | Self::ScaleAnchor(_) => 3,
             Self::LensSnapshot { lens, .. } => {
                 if lens.lens_schema >= 2 {
@@ -434,6 +478,45 @@ pub struct Measurement {
     pub net_of: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surrogate_of: Option<String>,
+    /// v3.0: denominator stated for this record, kept apart from `net_of` (`None` = not stated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_denominator: Option<String>,
+    /// v3.0: verbatim words the observer pointed at. Graded against the source, never trusted as is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cue: Option<String>,
+    /// v3.0: observer lineage (model family) that produced this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<String>,
+    /// v3.0: `false` when a period was given but its date token is not in the cited quote.
+    /// Records written before v3.0 were never checked and read back as `true`.
+    #[serde(default = "grounded_default", skip_serializing_if = "is_true")]
+    pub period_grounded: bool,
+}
+
+fn grounded_default() -> bool {
+    true
+}
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+impl Measurement {
+    /// Stated denominator, or `None` when it is missing. The v2.0 filler `"unit"` counts as missing.
+    pub fn denominator(&self) -> Option<&str> {
+        let stated = |s: &str| {
+            !matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "" | "-" | "?" | "n/a" | "none" | "null" | "unknown" | "unit"
+            )
+        };
+        if let Some(per) = self.per_denominator.as_deref().filter(|p| stated(p)) {
+            return Some(per);
+        }
+        match &self.kind {
+            QuantityKind::Intensive { per, .. } if stated(per) => Some(per),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -719,6 +802,46 @@ pub struct LlmRun {
     /// 예: `claims=12`, `bad_lines=1`, `verdict=partial`, `flags=numbers_mismatch`.
     #[serde(default)]
     pub detail: BTreeMap<String, String>,
+}
+
+/// Which observer read which span, and which facts of this batch came from it.
+///
+/// It must be the last event of an extraction batch. Indices are zero-based positions in that
+/// batch's `events`, so the facts themselves are not repeated. Only the extraction assembler
+/// writes one: it can be neither proposed nor queued.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationBlock {
+    /// Exact provider model string, equal to the batch actor's id.
+    pub observer_id: String,
+    pub model_family: String,
+    pub spans: Vec<ObservedSpan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedSpan {
+    /// Position of the `LlmRun` that produced these rows.
+    pub run: u32,
+    pub span_hash: String,
+    pub rows: Vec<RowRef>,
+}
+
+/// `(statement, parts)`: the statement's position and those of its measurements, links,
+/// link attributes, hyperlinks and frame, ascending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowRef(pub u32, pub Vec<u32>);
+
+/// Derived index entry for one observed statement. Never stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Observation {
+    pub observer_id: String,
+    pub model_family: String,
+    pub source: SourceId,
+    pub span: Span,
+    pub span_hash: String,
+    pub measurements: Vec<MeasurementId>,
+    pub batch: BatchId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1645,6 +1768,8 @@ pub struct State {
     pub measurements: BTreeMap<MeasurementId, Measurement>,
     pub frames: BTreeMap<StatementId, EpistemicFrame>,
     pub scales: BTreeMap<EntityId, ScaleLevel>,
+    // ── v3.0 관측자 출처 (`Event::Observations`에서 파생) ──
+    pub observations: BTreeMap<StatementId, Observation>,
 }
 
 // ───────────────────────── Auxiliary Shared Results ─────────────────────────

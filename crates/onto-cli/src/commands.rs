@@ -3,7 +3,8 @@ use super::*;
 use onto_core::ports::{Llm, LlmRequest};
 use onto_core::store::sha256_hex;
 use onto_core::{
-    calib, causal, discover, diverge, entail, extract, horizon, lens, motif, scenario, zoom,
+    calib, causal, discover, diverge, entail, extract, horizon, lens, motif, observe, scenario,
+    zoom,
 };
 use onto_llm::OpenAiCompatLlm;
 use serde_json::json;
@@ -131,6 +132,9 @@ pub fn extract_source(
 ) -> Result<Vec<BadLine>, String> {
     let llm = provider(&store.root)?;
     let mut st = store.load_state().map_err(|e| e.to_string())?;
+    let before = st.clone();
+    let family = model_family(llm.model_id());
+    let mut runs = BTreeMap::<StatementId, usize>::new();
     let lens = scope
         .map(|q| lens::for_inquiry(&st, q))
         .unwrap_or_else(|| Lens::builtin(&default_lens(&store.root)));
@@ -198,8 +202,18 @@ pub fn extract_source(
                     run.detail
                         .insert("reasoning_tokens".into(), u.reasoning_tokens.to_string());
                     run.detail.insert("finish_reason".into(), u.finish_reason);
-                    let (events, mut errors) =
+                    let (mut events, mut errors) =
                         extract::parse_window(&r.text, &spans, source, body, &new_id("st"), w);
+                    for e in &mut events {
+                        match e {
+                            Event::Measurement(m) => m.lineage = Some(family.clone()),
+                            // This window's run is the next event to be logged.
+                            Event::Statement(s) if !truncated => {
+                                runs.insert(s.id.clone(), logs.len());
+                            }
+                            _ => {}
+                        }
+                    }
                     if truncated {
                         eprintln!("warning: truncated window {}–{} queued", w.first, w.last);
                         for e in &events {
@@ -309,6 +323,9 @@ pub fn extract_source(
             }
             logs.push(e);
         }
+    }
+    if let Some(block) = observe::assemble(&before, llm.model_id(), &logs, &runs) {
+        logs.push(Event::Observations(block));
     }
     commit(store, by, logs);
     if failed {
@@ -491,7 +508,8 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Value, String> {
                 inquiry: Some(inq.clone()),
                 public: false,
                 obsidian_vault: None,
-                title: Some("open-onto v2.0 Interactive Demo".into()),
+                title: Some("open-onto v3.0 Demo · the four open-onto v2.0 traps".into()),
+                texts: BTreeMap::new(),
             },
         )?;
         export_html::write_html_file(&out_path, &rendered, force || html_is_temp(&out_path))?;
@@ -629,6 +647,7 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Value, String> {
                 "coverage": cov
             });
             if let Some(hp) = html {
+                let texts = conserve::source_texts(&store, &s, sc.as_ref())?;
                 let rendered = export_html::render_state_html(
                     &s,
                     &export_html::ExportOptions {
@@ -636,6 +655,7 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Value, String> {
                         public,
                         obsidian_vault: None,
                         title: None,
+                        texts,
                     },
                 )?;
                 export_html::write_html_file(&hp, &rendered, force)?;
@@ -651,6 +671,7 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Value, String> {
             force,
         } => {
             let sc = scope(inquiry)?;
+            let texts = conserve::source_texts(&store, &s, sc.as_ref())?;
             let rendered = export_html::render_state_html(
                 &s,
                 &export_html::ExportOptions {
@@ -658,6 +679,7 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Value, String> {
                     public,
                     obsidian_vault,
                     title: None,
+                    texts,
                 },
             )?;
             export_html::write_html_file(&html, &rendered, force)?;

@@ -92,7 +92,7 @@ pub struct NumericConflict {
     pub cross_cluster: bool,
 }
 
-fn normalized(s: &str) -> String {
+pub(crate) fn normalized(s: &str) -> String {
     s.trim()
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
@@ -135,12 +135,62 @@ fn period(st: &Statement) -> (i64, i64) {
     )
 }
 
+/// What makes two readings of one metric comparable besides unit and basis: stock/flow/ratio,
+/// items already deducted, and the denominator. An empty string or set means "not stated".
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Definition {
+    pub kind: &'static str,
+    pub net_of: BTreeSet<String>,
+    pub per: String,
+}
+
+impl Definition {
+    pub fn of(m: &Measurement) -> Self {
+        Self {
+            kind: match m.kind {
+                QuantityKind::Stock { .. } => "stock",
+                QuantityKind::Flow { .. } => "flow",
+                QuantityKind::Intensive { .. } => "intensive",
+            },
+            net_of: m
+                .net_of
+                .iter()
+                .map(|n| normalized(n))
+                .filter(|n| !n.is_empty())
+                .collect(),
+            per: m.denominator().map(normalized).unwrap_or_default(),
+        }
+    }
+    /// An untyped statement can only state these through qualifiers; it never states `kind`.
+    fn from_qualifiers(st: &Statement) -> Self {
+        let q = |key: &str| {
+            st.qualifiers
+                .get(key)
+                .map(|v| normalized(v))
+                .filter(|v| !matches!(v.as_str(), "" | "none" | "unknown" | "n a"))
+        };
+        Self {
+            kind: "",
+            net_of: st
+                .qualifiers
+                .get("net_of")
+                .into_iter()
+                .flat_map(|v| v.split(';'))
+                .map(normalized)
+                .filter(|v| !matches!(v.as_str(), "" | "none" | "unknown" | "n a"))
+                .collect(),
+            per: q("per").or_else(|| q("denominator")).unwrap_or_default(),
+        }
+    }
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct MeasureKey {
     entity: EntityId,
     metric: String,
     dim: crate::units::Dim,
     basis: String,
+    definition: Definition,
 }
 struct Observation<'a> {
     st: &'a Statement,
@@ -232,7 +282,7 @@ fn product_input(st: &Statement, m: &crate::units::Measure) -> Option<(EntityId,
     ))
 }
 
-fn within(s: &State, id: &StatementId, scope: Option<&InquiryId>) -> bool {
+pub(crate) fn within(s: &State, id: &StatementId, scope: Option<&InquiryId>) -> bool {
     !inactive(s, id)
         && scope.is_none_or(|q| {
             s.inquiry_statements
@@ -246,6 +296,28 @@ pub fn numeric_conflicts(s: &State, scope: Option<&InquiryId>) -> Vec<NumericCon
     let canonical = crate::state::canonical_entities(s).0;
     let roots = causal::canonical_sources(s);
     let mut grouped = BTreeMap::<MeasureKey, Vec<Observation<'_>>>::new();
+    // Typed records carry the definition of a number. A sentence that repeats the same number
+    // must land in the same bucket, so index them by statement and by comparable quantity.
+    let mut typed_by_statement = BTreeMap::<&StatementId, Vec<&Measurement>>::new();
+    type Comparable = (EntityId, String, units::Dim, String);
+    let mut typed_kinds = BTreeMap::<Comparable, BTreeSet<Definition>>::new();
+    for m in s.measurements.values() {
+        if !within(s, &m.statement, scope) {
+            continue;
+        }
+        typed_by_statement.entry(&m.statement).or_default().push(m);
+        if let Ok(u) = units::parse_unit(&m.unit) {
+            typed_kinds
+                .entry((
+                    canonical.get(&m.entity).unwrap_or(&m.entity).clone(),
+                    normalized(&m.metric),
+                    u.dim,
+                    m.basis.as_deref().map(normalized).unwrap_or_default(),
+                ))
+                .or_default()
+                .insert(Definition::of(m));
+        }
+    }
     let mut associations = BTreeMap::<&StatementId, BTreeSet<(&EntityId, &str)>>::new();
     for l in s.links.values() {
         associations
@@ -339,11 +411,43 @@ pub fn numeric_conflicts(s: &State, scope: Option<&InquiryId>) -> Vec<NumericCon
                     })
                     .map(|sp| sp.raw.as_str());
                 let (lo, hi) = obs_bounds(raw_match, m.value, u.scale);
+                let own = typed_by_statement.get(id).and_then(|list| {
+                    list.iter().find(|t| {
+                        units::parse_unit(&t.unit).is_ok_and(|tu| {
+                            let close = |x: f64| {
+                                (x * tu.scale - value).abs() <= 1e-9 * value.abs().max(1.0)
+                            };
+                            tu.dim == u.dim && (close(t.lo) || close(t.hi))
+                        })
+                    })
+                });
+                let definition = own.map_or_else(
+                    || {
+                        // No typed record for this number: borrow `kind` only when every typed
+                        // record of the same quantity with equal net_of and per agrees on it.
+                        let mut d = Definition::from_qualifiers(st);
+                        let comparable =
+                            (entity.clone(), metric.clone(), u.dim.clone(), basis.clone());
+                        let kinds: BTreeSet<&'static str> = typed_kinds
+                            .get(&comparable)
+                            .into_iter()
+                            .flatten()
+                            .filter(|t| t.net_of == d.net_of && t.per == d.per)
+                            .map(|t| t.kind)
+                            .collect();
+                        if kinds.len() == 1 {
+                            d.kind = kinds.first().copied().unwrap_or_default();
+                        }
+                        d
+                    },
+                    |t| Definition::of(t),
+                );
                 let key = MeasureKey {
                     entity: entity.clone(),
                     metric: metric.clone(),
                     dim: u.dim,
                     basis: basis.clone(),
+                    definition,
                 };
                 let display = format!(
                     "{} {} = {} {}",
@@ -365,7 +469,7 @@ pub fn numeric_conflicts(s: &State, scope: Option<&InquiryId>) -> Vec<NumericCon
     }
     // Also incorporate explicit v2.0 typed `Measurement` records (H3/M3).
     for m in s.measurements.values() {
-        if !within(s, &m.statement, scope) {
+        if !m.period_grounded || !within(s, &m.statement, scope) {
             continue;
         }
         let Some(st) = s.statements.get(&m.statement) else {
@@ -384,6 +488,7 @@ pub fn numeric_conflicts(s: &State, scope: Option<&InquiryId>) -> Vec<NumericCon
             metric: normalized(&m.metric),
             dim: u.dim,
             basis: m.basis.as_deref().map(normalized).unwrap_or_default(),
+            definition: Definition::of(m),
         };
         let display = format!(
             "{} {} = {} ({})",

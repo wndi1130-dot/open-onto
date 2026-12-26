@@ -428,6 +428,214 @@ pub(crate) fn graph(edges: &[causal::Edge]) -> Graph<'_> {
     by_src
 }
 
+/// Two simple paths of at most four links from `origin` to `target` whose signs disagree.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct OpposedPair {
+    pub origin: EntityId,
+    pub target: EntityId,
+    pub positive_path: Vec<StatementId>,
+    pub negative_path: Vec<StatementId>,
+}
+
+/// Up to three representative walk prefixes that end in one `(vertex, sign)` state.
+#[derive(Clone, Copy, Default)]
+struct Prefixes {
+    len: usize,
+    /// Interior vertices before the end vertex, then the arcs walked.
+    rows: [([usize; 2], [usize; 3]); 3],
+}
+impl Prefixes {
+    fn iter(&self) -> impl Iterator<Item = &([usize; 2], [usize; 3])> {
+        self.rows[..self.len].iter()
+    }
+    fn push(&mut self, row: ([usize; 2], [usize; 3])) {
+        if let Some(slot) = self.rows.get_mut(self.len) {
+            *slot = row;
+            self.len += 1;
+        }
+    }
+    /// Two-link prefixes: three distinct middle vertices are enough, because the rest of a
+    /// four-link path rules out at most two of them.
+    fn offer_middle(&mut self, a: usize, arcs: [usize; 3]) {
+        if !self.iter().any(|(v, _)| v[0] == a) {
+            self.push(([a, a], arcs));
+        }
+    }
+    /// Three-link prefixes: one more vertex follows, so a new pair `{a, b}` is useful only if it
+    /// avoids some vertex that every stored pair contains. At most three pairs survive.
+    fn offer_pair(&mut self, pair: [usize; 2], arcs: [usize; 3]) {
+        let useful = self.len == 0
+            || self.rows[0].0.iter().any(|v| {
+                self.rows[..self.len].iter().all(|(p, _)| p.contains(v)) && !pair.contains(v)
+            });
+        if useful {
+            self.push((pair, arcs));
+        }
+    }
+}
+
+/// Every opposed `(origin, target)` pair, exactly as simple-path enumeration would find them.
+///
+/// `dp_pos[v]` and `dp_neg[v]` hold the first witness path of each sign. A plain walk DP would
+/// report false pairs on balancing loops, so each state keeps the few prefixes needed to decide
+/// whether a simple path exists. Work per origin is a constant number of passes over the arcs,
+/// O(|V| * |E|) overall, with no expansion budget and therefore no truncation.
+pub(crate) fn opposed_pairs(graph: &Graph<'_>) -> Vec<OpposedPair> {
+    struct Arc<'a> {
+        to: usize,
+        sign: usize, // 0 = promotes, 1 = inhibits
+        statement: &'a StatementId,
+    }
+    let ids: Vec<&EntityId> = graph
+        .iter()
+        .flat_map(|(from, out)| std::iter::once(*from).chain(out.iter().map(|e| &e.to)))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let at: BTreeMap<&EntityId, usize> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+    let mut arcs: Vec<Arc<'_>> = Vec::new();
+    let mut adjacent: Vec<Vec<usize>> = vec![Vec::new(); ids.len()];
+    for (from, out) in graph {
+        let f = at[from];
+        let mut seen = BTreeSet::new();
+        for e in out {
+            let sign = match e.sign {
+                Some(Polarity::Promotes) => 0,
+                Some(Polarity::Inhibits) => 1,
+                None => continue, // an unsigned link can never witness a sign
+            };
+            let to = at[&e.to];
+            if to != f && seen.insert((to, sign)) {
+                adjacent[f].push(arcs.len());
+                arcs.push(Arc {
+                    to,
+                    sign,
+                    statement: &e.statement,
+                });
+            }
+        }
+    }
+
+    let n = ids.len();
+    let mut found = Vec::new();
+    for origin in 0..n {
+        if adjacent[origin].is_empty() {
+            continue;
+        }
+        let mut dp_pos: Vec<Option<([usize; 4], usize)>> = vec![None; n];
+        let mut dp_neg: Vec<Option<([usize; 4], usize)>> = vec![None; n];
+        let mut open = 2 * (n - 1); // (target, sign) states without a witness
+        let mut record = |v: usize, sign: usize, path: [usize; 4], len: usize| {
+            let slot = if sign == 0 {
+                &mut dp_pos[v]
+            } else {
+                &mut dp_neg[v]
+            };
+            if slot.is_none() {
+                *slot = Some((path, len));
+                open -= 1;
+            }
+            open == 0
+        };
+        // The closure returns `true` once every target has both signs; nothing is left to learn.
+        let search = |record: &mut dyn FnMut(usize, usize, [usize; 4], usize) -> bool| -> bool {
+            for &e1 in &adjacent[origin] {
+                if record(arcs[e1].to, arcs[e1].sign, [e1, 0, 0, 0], 1) {
+                    return true;
+                }
+            }
+            let mut two = vec![[Prefixes::default(); 2]; n];
+            for &e1 in &adjacent[origin] {
+                let a = arcs[e1].to;
+                for &e2 in &adjacent[a] {
+                    let (b, sign) = (arcs[e2].to, arcs[e1].sign ^ arcs[e2].sign);
+                    if b == origin {
+                        continue;
+                    }
+                    two[b][sign].offer_middle(a, [e1, e2, 0]);
+                    if record(b, sign, [e1, e2, 0, 0], 2) {
+                        return true;
+                    }
+                }
+            }
+            // Witnesses first: on a dense graph three links settle every target, and the larger
+            // table of three-link prefixes is never needed.
+            for (b, states) in two.iter().enumerate() {
+                for (s2, prefixes) in states.iter().enumerate() {
+                    if prefixes.len == 0 {
+                        continue;
+                    }
+                    for &e3 in &adjacent[b] {
+                        let Arc { to: c, sign, .. } = arcs[e3];
+                        if c == origin {
+                            continue;
+                        }
+                        if let Some((_, [e1, e2, _])) = prefixes.iter().find(|(v, _)| v[0] != c)
+                            && record(c, s2 ^ sign, [*e1, *e2, e3, 0], 3)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            let mut three = vec![[Prefixes::default(); 2]; n];
+            for (b, states) in two.iter().enumerate() {
+                for (s2, prefixes) in states.iter().enumerate() {
+                    for &e3 in &adjacent[b] {
+                        let Arc { to: c, sign, .. } = arcs[e3];
+                        if c == origin {
+                            continue;
+                        }
+                        for (via, [e1, e2, _]) in prefixes.iter().filter(|(v, _)| v[0] != c) {
+                            three[c][s2 ^ sign].offer_pair([via[0], b], [*e1, *e2, e3]);
+                        }
+                    }
+                }
+            }
+            for (c, states) in three.iter().enumerate() {
+                for (s3, prefixes) in states.iter().enumerate() {
+                    for &e4 in &adjacent[c] {
+                        let (t, sign) = (arcs[e4].to, s3 ^ arcs[e4].sign);
+                        if t == origin {
+                            continue;
+                        }
+                        if let Some((_, [e1, e2, e3])) =
+                            prefixes.iter().find(|(pair, _)| !pair.contains(&t))
+                            && record(t, sign, [*e1, *e2, *e3, e4], 4)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        };
+        search(&mut record);
+        let statements = |(path, len): ([usize; 4], usize)| {
+            path[..len]
+                .iter()
+                .map(|&e| arcs[e].statement.clone())
+                .collect::<Vec<_>>()
+        };
+        for (target, id) in ids.iter().enumerate() {
+            if let (Some(p), Some(q)) = (dp_pos[target], dp_neg[target]) {
+                found.push(OpposedPair {
+                    origin: ids[origin].clone(),
+                    target: (*id).clone(),
+                    positive_path: statements(p),
+                    negative_path: statements(q),
+                });
+            }
+        }
+    }
+    found
+}
+
+/// Opposed causal readings of a vault (see [`OpposedPair`]).
+pub fn opposed(s: &State, scope: Option<&InquiryId>) -> Vec<OpposedPair> {
+    opposed_pairs(&graph(&causal::edges(s, scope)))
+}
+
 pub(crate) fn propagate_graph(
     s: &State,
     graph: &Graph<'_>,

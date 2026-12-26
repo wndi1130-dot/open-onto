@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod commands;
+mod conserve;
 mod export_html;
 mod g3;
 mod mcp;
@@ -166,7 +167,53 @@ enum SimAction {
 }
 
 #[derive(Subcommand)]
+enum TwinsAction {
+    /// Write a manifest of passages and one-token twins with known answers.
+    Generate {
+        /// A .txt/.md/.csv/.tsv file, or a folder of them.
+        path: PathBuf,
+        /// Twins per passage.
+        #[arg(long, default_value_t = 12)]
+        max: usize,
+    },
+    /// Score models by how their replies to twins differ from their own original replies.
+    Eval {
+        manifest: PathBuf,
+        /// JSON lines: {"window_id":…,"model":…,"reply":…}
+        originals: PathBuf,
+        /// JSON lines: {"twin_id":…,"model":…,"reply":…}
+        twins: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
+    /// Account for every number: census, field attribution, decoys, omissions, gauge cycles, holes.
+    Conserve {
+        #[arg(long)]
+        inquiry: Option<String>,
+    },
+    /// Planted one-token changes that measure whether a model reads or repeats. Never writes the ledger.
+    Twins {
+        #[command(subcommand)]
+        action: TwinsAction,
+    },
+    /// Compile the passages and complete disputes an answer to QUERY has to address.
+    Pack {
+        query: String,
+        /// Estimated tokens. At least half stays reserved for retrieval.
+        #[arg(long, default_value_t = 4000)]
+        budget: usize,
+        #[arg(long)]
+        inquiry: Option<String>,
+    },
+    /// Check that a draft returns every value, unit and qualifier of a pack (exit 5 if not).
+    Discharge {
+        draft: PathBuf,
+        /// Output of `onto pack --json`.
+        #[arg(long)]
+        pack: PathBuf,
+    },
     Init {
         path: Option<PathBuf>,
     },
@@ -683,6 +730,10 @@ fn run(dir: &Path, lenses: &Path, json: bool, cmd: Cmd) -> i32 {
         | Cmd::AuditDraft { .. }
         | Cmd::Drill { .. }
         | Cmd::Branches { .. }) => g3::run(dir, json, reading),
+        accounting @ (Cmd::Conserve { .. }
+        | Cmd::Twins { .. }
+        | Cmd::Pack { .. }
+        | Cmd::Discharge { .. }) => conserve::run(dir, json, accounting),
         other => commands::run(dir, other),
     }
 }

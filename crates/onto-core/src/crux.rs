@@ -139,46 +139,43 @@ pub(crate) fn from_findings(
     }
     let edges = causal::edges(s, scope);
     let graph = sim::graph(&edges);
-    for &origin in graph.keys() {
-        if graph[origin].len() < 2 && !graph.contains_key(&graph[origin][0].to) {
-            continue;
-        }
-        for p in sim::propagate_graph(s, &graph, origin, true)
-            .into_iter()
-            .filter(|p| p.crux)
-        {
-            let src = causal::name(s, origin);
-            let title = format!("Opposed paths · {src} → {}", p.name);
-            let reading_a = format!("Increasing {src} raises {}", p.name);
-            let reading_b = format!("Increasing {src} lowers {}", p.name);
-            out.push(CruxCard {
-                id: discover::finding_id("sign_flip", &title),
-                title,
-                reading_a,
-                reading_b,
-                shared_evidence: p.evidence,
-                disputed_factor: format!("Sign of {src} → {}", p.name),
-                distinguishing_observation: format!(
-                    "Measure {} after increasing {src} under matched conditions",
-                    p.name
-                ),
-                diagnosticity: 1.,
-                lexical_contrast: 1.,
-                diagnosticity_basis: "lexical",
-                open_alternative_slot: true,
-            });
-        }
+    for p in sim::opposed_pairs(&graph) {
+        let src = causal::name(s, &p.origin);
+        let target = causal::name(s, &p.target);
+        let title = format!("Opposed paths · {src} → {target}");
+        // One witness path per sign: enough to check the opposition by hand.
+        let mut evidence = p.positive_path;
+        evidence.extend(p.negative_path);
+        evidence.sort_unstable();
+        evidence.dedup();
+        out.push(CruxCard {
+            id: discover::finding_id("sign_flip", &title),
+            title,
+            reading_a: format!("Increasing {src} raises {target}"),
+            reading_b: format!("Increasing {src} lowers {target}"),
+            shared_evidence: evidence,
+            disputed_factor: format!("Sign of {src} → {target}"),
+            distinguishing_observation: format!(
+                "Measure {target} after increasing {src} under matched conditions"
+            ),
+            diagnosticity: 1.,
+            lexical_contrast: 1.,
+            diagnosticity_basis: "lexical",
+            open_alternative_slot: true,
+        });
     }
-    out.sort_by(|a, b| {
-        let dismissed = |id: &FindingId| {
-            s.finding_acks
-                .get(id)
-                .is_some_and(|(_, v, _)| *v == AckStatus::Dismissed)
-        };
-        dismissed(&a.id)
-            .cmp(&dismissed(&b.id))
+    let mut ranked: Vec<(bool, CruxCard)> = out
+        .into_iter()
+        .map(|c| {
+            let ack = s.finding_acks.get(&c.id);
+            (ack.is_some_and(|(_, v, _)| *v == AckStatus::Dismissed), c)
+        })
+        .collect();
+    ranked.sort_by(|(a_dismissed, a), (b_dismissed, b)| {
+        a_dismissed
+            .cmp(b_dismissed)
             .then(b.diagnosticity.total_cmp(&a.diagnosticity))
             .then(a.id.cmp(&b.id))
     });
-    out
+    ranked.into_iter().map(|(_, c)| c).collect()
 }

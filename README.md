@@ -1,22 +1,23 @@
 # `open-onto` (`onto`)
 
-> **Deterministic Rust evidence ledger, higher-dimensional epistemic audit engine, ownership-safe Obsidian wiki, and offline single-file HTML workbench for cross-document analysis.**  
-> Rust 2024 · `#![forbid(unsafe_code)]` · 14 frozen crates · single `14.70 MiB` static binary · zero external services · Apache-2.0.
+> **Deterministic Rust evidence ledger, Active Evidence Conservation engine, ownership-safe Obsidian wiki, and offline single-file HTML workbench for cross-document analysis.**  
+> `v3.0.0` · Rust 2024 · `#![forbid(unsafe_code)]` · 14 frozen crates (0 new dependencies) · single `15.83 MiB` static binary · zero external services · Apache-2.0.
 
-`open-onto` turns scattered filings, research papers, local notes, and competing claims into an **append-only evidence ledger (`ledger/events.jsonl`)**, a **rebuildable CJK/English FTS5 + hypergraph index**, **human-owned Obsidian Markdown pages**, and a **standalone offline HTML workbench** — without hardcoding any single domain's ontology into the core engine.
+`open-onto` turns scattered filings, research papers, technical specs, and competing claims into an **append-only evidence ledger (`ledger/events.jsonl`, Ledger `v4`)**, a **deterministic Active Evidence Conservation audit (`onto conserve`, `onto twins`, `onto pack`, `onto discharge`)**, a **rebuildable CJK/English FTS5 + hypergraph index**, **human-owned Obsidian Markdown pages**, and a **standalone offline HTML workbench** — without hardcoding any single domain's ontology into the core engine.
 
 ---
 
-## What `open-onto` Actually Catches (Deterministically, Before You Decide)
+## What `open-onto v3.0.0` Checks Deterministically (Before You Decide)
 
-Unlike pure prompt templates that summarize smoothly while letting subtle numeric or structural contradictions slip past, `open-onto` runs deterministic Rust audits over normalized measurements, signed causal hypergraphs, and decision intervals:
+Unlike prompt-only pipelines that summarize fluently while letting scale errors, ungrounded dates, silent omissions, or rubber-stamping models slip past, `open-onto` enforces double-entry accounting over text, ratios, causal graphs, and output drafts:
 
-| Failure Mode | Deterministic Engine Check | Concrete Verified Catch |
+| Engine Layer | Deterministic Rust Check | Verified Empirical Behavior |
 |---|---|---|
-| **1,000× Unit & Scale Conflicts** | Quote-bounded `M\|` normalization (`units.rs`, `horizon.rs`), including Korean compound units (`1억 5,000만원`, `3조 2,000억`) | Flags `$815B` vs. `$815M` across sources; rejects partial-literal spoofing (`5%` inside `15%`) and glued unit mismatches (`500ms` vs. `KRW`) |
-| **Accounting Double-Deduction & Draft Drift** | `onto audit-draft` (`view.rs`) checks `net_of` qualifiers, subject-bound numbers, unmarked estimates, and `%`-aware inline arithmetic | Flags drafts that subtract D&A twice from a metric already reported net of D&A, or attribute a number to the wrong entity |
-| **Causal Cycles & Regime Contradictions** | Cellular sheaf / holonomy tension detector (`sheaf.rs`), multi-scale stock-flow checks (`scale.rs`), and signed hypergraph dynamics (`hyper.rs`, `dynamics.rs`) | Surfaces conflicting signed causal loops (e.g., policy-rate vs. credit regimes) and biomarker-vs.-clinical-endpoint leaps (e.g., `APOE4` homozygote risk inversion) |
-| **Premature Decision Convergence** | Interval What-If scoring (`score.rs`, `manifold.rs`) preserving `Unknown` cells as `[0, 1]` intervals with `< 1e-9` Rust/JS parity | Surfaces exact rank-flip thresholds (tornado sensitivity) and blocks declaring a winner while rival intervals overlap |
+| **Text & Period Conservation (`onto conserve`)** | Double-entry numeric census (`Total = Recorded + Residual`), clause-local `cue` target-decoy calibration (`O3`), zero-hardcoding residue rules (`O4`), and `period_grounded` verifier | On a live 56-doc 3-lineage vault (`324.7 ms`): accounts for all `2,306` anchors (`1,276 + 1,030`), catches **`1,167` ungrounded periods**, learns `383` cue rules (`α_doc = 1.19%`), and refuses `NOT OBSERVABLE` fields (`net_of`) instead of guessing |
+| **Gauge Ratio & Stock-Flow Conservation (`conservation.rs`, `scale.rs`)** | Multiplicative log-ratio Bellman-Ford cycle checker (`T2` $\beta_1$), stock-flow bridge & chain tightening (`tarski_tighten`), subgroup `ConvexHull` / `Complement` necessity (`T7`), and SHA-256 pre-committed `N1` holes | Explicit 9-field `M\|` (`per` + `net_of` + `cue`) lifts real denominator fill `4.6% -> 80.5%` (`17.5×`) and ratio `β₁` from `251 -> 506` (`+255`); catches `7` real cross-doc conflicts and `6` cycle-closing holes on 56 docs |
+| **Active Counterfactual Probing (`onto twins`)** | Planted-Mutation Twins (`scale_1000x`, `sign_flip`, `unit_family`, `period_shift`) + identical Placebos in a ledger-isolated module (3 compile-fail doctests) | Discovered the **Stability–Sensitivity Paradox (`Spearman ρ = -1.00`)**: `Qwen 3.8` had the highest repeat Jaccard (`0.654`) yet lowest mutation sensitivity (`67.5%`), while `DeepSeek 1214` had `82.5%` sensitivity (`100%` on `1000×` scale) and lowest repeat Jaccard (`0.414`); exposed universal `period_shift` rubber-stamping (`63.6–64.3%`) |
+| **Output Conservation (`onto pack` + `onto discharge`)** | Submodular `WitnessBundle` packing (reserving `>= 50%` budget for relevance; excludes `AgentText`) + `Compiled = Discharged + Undischarged` gate (exit `5` on open disputes) | Caught `4/4` dropped CoWoS-L yield chain values in a live unseen `therm1` draft before revision while emitting `0` false alarms on all trap-free `CTRL` tasks |
+| **Fast Causal Cycles & Interval Decisions (`crux.rs`, `sim.rs`, `score.rs`)** | 2-bit sign-reachability DP (`parity-verified on 400 random graphs`), cellular sheaf holonomy, and `[0, 1]` interval What-If with `< 1e-9` Rust/JS parity | **`40.2×` faster `crux`** (`3,755.6 -> 93.5 ms` at `N = 5,000`) and **`14.1×` faster `export --html`** (`4,066.4 -> 287.4 ms`) |
 
 ---
 
@@ -24,10 +25,10 @@ Unlike pure prompt templates that summarize smoothly while letting subtle numeri
 
 ```bash
 # Build single static binary (Rust 2024, no unsafe, bundled SQLite FTS5)
-cargo build --release
+cargo build --release --locked
 # Binary: target/release/onto (or target/release/onto.exe on Windows)
 
-# 1. Launch the built-in zero-key teaching workbench (26.8 ms, 49.9 KB standalone HTML)
+# 1. Launch the built-in zero-key teaching workbench (50.8 KB standalone HTML, boteye 7/7 PASS)
 #    Demonstrates 1 double-deduction, 1 numeric conflict, 2 sheaf tensions, and 4 tornado flips
 onto demo --open
 
@@ -35,7 +36,7 @@ onto demo --open
 onto audit ./your-documents --html report.html
 ```
 
-### Full Persistent Vault, Obsidian Wiki & MCP Workflow
+### Full Persistent Vault, Active Evidence Conservation, Obsidian Wiki & MCP Workflow
 
 ```bash
 # Initialize a personal vault (gitignored by default)
@@ -44,76 +45,78 @@ onto --dir .onto-data init
 # Open an inquiry under any of 11 domain-agnostic TOML lenses (or add your own .toml)
 onto --dir .onto-data ask "Which grid-storage expansion thesis survives real financing constraints?" --lens finance
 
-# Ingest local files, web pages (SSRF-hardened), or human notes
-onto --dir .onto-data add ./notes/filing_10k.txt
+# Ingest local files, web pages (SSRF-hardened), or human notes (Ledger v4 records ObservationBlock provenance)
+onto --dir .onto-data add ./notes/filing_10k.txt --inquiry <INQ_ID>
 onto --dir .onto-data note "FY25 operating income already reflects $18.2B D&A." --inquiry <INQ_ID>
 
-# Explore with Personalized PageRank (--ppr) or hypergraph PPR (--ho), then audit a draft
-onto --dir .onto-data search "capex depreciation" --ppr --timing
-onto --dir .onto-data view "capex depreciation" --profile cuboid
+# Run Active Evidence Conservation (text census, gauge β1 cycles, necessary holes, NOT OBSERVABLE refusals)
+onto --dir .onto-data conserve --inquiry <INQ_ID> --json
+
+# Compile a budget-bounded evidence + dispute-bundle packet, then enforce Output Conservation on a draft
+onto --dir .onto-data pack "capex depreciation margin" --budget 4000 --inquiry <INQ_ID> --json > pack.json
+onto --dir .onto-data discharge ./draft.md --pack pack.json --json
 onto --dir .onto-data audit-draft ./draft.md --inquiry <INQ_ID>
 
-# Export a standalone offline HTML workbench (--public strips all private HumanNote/AgentText)
-onto --dir .onto-data export --html workbench.html --public
+# Probe any extraction model's true text reading vs. rubber-stamping (vault-free, ledger-isolated)
+onto twins generate ./passages.jsonl --out manifest.json
+onto twins score --manifest manifest.json --replies replies.jsonl --json
 
-# Compile ownership-safe Obsidian Markdown pages (never overwrites human prose outside auto blocks)
+# Explore with Personalized PageRank (--ppr) or hypergraph PPR (--ho), export offline HTML, sync Obsidian
+onto --dir .onto-data search "capex depreciation" --ppr --timing
+onto --dir .onto-data view "capex depreciation" --profile cuboid
+onto --dir .onto-data export --html workbench.html --public
 onto --dir .onto-data sync
 
 # Run the dual-protocol stdio MCP server for Claude Code, Codex, or Antigravity (g3 = strictly 8 tools)
 onto --dir .onto-data mcp --toolset g3
 ```
 
-Optional BYOK extraction: set `DEEPSEEK_API_KEY` (automatically sends `"thinking": {"type": "disabled"}` with atomic pre-call USD budget reservation) or `OPENAI_API_KEY` when ingesting large unstructured corpora into structured `M|` / `H|` / `F|` ledger events.
+Optional BYOK extraction: set `ONTO_LLM_API_KEY` / `DEEPSEEK_API_KEY` (automatically disables thinking with atomic pre-call USD budget reservation) or `OPENAI_API_KEY` to extract 9-field `M|` / `H|` / `F|` records with `Event::Observations` lineage provenance.
 
 ---
 
-## Verified Clean-Room Benchmarks (`v2.0.0`)
+## Verified Release Engine & Empirical Benchmarks (`v3.0.0`)
 
-### 1. Multi-Domain & 56-Document Cross-Domain Blind Evaluation
-Evaluated across **7 domains** (`econ1`, `econ2`, `econ3`, `geo1`, `eng1`, `bio1`, `strat1`; **56 real primary-source documents**, ~310 KB corpus) under SHA-256-locked anonymization by **two independent frontier judges (Opus 5.6 & Fable 5.2)** with **0 / 414** inter-rater axis disagreements `>= 2`. Full tables and validity disclosures are in [`docs/benchmarks/v20_multidomain_benchmark_report.md`](docs/benchmarks/v20_multidomain_benchmark_report.md).
+### 1. Release Engine Performance, Correctness & Security (`onto 3.0.0`)
+Measured directly on the compiled Windows x86_64 release binary (`opt-level = 3`, LTO, strip) after independent adversarial review by `Fable 5.2` ([`docs/reviews/v30_fable52_code_review.md`](docs/reviews/v30_fable52_code_review.md)).
 
-| Benchmark Suite | Comparison | Win–Tie–Loss | Score Delta (/24) | Trap Recall Delta | Key Notes |
-|---|---|---:|---:|---:|---|
-| **Mode A (7 Single Domains, 28 traps)** | `O_v20` (Small) vs `Z` (Small, 1-pass) | **6–0–1** | **`+1.64`** (`20.86` vs `19.21`) | **`+5.4 pp`** (`91.1%` vs `85.7%`) | Highest Small trap recall; fewer fatal flags (`15` vs `24`) |
-| **Mode A (7 Single Domains, 28 traps)** | `O_v20` (Frontier) vs `Z` (Frontier, 1-pass) | **5–1–1** | **`+0.86`** (`18.57` vs `17.71`) | **`+12.5 pp`** (`91.1%` vs `78.6%`) | **`0` fatal errors across all 7 domains**; `#1` `quant_rigor` (`3.64/4`) |
-| **Mode A (`econ1` + `strat1`)** | `O_v20` (Small) vs `Spearhead v2.1` | **2–0–0** | **`+4.25`** (`21.25` vs `17.00`) | **`+25.0 pp`** (`+50pp` on `econ1`) | Avoids startup-ontology bias on financial filings |
-| **Mode A (`strat1`)** | `O_v20` (Frontier) vs `Spearhead v2.1` | 0–0–1 | `-2.00` (`20.00` vs `22.00`) | `0.0 pp` (both `100%`) | Specialized venture verifier edges Frontier prose on home turf |
-| **Mode B R2 (56-Doc Cross-Domain, 28 traps)** | `O_v20r2_56` (Small, 43% ctx) vs `Z56` (100% ctx) | **3–0–0** | **`+1.67`** (`22.50` vs `20.83`) | **`+8.3 pp`** (`89.2%` vs `80.8%`) | **`+3.50 pts` lift** after Opus 5.6 review fixes; `100%` traps on `X3` |
-| **Mode B R2 (56-Doc Cross-Domain, 28 traps)** | `O_v20r2_56` (Small, 43% ctx) vs `ZRAG` (BM25) | **2–0–1** | **`+0.50`** (`22.50` vs `22.00`) | **`+10.0 pp`** (`89.2%` vs `79.2%`) | Beats pure BM25 RAG on both tiers (`2–1–0` Frontier) |
-| **Mode B R2 (56-Doc Cross-Domain, 28 traps)** | `O_v20r2_56` (Small, 43% ctx) vs `Zplus56` (2×100% ctx) | 0–0–3 | `-1.00` (`22.50` vs `23.50`) | **`+6.7 pp`** (`89.2%` vs `82.5%`) | Higher Small trap recall using **57% less input context** |
+| Verification Gate / Metric | `onto 2.0.0` | `onto 3.0.0` | Change |
+|---|---:|---:|---|
+| `cargo fmt --check` & `cargo clippy --all-targets -- -D warnings` | PASS (0) | **PASS (0)** | Clean |
+| `cargo test --workspace --locked` | `281` passed | **`342` passed + `3` compile-fail doctests** | `+64` tests (`0` failed) |
+| Release binary / `unsafe` / new crates | `14.70 MiB` / `0` / `0` | **`15.83 MiB` / `0` / `0`** (14 frozen) | `+1.13 MiB` |
+| `N = 5,000` `crux` warm p50 (dense cyclic graph) | `3,755.6 ms` | **`93.5 ms`** | **`40.2× faster`** |
+| `N = 5,000` `export --html` warm p50 (`2.85 MB`) | `4,066.4 ms` | **`287.4 ms`** | **`14.1× faster`** |
+| `N = 5,000` `view cuboid` / `search` / `search --ppr` | `127.3` / `26.6` / `43.5 ms` | **`79.1` / `19.0` / `30.8 ms`** | **`1.4–1.6× faster`** |
+| 8-way concurrent `note` writes | `251.6 ms` (8/8) | **`173.2 ms` (8/8, 0 fail)** | **`1.45× faster`** |
+| Live 56-doc 3-lineage `onto conserve` | — | **`324.7 ms`** (`1,167` ungrounded periods, `7` gauge conflicts) | New in `v3.0` |
+| Security & HTML workbench (`boteye check`) | 7/7 PASS | **7/7 PASS** (`script_ratio 73.1%`, SHA-256 CSP, `--public` redaction) | Verified |
 
-### 2. Release Engine Performance, Retrieval & Security (`onto 2.0.0`)
-Measured directly on the compiled Windows x86_64 release binary (`opt-level = 3`, LTO, strip). Full details in [`docs/benchmarks/v20_engine_benchmark_report.md`](docs/benchmarks/v20_engine_benchmark_report.md) and [`docs/reviews/v20_opus56_code_review.md`](docs/reviews/v20_opus56_code_review.md).
+### 2. Clean-Room & Out-of-Sample Benchmarks (Wins AND Honest Losses)
 
-| Verification Gate / Metric | Verified Result (`onto 2.0.0`) |
-|---|---|
-| `cargo fmt --check` & `cargo clippy --all-targets -- -D warnings` | **PASS** (0 diffs, 0 warnings) |
-| `cargo test --workspace` | **281 passed / 0 failed / 0 ignored** |
-| Release binary size / `unsafe` blocks / new external crates | **`14.70 MiB`** / **`0` unsafe** / **`0` new crates** (14 frozen) |
-| Warm p50 latency at `N = 5,000` statements | `search` **`26.6 ms`** · `--ppr` **`43.5 ms`** · `note` write **`37.3 ms`** · `view cuboid` **`127.3 ms`** · `audit` **`166.1 ms`** |
-| Multi-hop retrieval (`Bench 3`, 20 queries) | `--ppr` **`0.8917` Recall@5 (`15/20` All-Gold)** vs. BM25 `0.7000` (`7/20`); `--ho` **`0.8333` MRR@5** (`0` rank-1 flips) |
-| Concurrency & crash recovery | 8-way concurrent writes: `251.6 ms`, **0 failures, 8/8 intact**; torn-tail JSONL safely salvaged by `onto doctor` |
-| Security & HTML workbench hygiene | XSS escaped (`\u003c`), LF-normalized SHA-256 CSP, 0 external URLs, `--public` full pre-redaction (`H1` fixed), **`boteye check` 7/7 PASS** |
+We publish both our 56-document development corpus results (`v2.0` + `v3.0` pre-build gates) and our brand-new **pre-registered, zero-leak Out-of-Sample `OOS-v3.0` benchmark** (`sov1`, `anti1`, `therm1`; `60` briefs graded blindly by `Opus 5.6` + `Fable 5.2` with **`20.0%` combined blind-leak guess rate = exact random chance** and **`r = 0.9702`** inter-judge correlation). Full tables and root-cause forensics are in [`docs/benchmarks/v30_active_evidence_conservation_report.md`](docs/benchmarks/v30_active_evidence_conservation_report.md) and [`docs/benchmarks/v20_multidomain_benchmark_report.md`](docs/benchmarks/v20_multidomain_benchmark_report.md).
+
+| Benchmark Suite | Comparison | Verified Result | Honest Takeaway |
+|---|---|---|---|
+| **56-Doc Cross-Domain (`Mode B R2`, 28 traps)** | `O_v20r2_56` (Small, `43%` ctx) vs. `Z56` (`100%` ctx) / `ZRAG` | **3–0–0** vs `Z56` (`+1.67` pts, `+8.3 pp` traps); **2–0–1** vs `ZRAG` (`+10.0 pp`) | Strongest edge when corpora exceed one comfortable pass |
+| **56-Doc Multi-Lineage Pre-Build (`v3.0`)** | 9-field `M\|` + `conserve` + `twins` (`225` twins) | Denom fill `4.6% -> 80.5%` (`17.5×`); `cue` decoy `0.93%` (`84:1`); `Δβ₁ = +255`; Twins `ρ = -1.00` | Proves deterministic conservation & active mutation probing |
+| **Unseen `OOS-v3.0` (`DeepSeek 1214`, 12 traps + 3 `CTRL`)** | `O_v30` vs. `ZSWARM` / `O_v20` / `Z` | **`66.7%` trap recall (`0` fatal)** — beats `ZSWARM` (`+25.0 pp`, `CTRL` `66.7%` vs `0%`) & `O_v20` (`+12.5 pp`); trails `Z` (`70.8%`) | Clean `O_v30` win over equal-compute `ZSWARM` and `O_v20` on `DeepSeek` |
+| **Unseen `OOS-v3.0` (Overall Combined `ds1214 + glm54`)** | `O_v30` vs. `Z` / `Z+` / `ZSWARM` / `O_v20` | `O_v30` `52.1%` (`16.67/24`) vs `Z` `81.25%` (`21.17/24`), `Z+` `70.8%`, `ZSWARM` `58.3%`, `O_v20` `52.1%`; **`0.0%` `CTRL` false alarms** | **Honest loss on 8-doc single-window corpora:** driven by (1) batch-runner `max_tokens` Korean-retry truncation on `6/6` `O_v30` `Q1` prompts (`r(words, rubric) = 0.845`) and (2) free-form metric-name fragmentation (`gross debt` vs `gross_debt`) leaving `gauge β₁ = 0` on 2 of 3 unseen domains |
 
 ---
 
 ## Architecture & Composable Modules
 
-### Workspace Crates
-
 | Crate | Responsibility | Guarantees |
 |---|---|---|
-| `onto-core` | Append-only JSONL ledger (`model.rs`, `store.rs`), CJK/English FTS5 & bipartite/hypergraph PPR (`text.rs`, `index.rs`, `search.rs`, `hyper.rs`), quote-bounded `M\|`/`H\|`/`F\|` extraction (`extract.rs`, `units.rs`), cellular sheaf holonomy (`sheaf.rs`), multi-scale stock-flow & signed dynamics (`scale.rs`, `dynamics.rs`, `causal.rs`), horizon & decision-manifold interval What-If (`horizon.rs`, `score.rs`, `manifold.rs`), post-draft verifier (`view.rs`), 6-axis epistemic verifier & calibration (`verify.rs`, `calib.rs`), and ownership-safe Obsidian compiler (`wiki.rs`) | 100% sync, `#![forbid(unsafe_code)]`, bundled SQLite FTS5 |
-| `onto-ingest` | SSRF-hardened sync HTTP fetcher (`ureq`, blocking IPv4/IPv6 loopback, RFC1918, CGNAT, link-local, ULA, NAT64), `robots.txt` compliance, `dom_smoothie` HTML→Markdown extractor, zero-key Wikipedia search | 100% sync, `#![forbid(unsafe_code)]` |
-| `onto-llm` | OpenAI-compatible BYOK client with atomic pre-call USD budget reservation, response-size cap, cost-multiplier guards (`n`/`best_of`), configurable `extra_body`, and deterministic `MockLlm` | 100% sync, `#![forbid(unsafe_code)]` |
-| `onto-cli` | `clap` CLI (`demo`, `audit`, `audit-draft`, `export`, `view`, `crux`, `drill`, `branches`, `compare`, `sim`, `whatif`, `verify`, `sync`, `doctor`, `mcp`), standalone offline HTML workbench (`export_html.rs`, embedded LF-normalized JS/CSS with SHA-256 CSP), dual-protocol stdio MCP server (`core`, `v1`, `g3`), and end-to-end adversarial test suite | 100% sync, `#![forbid(unsafe_code)]` |
+| `onto-core` | Append-only JSONL ledger v1–v4 (`model.rs`, `observe.rs`, `store.rs`), CJK/English FTS5 + bipartite/hypergraph PPR (`text.rs`, `index.rs`, `search.rs`, `hyper.rs`), 9-field `M\|`/`H\|`/`F\|` extraction with `period_grounded` (`extract.rs`, `units.rs`, `quantity.rs`), Active Evidence Conservation (`conservation.rs`, `pack.rs`, `twins.rs`), cellular sheaf & stock-flow (`sheaf.rs`, `scale.rs`), 2-bit sign DP (`crux.rs`, `sim.rs`), interval What-If (`score.rs`, `manifold.rs`), post-draft verifier (`view.rs`), and Obsidian compiler (`wiki.rs`) | 100% sync, `#![forbid(unsafe_code)]`, bundled SQLite FTS5 |
+| `onto-ingest` | SSRF-hardened sync HTTP fetcher (`ureq`, blocking loopback, RFC1918, CGNAT, link-local, ULA, NAT64), `robots.txt`, `dom_smoothie` HTML→Markdown extractor, zero-key Wikipedia search | 100% sync, `#![forbid(unsafe_code)]` |
+| `onto-llm` | OpenAI-compatible BYOK client with atomic pre-call USD budget reservation, response-size cap, cost-multiplier guards, configurable `extra_body`, and deterministic `MockLlm` | 100% sync, `#![forbid(unsafe_code)]` |
+| `onto-cli` | `clap` CLI (`demo`, `audit`, `conserve`, `twins`, `pack`, `discharge`, `audit-draft`, `export`, `view`, `crux`, `sim`, `whatif`, `verify`, `sync`, `doctor`, `mcp`), standalone offline HTML workbench (`export_html.rs`, SHA-256 CSP), dual-protocol stdio MCP (`g3` = strictly 8 tools) | 100% sync, `#![forbid(unsafe_code)]` |
 
 ### 11 Domain-Agnostic Composable Lenses
 All domain framing lives in plain TOML files under [`lenses/`](lenses/) — zero domain logic is compiled into Rust:
-`explore.toml`, `mechanism.toml`, `opportunity.toml`, `learn.toml`, `decide.toml`, `market.toml`, `strategy.toml`, `finance.toml`, `geopolitics.toml`, `engineering.toml`, and `biology.toml`. Drop a custom `<domain>.toml` into `--lenses` without recompiling.
-
-### Ownership-Safe Living Obsidian Wiki (`onto sync`)
-`onto` only writes inside explicit `<!-- onto:auto:begin id=... sha=... -->` ... `<!-- onto:auto:end -->` fences. Everything outside those fences belongs to the human author, is backed up as `Event::HumanText`, and if you edit inside a generated block, your edits are preserved above the regenerated block rather than overwritten.
+`explore.toml`, `mechanism.toml`, `opportunity.toml`, `learn.toml`, `decide.toml`, `market.toml`, `strategy.toml`, `finance.toml`, `geopolitics.toml`, `engineering.toml`, and `biology.toml`.
 
 ---
 
@@ -121,20 +124,20 @@ All domain framing lives in plain TOML files under [`lenses/`](lenses/) — zero
 
 We prefer honest boundaries over hype:
 
-- **Small, one-off single-prompt questions:** If all your documents already fit comfortably inside one LLM prompt and you do not need persistent cross-session ledgers, deterministic numeric/conflict audits, Obsidian sync, or shareable HTML workbenches, a 2-pass full-context self-review (`Z+`) is simpler and matched or edged `open-onto` on prose rubric scores (`+0.14` to `+1.0 pt`) in our clean-room tests.
-- **Dense synthetic `N = 5,000` cyclic graphs:** On real 8–56 document vaults, `export --html` runs in `26–90 ms`. On a synthetic `N = 5,000` dense-cycle stress vault (5,000 cyclic edges across 150 nodes), 4-hop sign propagation in `crux` takes `~3.76 s` (~92% of `export --html` time).
-- **Non-SI / domain-exotic units:** `units.rs` covers standard SI, financial/currency (`USD`, `KRW`, `EUR`, `JPY`, `CNY`, `B/M/K/mln/bln`, Korean `조/억/만`), rates, percentages, and time units with strict token boundaries; domain-specific non-standard compound notations may require explicit unit normalization in formulas.
-- **Blind-benchmark validity disclosure:** In the primary 69-document blind suite, one judge (`Opus 5.6`) had `55.1%` system-guess accuracy (`blind_broken: false`), while the second (`Fable 5.2`) guessed `81.2%` by noticing near-duplicate `Z`/`Z+` edit pairs. Inter-rater agreement remained strict (`0 / 414` axis differences `>= 2`), and the full disclosure is documented in [`docs/benchmarks/v20_multidomain_benchmark_report.md`](docs/benchmarks/v20_multidomain_benchmark_report.md).
+- **Small 8-doc corpora that fit natively in one prompt:** As our pre-registered `OOS-v3.0` benchmark proved, when an entire 8-document corpus (`~35 KB`) fits cleanly in one context window of a strong reasoning model (`GLM-5.4` or frontier), a single-pass prompt (`Z`) with an explicit reconciliation checklist is simpler and beat multi-pass `O_v30` (`81.25%` vs `52.08%`). Use `open-onto` when corpora span **dozens of documents / persistent cross-session vaults**, when you need **deterministic numeric/period/gauge conservation checks (`onto conserve`)**, **draft discharge verification (`onto discharge`)**, **model sensitivity auditing (`onto twins`)**, **Obsidian sync**, or **offline HTML workbenches**.
+- **Cross-document metric-name fragmentation (`v3.1` roadmap):** Independent extractors still emit synonymous metric strings (`gross debt` vs `gross_debt` vs `gross debt as % of gdp`). Because `gauge` refuses speculative fuzzy merges to maintain zero false positives, unseen corpora with high naming variance can report `gauge NOT CHECKED` (`β₁ = 0`).
+- **Non-SI / domain-exotic units:** `units.rs` covers standard SI, financial currencies (`USD`, `KRW`, `EUR`, `JPY`, `CNY`, `B/M/K/mln/bln`, Korean `조/억/만`), rates, percentages, and time units with strict token boundaries; exotic notations may require explicit formula normalization.
 
 ---
 
 ## Documentation Index
 
+- [`docs/benchmarks/v30_active_evidence_conservation_report.md`](docs/benchmarks/v30_active_evidence_conservation_report.md) — `v3.0.0` theory falsification (`P1–P7`), Stability–Sensitivity Paradox (`225` twins), `40.2×` engine speedup, 56-doc live `conserve`, and pre-registered zero-leak `OOS-v3.0` blind benchmark
+- [`docs/reviews/v30_fable52_code_review.md`](docs/reviews/v30_fable52_code_review.md) — Independent adversarial `v3.0.0` code review (`Fable 5.2`: `H1–H2`, `M1–M3` & verified regression fixes)
+- [`docs/design/v30/V30_CONVERGED_MASTER_SPEC.md`](docs/design/v30/V30_CONVERGED_MASTER_SPEC.md) — Converged `v3.0.0` Active Evidence Conservation architecture specification
 - [`docs/benchmarks/v20_multidomain_benchmark_report.md`](docs/benchmarks/v20_multidomain_benchmark_report.md) — 7-domain & 56-doc cross-domain blind benchmark + recursive improvement R2
-- [`docs/benchmarks/v20_engine_benchmark_report.md`](docs/benchmarks/v20_engine_benchmark_report.md) — Release engine scale (`N=100..5,000`), Bench 3 retrieval, concurrency, security & zero-key audits
-- [`docs/reviews/v20_opus56_code_review.md`](docs/reviews/v20_opus56_code_review.md) — Independent read-only adversarial code review (`H1–H6` findings & verified fixes)
-- [`docs/design/V20_CONVERGED_MASTER_SPEC.md`](docs/design/V20_CONVERGED_MASTER_SPEC.md) — Converged v2.0 architecture specification
-- [`docs/research/`](docs/research/) — Literature synthesis (hypergraphs, cellular sheaves, multi-scale SFC, intelligence ACH, sensemaking, management science)
+- [`docs/benchmarks/v20_engine_benchmark_report.md`](docs/benchmarks/v20_engine_benchmark_report.md) — `v2.0.0` baseline release engine scale (`N=100..5,000`), Bench 3 retrieval, concurrency & security audits
+- [`docs/reviews/v20_opus56_code_review.md`](docs/reviews/v20_opus56_code_review.md) — `v2.0.0` independent adversarial code review (`Opus 5.6`)
 
 ---
 

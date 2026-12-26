@@ -6,7 +6,7 @@ use crate::text::{index_text, sentences};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeSet;
 
-pub(crate) const SCHEMA: &str = "6";
+pub(crate) const SCHEMA: &str = "7";
 pub(crate) fn reset(c: &Connection) -> Result<(), StoreError> {
     c.execute_batch("
     DROP TABLE IF EXISTS fts_fts; DROP TABLE IF EXISTS fts_docs; DROP TABLE IF EXISTS entity_links;
@@ -323,6 +323,7 @@ fn project_event(
         | Event::Expect(_)
         | Event::Resolve(_)
         | Event::LlmRun(_)
+        | Event::Observations(_)
         | Event::ScenarioMerged(_)
         | Event::Approval(_)
         | Event::VerifyStamp(_) => return Ok(()),

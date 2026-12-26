@@ -1144,6 +1144,10 @@ fn scale_audit_vault_catches_flow_window_intensive_sum_and_scale_bridge_missing(
                 basis: None,
                 net_of: BTreeSet::new(),
                 surrogate_of: None,
+                per_denominator: None,
+                cue: None,
+                lineage: None,
+                period_grounded: true,
             }),
             Event::Measurement(Measurement {
                 id: MeasurementId("mfy".into()),
@@ -1161,6 +1165,10 @@ fn scale_audit_vault_catches_flow_window_intensive_sum_and_scale_bridge_missing(
                 basis: None,
                 net_of: BTreeSet::new(),
                 surrogate_of: None,
+                per_denominator: None,
+                cue: None,
+                lineage: None,
+                period_grounded: true,
             }),
             Event::Measurement(Measurement {
                 id: MeasurementId("mint".into()),
@@ -1179,6 +1187,10 @@ fn scale_audit_vault_catches_flow_window_intensive_sum_and_scale_bridge_missing(
                 basis: None,
                 net_of: BTreeSet::new(),
                 surrogate_of: None,
+                per_denominator: None,
+                cue: None,
+                lineage: None,
+                period_grounded: true,
             }),
             Event::Link(Link {
                 id: LinkId("l_sc".into()),

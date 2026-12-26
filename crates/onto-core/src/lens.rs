@@ -46,7 +46,7 @@ pub fn warnings(s: &State, q: &InquiryId, l: &Lens) -> Vec<VerifyIssue> {
         VerdictTarget::Statement(id) => ids.contains(id),
         VerdictTarget::Item(id) => s.items.get(id).is_some_and(|i| &i.inquiry == q),
     };
-    let mut cached_scale: Option<Vec<scale::AuditFinding>> = None;
+    let mut cached_scale: Option<(Vec<scale::AuditFinding>, scale::ConservationCoverage)> = None;
     let mut cached_dyn: Option<Vec<dynamics::CausalAuditFinding>> = None;
 
     let mut out = Vec::new();
@@ -124,8 +124,8 @@ pub fn warnings(s: &State, q: &InquiryId, l: &Lens) -> Vec<VerifyIssue> {
                 if s.scales.is_empty() {
                     CheckStatus::Unknown
                 } else {
-                    let findings =
-                        cached_scale.get_or_insert_with(|| scale::audit_vault(s, Some(q)));
+                    let (findings, _) =
+                        cached_scale.get_or_insert_with(|| scale::audit_vault_covered(s, Some(q)));
                     if findings
                         .iter()
                         .any(|f| f.code == scale::AuditCode::ScaleBridgeMissing)
@@ -158,8 +158,8 @@ pub fn warnings(s: &State, q: &InquiryId, l: &Lens) -> Vec<VerifyIssue> {
                 if !has_m {
                     CheckStatus::Unknown
                 } else {
-                    let findings =
-                        cached_scale.get_or_insert_with(|| scale::audit_vault(s, Some(q)));
+                    let (findings, coverage) =
+                        cached_scale.get_or_insert_with(|| scale::audit_vault_covered(s, Some(q)));
                     if findings.iter().any(|f| {
                         matches!(
                             f.code,
@@ -170,8 +170,11 @@ pub fn warnings(s: &State, q: &InquiryId, l: &Lens) -> Vec<VerifyIssue> {
                         )
                     }) {
                         CheckStatus::Fail
-                    } else {
+                    } else if coverage.stock_flow_bridges + coverage.chained_bridges > 0 {
                         CheckStatus::Pass
+                    } else {
+                        // Silence is not agreement: nothing was stated that could be checked.
+                        CheckStatus::Unknown
                     }
                 }
             }
@@ -184,8 +187,8 @@ pub fn warnings(s: &State, q: &InquiryId, l: &Lens) -> Vec<VerifyIssue> {
                 if !has_m && !has_f {
                     CheckStatus::Unknown
                 } else {
-                    let findings =
-                        cached_scale.get_or_insert_with(|| scale::audit_vault(s, Some(q)));
+                    let (findings, _) =
+                        cached_scale.get_or_insert_with(|| scale::audit_vault_covered(s, Some(q)));
                     if findings
                         .iter()
                         .any(|f| f.code == scale::AuditCode::DoubleDeduction)
@@ -275,7 +278,7 @@ pub fn warnings(s: &State, q: &InquiryId, l: &Lens) -> Vec<VerifyIssue> {
                     code: format!("lens:{}:{}", l.name, rule.code),
                     target: q.to_string(),
                     message: format!(
-                        "{} — insufficient recorded fields (unknown; skipped for strict gate)",
+                        "{} — NOT CHECKED: insufficient recorded fields (unknown; skipped for strict gate)",
                         rule.code
                     ),
                 });

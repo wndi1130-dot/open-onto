@@ -28,7 +28,7 @@ Q|<key>|<value>
 E|<name>|<kind>|<optional_context>
 L|<src_entity_name>|<family[+|-]>|<label>|<dst_entity_name>
 H|<all|any|k2>|<effect_entity[+|-]>|<input1;input2>[|if <cond1;cond2>][|unless <inhib1>]
-M|<entity>|<metric>|<stock|flow|intensive>|<period>|<verbatim_raw_number_and_unit>[|<basis>[|<net_of>]]
+M|<entity>|<metric>|<stock|flow|intensive>|<period>|<verbatim_raw_number_and_unit>|<basis_or_unknown>|<per_denominator_or_none>|<net_of_or_none>|<verbatim_cue_from_same_clause>
 
 Rules:
 - <sent_range> is one 1-based sentence number (e.g. 12) or an inclusive range of at most 5 consecutive sentences (e.g. 12-13) taken from the numbered list in the user message.
@@ -43,6 +43,7 @@ Rules:
 - Short links are also valid: L|Graphiti|part_of|Zep or L|InterestRate|causes-|HousingDemand
 - H (optional) declares a multi-input causal hyperedge when 2+ causes/conditions jointly drive an effect.
 - M (optional) declares a typed quantitative measurement; copy the verbatim numeric literal and unit exactly as written in the sentence (do NOT compute multipliers yourself).
+- In M always write all 9 fields. <period> is the date stated for THIS number (YYYY, YYYY-MM, YYYY-MM-DD, or start..end); write unknown when the cited sentence states none, never guess it. <per_denominator_or_none> is what a ratio or rate is divided by, or the base period (YYYY) of a growth rate. <net_of_or_none> lists items already deducted, separated by ';'. <verbatim_cue_from_same_clause> is a short exact copy of the words next to the number that justify basis, per, or net_of.
 - Claimify: if the subject, scope, or referent cannot be disambiguated from this passage, abstain. Never complete missing facts.";
 
 /// Render sentences as `[1] ...\n[2] ...\n` for the extraction prompt.
@@ -194,24 +195,31 @@ fn contains_whole_word(haystack: &str, needle: &str) -> bool {
 }
 
 /// Check if `lit` occurs verbatim in `quote` with numeric/word boundaries so `5%` cannot match `15%`.
-fn contains_bounded_literal(quote: &str, lit: &str) -> bool {
+pub(crate) fn contains_bounded_literal(quote: &str, lit: &str) -> bool {
     let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let q = norm(quote);
     let l = norm(lit);
     if l.is_empty() {
         return false;
     }
-    let is_token_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ',' | '$');
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$');
+    // `.` and `,` continue a number only with a digit on their far side; otherwise they end a
+    // clause, and "was 25%." quotes `25%`.
+    let touches = |mut outward: std::iter::Take<&mut dyn Iterator<Item = char>>| match (
+        outward.next(),
+        outward.next(),
+    ) {
+        (Some('.' | ','), far) => far.is_some_and(|c| c.is_ascii_digit()),
+        (Some(c), _) => word(c),
+        (None, _) => false,
+    };
     let mut start = 0usize;
     while let Some(pos) = q[start..].find(&l) {
         let abs = start + pos;
         let end = abs + l.len();
-        let left_ok = q[..abs]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_token_char(c));
-        let right_ok = q[end..].chars().next().is_none_or(|c| !is_token_char(c));
-        if left_ok && right_ok {
+        let left: &mut dyn Iterator<Item = char> = &mut q[..abs].chars().rev();
+        let right: &mut dyn Iterator<Item = char> = &mut q[end..].chars();
+        if !touches(left.take(2)) && !touches(right.take(2)) {
             return true;
         }
         start = abs + 1;
@@ -220,6 +228,98 @@ fn contains_bounded_literal(quote: &str, lit: &str) -> bool {
         }
     }
     false
+}
+
+const MONTHS: [&str; 12] = [
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+];
+
+/// Does `needle` occur in `hay` without touching another digit (so `2024` is not found in `12024`)?
+fn has_digit_token(hay: &str, needle: &str) -> bool {
+    hay.match_indices(needle).any(|(i, _)| {
+        !hay[..i].ends_with(|c: char| c.is_ascii_digit())
+            && !hay[i + needle.len()..].starts_with(|c: char| c.is_ascii_digit())
+    })
+}
+
+/// Four-digit calendar years written in `text`, ignoring digits that belong to a longer number.
+fn year_tokens(text: &str) -> BTreeSet<&str> {
+    text.split(|c: char| !(c.is_ascii_digit() || c == ',' || c == '.'))
+        .map(|t| t.trim_matches([',', '.']))
+        .filter(|t| t.len() == 4 && t.parse::<u16>().is_ok_and(|y| (1500..=2500).contains(&y)))
+        .collect()
+}
+
+/// One date (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`) is written in `text`, in ISO form or with a month name.
+fn date_written(text: &str, date: &str) -> bool {
+    let low = text.to_lowercase();
+    if has_digit_token(&low, &date.to_lowercase()) {
+        return true;
+    }
+    let mut parts = date.split('-');
+    let (Some(year), month, day) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if year.len() != 4 || !has_digit_token(&low, year) {
+        return false;
+    }
+    let Some(month) = month else {
+        return true;
+    };
+    let Some((m, name)) = month
+        .parse::<usize>()
+        .ok()
+        .and_then(|m| Some((m, *MONTHS.get(m.checked_sub(1)?)?)))
+    else {
+        return false;
+    };
+    let month_ok = contains_whole_word(&low, name)
+        || contains_whole_word(&low, &name[..3])
+        || has_digit_token(&low, &format!("{m}월"))
+        || has_digit_token(&low, &format!("{m}月"))
+        || ['.', '/']
+            .iter()
+            .any(|sep| has_digit_token(&low, &format!("{year}{sep}{month}")));
+    month_ok
+        && day.is_none_or(|d| {
+            has_digit_token(&low, d) || has_digit_token(&low, d.trim_start_matches('0'))
+        })
+}
+
+/// Conservative period check. Every stated boundary must be written in the cited quote, and when
+/// the clause holding the number names its own year(s), the period must agree with one of them.
+/// The second rule catches a period borrowed from a neighbouring clause.
+pub fn period_grounded_in(quote: &str, raw_lit: &str, period: &str) -> bool {
+    let bounds: Vec<&str> = period
+        .split("..")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if bounds.is_empty() || !bounds.iter().all(|b| date_written(quote, b)) {
+        return false;
+    }
+    let mut own_years = BTreeSet::new();
+    for clause in crate::conservation::clauses(quote) {
+        let part = &quote[clause];
+        if contains_bounded_literal(part, raw_lit) {
+            own_years.extend(year_tokens(part));
+        }
+    }
+    own_years.is_empty()
+        || bounds
+            .iter()
+            .any(|b| b.get(..4).is_some_and(|y| own_years.contains(y)))
 }
 
 fn infer_frame(src: &Source, quote: &str, stmt_id: &StatementId) -> Option<EpistemicFrame> {
@@ -798,7 +898,18 @@ impl<'a> Parser<'a> {
                 }
             }
         };
+        let stated = |i: usize| fields.get(i).copied().filter(|s| !is_dummy(s) && *s != "?");
+        // v3.0 rows carry `per` and `net_of` in separate fields plus a cue. Rows with 5-7
+        // fields keep the v2.0 meaning, where field 6 is `per` for ratios and `net_of` otherwise.
+        let explicit_layout = fields.len() >= 8;
         let period_opt = (!is_dummy(period_raw) && period_raw != "?").then_some(period_raw);
+        let period_grounded = match (period_opt, self.events.get(stmt_idx)) {
+            (Some(p), Some(Event::Statement(st))) => st
+                .evidence
+                .iter()
+                .any(|e| period_grounded_in(&e.quote, raw_lit, p)),
+            _ => true,
+        };
         let parse_pd = |s: &str| {
             let pd = PartialDate(s.trim().to_owned());
             pd.to_end_ts().map(|_| pd)
@@ -815,12 +926,7 @@ impl<'a> Parser<'a> {
                 QuantityKind::Flow { from, to }
             }
             "i" | "intensive" | "ratio" => {
-                let per = fields
-                    .get(6)
-                    .copied()
-                    .filter(|s| !is_dummy(s) && *s != "?")
-                    .unwrap_or("unit")
-                    .to_owned();
+                let per = stated(6).unwrap_or("unit").to_owned();
                 QuantityKind::Intensive {
                     per,
                     at: period_opt.and_then(parse_pd),
@@ -836,15 +942,25 @@ impl<'a> Parser<'a> {
             self.bad_line(line_no, raw, "ambiguous M entity");
             return;
         };
-        let basis = fields
-            .get(5)
-            .copied()
-            .filter(|s| !is_dummy(s) && *s != "?")
+        let basis = stated(5).map(str::to_owned);
+        let net_raw = if explicit_layout {
+            stated(7)
+        } else {
+            stated(6).filter(|_| !matches!(kind, QuantityKind::Intensive { .. }))
+        };
+        let per_denominator = explicit_layout
+            .then(|| stated(6))
+            .flatten()
+            .map(str::to_owned);
+        // A cue may itself contain `|` (table rows), so it takes everything that is left.
+        let cue = rest
+            .splitn(9, '|')
+            .nth(8)
+            .map(str::trim)
+            .filter(|c| !is_dummy(c) && *c != "?")
             .map(str::to_owned);
         let mut net_of = BTreeSet::new();
-        if let Some(nof) = fields.get(6).copied().filter(|s| !is_dummy(s) && *s != "?")
-            && !matches!(kind, QuantityKind::Intensive { .. })
-        {
+        if let Some(nof) = net_raw {
             for item in nof.split(';').map(str::trim).filter(|s| !s.is_empty()) {
                 net_of.insert(item.to_ascii_lowercase());
             }
@@ -864,6 +980,10 @@ impl<'a> Parser<'a> {
             basis,
             net_of,
             surrogate_of: None,
+            per_denominator,
+            cue,
+            lineage: None,
+            period_grounded,
         }));
     }
 

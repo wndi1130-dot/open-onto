@@ -14,7 +14,9 @@ use sha2::{Digest, Sha256};
 
 use onto_core::model::*;
 use onto_core::{
-    causal, crux, discover, dynamics, horizon, manifold, scale, score, sheaf, state, units, wiki,
+    causal,
+    conservation::{self, ConservationReport, Coverage},
+    crux, discover, dynamics, horizon, manifold, scale, score, sheaf, state, units, wiki,
 };
 
 const EXPLORER_HTML: &str = include_str!("../assets/explorer.html");
@@ -92,6 +94,65 @@ pub struct ExportOptions {
     pub public: bool,
     pub obsidian_vault: Option<String>,
     pub title: Option<String>,
+    /// Source texts for the numeric census. Only counts from them reach the page.
+    pub texts: BTreeMap<SourceId, String>,
+}
+
+/// One-line result of a conservation check. The words carry the result; color only repeats it.
+#[derive(Serialize)]
+struct Badge {
+    name: &'static str,
+    status: &'static str,
+    text: String,
+}
+
+fn conservation_badges(r: &ConservationReport) -> [Badge; 3] {
+    let badge = |name, checked: Coverage, bad: bool, open: bool, text: String| {
+        let (status, text) = match (checked, bad, open) {
+            (Coverage::NotChecked, ..) => ("missing", "NOT CHECKED".to_owned()),
+            (_, true, _) => ("conflict", text),
+            (_, _, true) => ("signal", text),
+            _ => ("verified", text),
+        };
+        Badge { name, status, text }
+    };
+    let (t, g, h) = (&r.text, &r.gauge, &r.holes);
+    [
+        badge(
+            "conservation",
+            t.status,
+            t.contested > 0,
+            t.balance.residual > 0,
+            format!(
+                "{} numbers = {} recorded + {} not recorded; {} contested fields",
+                t.balance.total, t.balance.accounted, t.balance.residual, t.contested
+            ),
+        ),
+        badge(
+            "gauge",
+            g.status,
+            !g.conflicts.is_empty(),
+            false,
+            format!(
+                "β₁ = {} independent checks, {} contradictions",
+                g.betti1_full,
+                g.conflicts.len()
+            ),
+        ),
+        badge(
+            "holes",
+            h.status,
+            !h.findings.is_empty(),
+            h.balance.residual > 0,
+            format!(
+                "{} legs = {} filled + {} missing; {} findings",
+                h.balance.total,
+                h.balance.accounted,
+                h.balance.residual,
+                h.findings.len()
+            ),
+        ),
+    ]
 }
 
 #[derive(Serialize)]
@@ -189,6 +250,8 @@ fn redact_public_state(s: &State) -> State {
         .retain(|_, h| !private_stmts.contains(&h.statement));
     out.measurements
         .retain(|_, m| !private_stmts.contains(&m.statement));
+    out.observations
+        .retain(|sid, _| !private_stmts.contains(sid));
     out.frames.retain(|sid, _| !private_stmts.contains(sid));
     out.mentions.retain(|(sid, _)| !private_stmts.contains(sid));
     out.conflicts
@@ -247,6 +310,7 @@ pub fn render_state_html(s_raw: &State, opts: &ExportOptions) -> Result<String, 
         .filter(|f| f.axis == "numeric_conflict")
         .collect();
     let cov = sheaf::coverage_map(s, scope);
+    let conserved = conservation::conserve(s, scope, &opts.texts)?;
 
     let quotes_of = |sids: &[StatementId]| -> Vec<String> {
         sids.iter()
@@ -318,6 +382,36 @@ pub fn render_state_html(s_raw: &State, opts: &ExportOptions) -> Result<String, 
             wiki_file: active_wiki.clone(),
         });
     }
+
+    let necessity = conserved.holes.findings.iter().map(|f| {
+        (
+            format!("{:?}", f.code),
+            "Whole and parts disagree",
+            format!("{} — {} Ask: {}", f.arithmetic, f.meaning, f.probe),
+            &f.statements,
+        )
+    });
+    let gauge = conserved.gauge.conflicts.iter().map(|c| {
+        (
+            "GaugeConflict".to_owned(),
+            "Values and ratios have no common solution",
+            c.arithmetic.clone(),
+            &c.statements,
+        )
+    });
+    alerts.extend(
+        gauge
+            .chain(necessity)
+            .map(|(kind, title, message, sids)| AlertRow {
+                status: "conflict",
+                kind,
+                title: title.into(),
+                message,
+                statements: sids.iter().map(|x| x.0.clone()).collect(),
+                quotes: quotes_of(sids),
+                wiki_file: active_wiki.clone(),
+            }),
+    );
 
     // 2. Cross-Document Numeric & Claim Ledger
     let mut ledger = Vec::new();
@@ -608,7 +702,7 @@ pub fn render_state_html(s_raw: &State, opts: &ExportOptions) -> Result<String, 
             .as_ref()
             .and_then(|q| s.inquiries.get(q))
             .map(|i| format!("open-onto · {}", i.title))
-            .unwrap_or_else(|| "open-onto v2.0 Workbench".into())
+            .unwrap_or_else(|| "open-onto v3.0 Workbench".into())
     });
 
     let fill_summary = format!(
@@ -632,7 +726,8 @@ pub fn render_state_html(s_raw: &State, opts: &ExportOptions) -> Result<String, 
             "hyperlinks": cov.total_hyperlinks,
             "signed_links": cov.signed_links,
             "total_links": cov.total_links,
-            "fill_summary": fill_summary
+            "fill_summary": fill_summary,
+            "badges": conservation_badges(&conserved)
         },
         "alerts": alerts,
         "ledger": ledger,
@@ -1125,6 +1220,10 @@ pub fn build_demo_state() -> (State, InquiryId) {
             basis: Some("GAAP".into()),
             net_of: BTreeSet::new(),
             surrogate_of: None,
+            per_denominator: None,
+            cue: None,
+            lineage: None,
+            period_grounded: true,
         },
     );
     s.measurements.insert(
@@ -1144,6 +1243,10 @@ pub fn build_demo_state() -> (State, InquiryId) {
             basis: Some("GAAP".into()),
             net_of: BTreeSet::new(),
             surrogate_of: None,
+            per_denominator: None,
+            cue: None,
+            lineage: None,
+            period_grounded: true,
         },
     );
     s.measurements.insert(
@@ -1164,6 +1267,10 @@ pub fn build_demo_state() -> (State, InquiryId) {
             basis: Some("GAAP".into()),
             net_of: BTreeSet::from(["depreciation".into(), "d&a".into()]),
             surrogate_of: None,
+            per_denominator: None,
+            cue: None,
+            lineage: None,
+            period_grounded: true,
         },
     );
     // Formula committing double deduction (`operating_income - depreciation`) -> caught by `scale::audit_vault`!

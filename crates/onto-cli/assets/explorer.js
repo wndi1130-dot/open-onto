@@ -233,6 +233,7 @@ const s = DATA.summary || {};
 
 const fillEl = document.getElementById("fill-bar-wrap");
 if (s.fill_summary) fillEl.appendChild(el("span", "", s.fill_summary));
+for (const b of s.badges || []) fillEl.appendChild(el("span", pillClass(b.status), b.name + " · " + b.text));
 
 // ── Drawer ──
 const drawerBody = document.getElementById("drawer-body");

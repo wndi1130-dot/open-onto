@@ -529,6 +529,39 @@ pub fn rounding_interval(raw: &str, value: f64) -> (Interval, &'static str) {
     (iv, "half_last_digit")
 }
 
+/// Every value that would be printed as `raw`: half of the last written digit on each side,
+/// carried through the multiplier already contained in `value` (`$3.1M` spans 3.05M to 3.15M).
+pub fn literal_interval(raw: &str, value: f64) -> Result<Interval, UnitError> {
+    let digits: String = raw
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
+        .collect();
+    let base = digits
+        .trim_end_matches(['.', ','])
+        .replace(',', "")
+        .parse::<f64>()
+        .ok()
+        .filter(|b| *b != 0.0);
+    let multiplier = base.map_or(1.0, |b| (value / b).abs());
+    let (iv, _) = rounding_interval(raw, value / multiplier);
+    Interval::new(iv.lo * multiplier, iv.hi * multiplier)
+}
+
+/// Dimension of a product, used to check that `ratio * denominator` gives the numerator.
+pub fn dim_product(a: &Dim, b: &Dim) -> Option<Dim> {
+    let mut out = a.clone();
+    for (x, y) in out.si.iter_mut().zip(b.si) {
+        *x = x.checked_add(y)?;
+    }
+    for (k, v) in &b.custom {
+        let x = out.custom.entry(k.clone()).or_default();
+        *x = x.checked_add(*v)?;
+    }
+    out.custom.retain(|_, v| *v != 0);
+    Some(out)
+}
+
 pub fn parse_measure(raw: &str) -> Result<crate::model::CellValue, UnitError> {
     let trimmed = raw.trim();
     let parse_num = |s: &str| {

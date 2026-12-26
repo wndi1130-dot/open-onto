@@ -1,7 +1,7 @@
 //! Read-only presentations shared by CLI and MCP. Only an explicit CLI
 //! --record grants permission to append a view episode.
 use super::*;
-use onto_core::{crux, sim, view};
+use onto_core::{conservation, crux, sim, view};
 use serde_json::json;
 use std::time::Instant;
 
@@ -75,7 +75,20 @@ pub fn call(store: &Store, name: &str, args: &Value) -> Result<Value, String> {
                 let q = InquiryId(inquiry.ok_or("inquiry required")?.into());
                 onto_core::manifold::rank_signposts(&s, &q).map(|r| json!(r))
             }
-            _ => Err("expected check, propagate, audit, tornado, or signposts".into()),
+            action @ ("conserve" | "gauge" | "holes") => {
+                let s = store.load_state().map_err(|e| e.to_string())?;
+                let scope = conserve::known_scope(&s, inquiry)?;
+                let scope = scope.as_ref();
+                match action {
+                    "conserve" => conserve::report(store, &s, scope).map(|r| json!(r)),
+                    "gauge" => Ok(json!(conservation::audit_gauge_graph(&s, scope))),
+                    _ => conservation::necessary_holes(&s, scope).map(|r| json!(r)),
+                }
+            }
+            _ => Err(
+                "expected check, propagate, audit, tornado, signposts, conserve, gauge, or holes"
+                    .into(),
+            ),
         };
     }
     if name == "onto_crux" {

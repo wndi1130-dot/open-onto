@@ -406,6 +406,10 @@ fn m3_horizon_ignores_identical_value_sets_and_catches_multiplier_clash() {
                 basis: Some("GAAP".into()),
                 net_of: BTreeSet::new(),
                 surrogate_of: None,
+                per_denominator: None,
+                cue: None,
+                lineage: None,
+                period_grounded: true,
             }),
             Event::Measurement(Measurement {
                 id: MeasurementId("m2".into()),
@@ -423,6 +427,10 @@ fn m3_horizon_ignores_identical_value_sets_and_catches_multiplier_clash() {
                 basis: Some("GAAP".into()),
                 net_of: BTreeSet::new(),
                 surrogate_of: None,
+                per_denominator: None,
+                cue: None,
+                lineage: None,
+                period_grounded: true,
             }),
         ],
     );

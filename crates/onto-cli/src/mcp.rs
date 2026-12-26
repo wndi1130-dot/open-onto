@@ -162,8 +162,8 @@ fn tools_list(toolset: &str) -> Value {
             ),
             (
                 "onto_sim",
-                "Check arithmetic with units, propagate a sign, or run audit/tornado/signposts.",
-                json!({"action":{"enum":["check","propagate","audit","tornado","signposts"]},"expr":{"type":"string"},"against":{"type":"string"},"entity":{"type":"string"},"dir":{"enum":["up","down"]},"inquiry":{"type":"string"}}),
+                "Check arithmetic with units, propagate a sign, run audit/tornado/signposts, account for every number (conserve), find contradictory ratios (gauge), or list values the records force (holes).",
+                json!({"action":{"enum":["check","propagate","audit","tornado","signposts","conserve","gauge","holes"]},"expr":{"type":"string"},"against":{"type":"string"},"entity":{"type":"string"},"dir":{"enum":["up","down"]},"inquiry":{"type":"string"}}),
                 vec!["action"],
             ),
         ] {

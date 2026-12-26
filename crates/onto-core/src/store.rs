@@ -399,11 +399,12 @@ impl Store {
         let _guard = self.lock_ledger()?;
         self.salvage_torn_tail()?;
         self.catch_up(false)?;
-        if batches
-            .iter()
-            .flat_map(|b| &b.events)
-            .any(|e| matches!(e, Event::Expect(_) | Event::Resolve(_)))
-        {
+        if batches.iter().flat_map(|b| &b.events).any(|e| {
+            matches!(
+                e,
+                Event::Expect(_) | Event::Resolve(_) | Event::Observations(_)
+            )
+        }) {
             // Check against the ledger under its writer lock, including other
             // transactions that arrived since the CLI took its snapshot (L3 write-time check).
             let mut trial = self.fold_ledger()?;
@@ -506,9 +507,17 @@ pub(crate) fn entity_text(e: &crate::model::Entity) -> String {
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
+    const HEX: [char; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ];
     let mut h = Sha256::new();
     h.update(bytes);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    let mut out = String::with_capacity(64);
+    for b in h.finalize() {
+        out.push(HEX[usize::from(b >> 4)]);
+        out.push(HEX[usize::from(b & 15)]);
+    }
+    out
 }
 
 /// Inspect `{v}` header on decode failure so future-version ledgers produce

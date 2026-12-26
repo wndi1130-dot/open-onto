@@ -20,6 +20,12 @@ pub fn apply(state: &mut State, batch: &Batch) -> Result<(), ApplyError> {
     for ev in &batch.events {
         check_event(ev)?;
     }
+    // Checked in full before the first event lands, so a bad block changes nothing.
+    let observed = crate::observe::bind(state, batch)?;
+    let facts = batch
+        .events
+        .iter()
+        .filter(|e| !matches!(e, Event::Observations(_)));
     // Context-sensitive records are validated against a trial state so a
     // later invalid resolution cannot leave a partially applied batch.
     if batch.events.len() > 1
@@ -29,15 +35,16 @@ pub fn apply(state: &mut State, batch: &Batch) -> Result<(), ApplyError> {
             .any(|e| matches!(e, Event::Expect(_) | Event::Resolve(_) | Event::Episode(_)))
     {
         let mut trial = state.clone();
-        for ev in &batch.events {
+        for ev in facts {
             apply_event(&mut trial, batch.at, &batch.actor, ev)?;
         }
         *state = trial;
     } else {
-        for ev in &batch.events {
+        for ev in facts {
             apply_event(state, batch.at, &batch.actor, ev)?;
         }
     }
+    state.observations.extend(observed);
     Ok(())
 }
 
@@ -51,6 +58,12 @@ pub fn check_event(ev: &Event) -> Result<(), ApplyError> {
             ) =>
         {
             invalid("audit records require a direct batch")
+        }
+        Event::Queued { event, .. } if matches!(**event, Event::Observations(_)) => {
+            invalid("an observation block cannot be queued")
+        }
+        Event::Observations(b) => {
+            crate::observe::check_shape(b).map_err(|m| ApplyError::Invalid(m.to_owned()))
         }
         Event::Queued { event, .. } => check_event(event),
         Event::Expect(x)
@@ -198,6 +211,7 @@ pub(crate) fn apply_event(
     actor: &Actor,
     ev: &Event,
 ) -> Result<(), ApplyError> {
+    crate::observe::forget(state, ev);
     match ev {
         Event::Source(s) => {
             state.sources.insert(s.id.clone(), s.clone());
@@ -434,6 +448,11 @@ pub(crate) fn apply_event(
             state.episodes.push((at, actor.clone(), x.clone()));
         }
         Event::LlmRun(x) => state.llm_runs.push((at, actor.clone(), x.clone())),
+        Event::Observations(_) => {
+            return Err(ApplyError::Invalid(
+                "an observation block only applies with its batch".into(),
+            ));
+        }
         Event::ProposalMeta(x) => {
             state.proposal_meta.insert(x.proposal.clone(), x.clone());
         }
@@ -803,6 +822,8 @@ pub fn admit(
         return Admission::Accept(event);
     }
     match event {
+        // Provenance comes from the extraction assembler, never from a proposal.
+        Event::Observations(_) => Admission::Reject(RejectCode::NotEvidence),
         // Audit records describe a commitment or an observation, not a
         // statement of fact. They cannot be wrapped in a queued proposal.
         Event::Expect(_) | Event::Episode(_) => Admission::Accept(event),

@@ -7,6 +7,8 @@ use std::path::Path;
 
 use crate::causal;
 use crate::model::*;
+use crate::quantity;
+use crate::sheaf::{LatticeCell, LatticeInterval, LatticeRelation, tarski_tighten};
 use crate::state::{canonical_entities, inactive};
 use crate::units::{self, Interval};
 use crate::verify::Severity;
@@ -135,8 +137,280 @@ pub fn audit_simpson_mix_shift(groups: &[SimpsonSubgroup]) -> Result<SimpsonResu
     })
 }
 
+/// How many conservation checks had all their inputs. Zero means the check did not run, which a
+/// caller must report as `NOT CHECKED` and never as a pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ConservationCoverage {
+    /// Windows with opening stock, flows and closing stock all stated.
+    pub stock_flow_bridges: usize,
+    /// Windows joined into a chain across a balance that nobody stated.
+    pub chained_bridges: usize,
+    /// Wholes with rates and weights for every reported part at two dates.
+    pub mix_decompositions: usize,
+}
+impl ConservationCoverage {
+    pub fn any(self) -> bool {
+        self.stock_flow_bridges + self.chained_bridges + self.mix_decompositions > 0
+    }
+}
+
+/// `open -> close` across every complete window. A residual beyond rounding is a finding.
+fn audit_bridges(bridges: &[quantity::Bridge], out: &mut Vec<AuditFinding>) -> usize {
+    let mut ran = 0;
+    for b in bridges.iter().filter(|b| b.missing().is_empty()) {
+        let zero = Interval { lo: 0.0, hi: 0.0 };
+        let (Some(open), Some(close)) = (b.leg("open"), b.leg("close")) else {
+            continue;
+        };
+        ran += 1;
+        let has_net = b.legs.contains_key("net");
+        let inflow = if has_net {
+            b.leg("net").unwrap_or(zero)
+        } else {
+            b.leg("inflow").unwrap_or(zero)
+        };
+        let outflow = if has_net {
+            zero
+        } else {
+            b.leg("outflow").unwrap_or(zero)
+        };
+        out.extend(audit_stock_flow_bridge(
+            open,
+            close,
+            inflow,
+            outflow,
+            b.leg("reval"),
+            b.statements(),
+        ));
+    }
+    ran
+}
+
+/// Carry balances through consecutive windows whose shared balance is unstated. Such a chain can
+/// contradict itself even though no single window has all its legs.
+fn audit_chains(s: &State, bridges: &[quantity::Bridge], out: &mut Vec<AuditFinding>) -> usize {
+    const UNKNOWN: LatticeInterval = LatticeInterval::Range {
+        lo: f64::MIN / 4.0,
+        hi: f64::MAX / 4.0,
+    };
+    let mut series = BTreeMap::<(&EntityId, &str, &str), Vec<&quantity::Bridge>>::new();
+    for b in bridges {
+        let missing = b.missing();
+        if missing.iter().all(|m| matches!(*m, "open" | "close")) {
+            series
+                .entry((&b.entity, &b.metric, &b.basis))
+                .or_default()
+                .push(b);
+        }
+    }
+    let mut ran = 0;
+    for ((entity, metric, _), mut windows) in series {
+        windows.sort_by_key(|b| (b.start, b.end));
+        let mut cells: Vec<LatticeCell> = Vec::new();
+        let mut relations = Vec::new();
+        let mut trails: Vec<Vec<StatementId>> = Vec::new();
+        let mut previous: Option<(i64, usize, bool)> = None; // end, close cell, close stated
+        let mut joined = 0;
+        for b in windows {
+            let mut cell = |name: &str, force_zero: bool| {
+                let stated = if force_zero { None } else { b.leg(name) };
+                cells.push(LatticeCell {
+                    label: format!("{metric} {name} {}", b.window),
+                    interval: match stated {
+                        Some(v) => LatticeInterval::Range { lo: v.lo, hi: v.hi },
+                        None if matches!(name, "open" | "close") => UNKNOWN,
+                        None => LatticeInterval::Range { lo: 0.0, hi: 0.0 },
+                    },
+                    statement: if force_zero {
+                        None
+                    } else {
+                        b.legs.get(name).and_then(|(_, ids)| ids.first().cloned())
+                    },
+                });
+                cells.len() - 1
+            };
+            let has_net = b.legs.contains_key("net");
+            let open = cell("open", false);
+            let inflow = cell(if has_net { "net" } else { "inflow" }, false);
+            let outflow = cell("outflow", has_net);
+            let reval = b.legs.contains_key("reval").then(|| cell("reval", false));
+            let close = cell("close", false);
+            trails.push(b.statements());
+            relations.push(LatticeRelation::Bridge {
+                open,
+                close,
+                inflow,
+                outflow,
+                reval,
+            });
+            if let Some((end, last, stated)) = previous
+                && (b.start - end).abs() <= 1
+                && !stated
+                && b.leg("open").is_none()
+            {
+                relations.push(LatticeRelation::Equal { a: last, b: open });
+                joined += 1;
+            }
+            previous = Some((b.end, close, b.leg("close").is_some()));
+        }
+        if joined == 0 {
+            continue;
+        }
+        ran += joined;
+        let result = tarski_tighten(&cells, &relations, 32);
+        // Everything after the first clash in a chain is the same contradiction.
+        if let Some(clash) = result.clashes.first() {
+            let ids: BTreeSet<StatementId> = trails.into_iter().flatten().collect();
+            out.push(AuditFinding {
+                code: AuditCode::StockFlowResidual,
+                level: Severity::Info,
+                statements: ids.into_iter().collect(),
+                arithmetic: format!(
+                    "{} {}: carrying the balance through {} stated windows contradicts the stated {}",
+                    causal::name(s, entity),
+                    metric,
+                    joined + 1,
+                    clash.label
+                ),
+                residual: None,
+            });
+        }
+    }
+    ran
+}
+
+/// Mix-shift decomposition for wholes whose reported parts have a rate and a weight at two dates.
+/// The weight is the count named by the rate's denominator, or the linked weight measurement.
+fn audit_mix_shift(
+    s: &State,
+    scope: Option<&InquiryId>,
+    index: &quantity::Index<'_>,
+    out: &mut Vec<AuditFinding>,
+) -> usize {
+    use quantity::{Slot, mid, overlap};
+    let weight = |slot: &Slot| -> Option<f64> {
+        let readings = index.slots.get(slot)?;
+        let linked = readings.iter().find_map(|r| match &r.m.kind {
+            QuantityKind::Intensive {
+                weight: Some(w), ..
+            } => s.measurements.get(w),
+            _ => None,
+        });
+        if let Some(w) = linked {
+            let u = units::parse_unit(&w.unit).ok()?;
+            return Some(0.5 * (w.lo + w.hi) * u.scale);
+        }
+        let mut counts = index.of_entity(&slot.entity).filter(|(k, _)| {
+            !slot.per.is_empty()
+                && k.kind != "intensive"
+                && k.metric == slot.per
+                && k.period == slot.period
+        });
+        let (_, found) = counts.next()?;
+        counts
+            .next()
+            .is_none()
+            .then(|| quantity::agreed(found).map(|(v, _)| mid(v)))?
+    };
+    let mut ran = 0;
+    for (whole, parts) in quantity::partitions(s, scope) {
+        // Rate definitions reported by any part, with the periods they are reported for.
+        let mut periods = BTreeMap::<Slot, BTreeSet<(i64, String)>>::new();
+        for part in &parts {
+            for (k, _) in index.of_entity(part).filter(|(k, _)| k.kind == "intensive") {
+                if let Some(t) = PartialDate(k.period.clone()).to_start_ts() {
+                    periods
+                        .entry(Slot {
+                            entity: whole.clone(),
+                            period: String::new(),
+                            ..k.clone()
+                        })
+                        .or_default()
+                        .insert((t.0, k.period.clone()));
+                }
+            }
+        }
+        for (definition, dates) in periods {
+            let dates: Vec<String> = dates.into_iter().map(|d| d.1).collect();
+            for pair in dates.windows(2) {
+                let mut rows = Vec::new();
+                let mut ids = BTreeSet::new();
+                let mut firm = true;
+                for part in &parts {
+                    let at = |period: &String| Slot {
+                        entity: part.clone(),
+                        period: period.clone(),
+                        ..definition.clone()
+                    };
+                    let (a, b) = (at(&pair[0]), at(&pair[1]));
+                    let (Some((r0, i0)), Some((r1, i1))) = (index.agreed(&a), index.agreed(&b))
+                    else {
+                        continue;
+                    };
+                    let (Some(w0), Some(w1)) = (weight(&a), weight(&b)) else {
+                        // One unweighted part makes the decomposition incomplete.
+                        rows.clear();
+                        break;
+                    };
+                    firm &= !overlap(r0, r1);
+                    ids.extend(i0.into_iter().chain(i1));
+                    rows.push((causal::name(s, part).to_owned(), w0, mid(r0), w1, mid(r1)));
+                }
+                let total = |f: fn(&(String, f64, f64, f64, f64)) -> f64| -> f64 {
+                    rows.iter().map(f).sum()
+                };
+                let (t0, t1) = (total(|r| r.1), total(|r| r.3));
+                if rows.len() < 2 || t0 <= 0.0 || t1 <= 0.0 {
+                    continue;
+                }
+                let groups: Vec<SimpsonSubgroup> = rows
+                    .into_iter()
+                    .map(|(name, w0, r0, w1, r1)| SimpsonSubgroup {
+                        name,
+                        share_t0: w0 / t0,
+                        rate_t0: r0,
+                        share_t1: w1 / t1,
+                        rate_t1: r1,
+                    })
+                    .collect();
+                let Ok(mix) = audit_simpson_mix_shift(&groups) else {
+                    continue;
+                };
+                ran += 1;
+                if mix.reversal && firm {
+                    out.push(AuditFinding {
+                        code: AuditCode::MixReversal,
+                        level: Severity::Warning,
+                        statements: ids.into_iter().collect(),
+                        arithmetic: format!(
+                            "{} '{}' {} to {}: every reported part moved one way, yet together they moved {:+.6} (rate effect {:+.6}, mix effect {:+.6})",
+                            causal::name(s, &whole),
+                            definition.metric,
+                            pair[0],
+                            pair[1],
+                            mix.total_delta,
+                            mix.rate_effect,
+                            mix.mix_effect
+                        ),
+                        residual: None,
+                    });
+                }
+            }
+        }
+    }
+    ran
+}
+
 /// Run scale, double-deduction, surrogate-leap, intensive-sum, and scale-bridge audits on a vault.
 pub fn audit_vault(s: &State, scope: Option<&InquiryId>) -> Vec<AuditFinding> {
+    audit_vault_covered(s, scope).0
+}
+
+/// [`audit_vault`] together with a count of the conservation checks that really ran.
+pub fn audit_vault_covered(
+    s: &State,
+    scope: Option<&InquiryId>,
+) -> (Vec<AuditFinding>, ConservationCoverage) {
     let mut out = Vec::new();
     let canon = canonical_entities(s).0;
     let root = |id: &EntityId| canon.get(id).unwrap_or(id).clone();
@@ -285,7 +559,15 @@ pub fn audit_vault(s: &State, scope: Option<&InquiryId>) -> Vec<AuditFinding> {
         }
     }
 
-    out
+    // 4. Conservation kernels, each only on measurements that state all of its inputs.
+    let index = quantity::Index::build(s, scope);
+    let bridges = quantity::bridges(&index);
+    let coverage = ConservationCoverage {
+        stock_flow_bridges: audit_bridges(&bridges, &mut out),
+        chained_bridges: audit_chains(s, &bridges, &mut out),
+        mix_decompositions: audit_mix_shift(s, scope, &index, &mut out),
+    };
+    (out, coverage)
 }
 
 // ───────────────────────── Explicit Engineering Laws (`onto sim law`) ─────────────────────────
@@ -429,8 +711,9 @@ fn infer_kind_hint(line: &str, unit: &str) -> &'static str {
     }
 }
 
-/// Deterministic zero-API-key audit of any local directory of `.txt`/`.md`/`.csv` files (Fable Risk 2 fix).
-pub fn audit_local_files(dir: &Path) -> Result<LocalFolderAudit, String> {
+/// Every `.txt`/`.md`/`.csv`/`.tsv` file under `dir` (or `dir` itself, if it is a file) with a
+/// label relative to `dir`. Hidden folders and symbolic links are skipped.
+pub fn local_files(dir: &Path) -> Result<Vec<(String, std::path::PathBuf)>, String> {
     if !dir.exists() {
         return Err(format!("path does not exist: {}", dir.display()));
     }
@@ -465,21 +748,32 @@ pub fn audit_local_files(dir: &Path) -> Result<LocalFolderAudit, String> {
         }
     }
     files.sort();
+    Ok(files
+        .into_iter()
+        .map(|f| {
+            let label = f
+                .strip_prefix(dir)
+                .ok()
+                .filter(|rel| !rel.as_os_str().is_empty())
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .or_else(|| f.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| f.display().to_string());
+            (label, f)
+        })
+        .collect())
+}
+
+/// Deterministic zero-API-key audit of any local directory of `.txt`/`.md`/`.csv` files (Fable Risk 2 fix).
+pub fn audit_local_files(dir: &Path) -> Result<LocalFolderAudit, String> {
+    let files = local_files(dir)?;
     let mut hashes: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut measures = Vec::new();
     let mut by_unit: BTreeMap<String, Vec<(String, f64, String)>> = BTreeMap::new();
 
-    for f in &files {
+    for (label, f) in &files {
         let Ok(raw) = std::fs::read_to_string(f) else {
             continue;
         };
-        let label = f
-            .strip_prefix(dir)
-            .ok()
-            .filter(|rel| !rel.as_os_str().is_empty())
-            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-            .or_else(|| f.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| f.display().to_string());
         let sha = crate::store::sha256_hex(raw.as_bytes());
         hashes.entry(sha).or_default().push(label.clone());
 
