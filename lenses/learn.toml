@@ -1,0 +1,28 @@
+name = "learn"
+title = "Learn (Concept Mastery & Disagreements)"
+description = "Build concept structure, mark contested expert debates, and track personal predictions and counterexamples."
+slots = ["concept", "prerequisite", "counterexample", "question", "test"]
+prompt_hint = "Extract definitions, prerequisites, concrete counterexamples, and areas where experts disagree."
+extract_qualifiers = ["unit", "basis", "place", "valid_from"]
+blocks = ["summary", "items", "matrix", "known", "contested", "sources"]
+
+[[slot]]
+name = "counterexample"
+role = "observation"
+title = "counterexample"
+fields = ["metric", "deadline"]
+
+[[check]]
+code = "slot_filled"
+slot = "counterexample"
+level = "warn"
+
+[[check]]
+code = "has_forecast"
+level = "warn"
+
+[propose]
+slots = ["question", "test"]
+buckets = ["inversion", "analogy", "scale", "mechanism", "stakeholder"]
+max_candidates = 8
+min_buckets = 3

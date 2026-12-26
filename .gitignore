@@ -1,0 +1,14 @@
+# Generated / local data (keep personal vault & copyrighted raw captures out of git!)
+/target/
+/raw/
+/ledger/
+/wiki/
+/.onto/
+/.onto-data/
+/onto.toml
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.bak
+.DS_Store
+Thumbs.db

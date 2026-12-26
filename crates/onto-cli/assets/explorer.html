@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="__ONTO_CSP__">
+<title>__ONTO_TITLE__</title>
+<style>__ONTO_CSS__</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="badge-brand">open-onto v2.0</span>
+    <h1 id="page-title">Epistemic Audit &amp; Layered Workbench</h1>
+    <span id="public-pill" class="pill pill-neutral hidden">Public Redacted View</span>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="audit" role="tab" aria-selected="true">1. Audit &amp; Numeric Ledger</button>
+    <button class="tab" data-tab="strata" role="tab" aria-selected="false">2. 2.5D Strata &amp; Hypergraph</button>
+    <button class="tab" data-tab="crux" role="tab" aria-selected="false">3. Crux &amp; What-If Lab</button>
+  </nav>
+</header>
+
+<section id="kpi-strip" class="kpi-strip"></section>
+<section id="fill-bar-wrap" class="fill-bar-wrap"></section>
+
+<main class="layout">
+  <div class="main-pane">
+    <section id="panel-audit" class="panel active">
+      <div class="card">
+        <div class="card-head">
+          <h2>Caught Traps &amp; Epistemic Alerts</h2>
+          <span id="alerts-count" class="muted"></span>
+        </div>
+        <div id="alerts-list" class="alerts-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Cross-Document Numeric &amp; Claim Ledger</h2>
+          <div class="controls">
+            <input id="ledger-search" type="search" placeholder="Filter entity, metric, quote...">
+            <select id="ledger-filter">
+              <option value="all">All statuses</option>
+              <option value="verified">Verified</option>
+              <option value="signal">Signal</option>
+              <option value="conflict">Conflict</option>
+              <option value="regime_split">Regime-Split</option>
+              <option value="double_deduction">Double-Deduction</option>
+              <option value="missing">Missing</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="ledger-table">
+            <thead>
+              <tr>
+                <th>Status</th>
+                <th>Subject / Metric</th>
+                <th>Value (Normalized)</th>
+                <th>Period / Basis</th>
+                <th>Modality · Speaker</th>
+                <th>Claim / Source</th>
+              </tr>
+            </thead>
+            <tbody id="ledger-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-strata" class="panel">
+      <div class="card">
+        <div class="card-head">
+          <h2>Higher-Dimensional Layered Explorer (Precomputed 2.5D Strata)</h2>
+          <div class="controls">
+            <button id="btn-mode-strata" class="btn active">2.5D Strata</button>
+            <button id="btn-mode-paoh" class="btn">PAOHVis Hypergraph</button>
+            <select id="strata-layer-filter">
+              <option value="all">All Scales</option>
+              <option value="macro">Macro</option>
+              <option value="meso">Meso</option>
+              <option value="micro">Micro</option>
+              <option value="unanchored">Unanchored</option>
+            </select>
+            <input id="strata-regime-filter" type="search" placeholder="Filter regime/label...">
+          </div>
+        </div>
+        <div id="fold-banner" class="banner hidden"></div>
+        <div id="strata-view">
+          <canvas id="strata-canvas" width="960" height="520"></canvas>
+          <div class="legend">
+            <span class="leg"><i class="sw sw-pos"></i> Promotes (+)</span>
+            <span class="leg"><i class="sw sw-neg"></i> Inhibits (&minus;)</span>
+            <span class="leg"><i class="sw sw-reg"></i> Regime Boundary</span>
+            <span class="leg"><i class="sw sw-opp"></i> Opposing Mechanisms</span>
+            <span class="leg"><i class="sw sw-hyp"></i> N-ary HyperLink</span>
+          </div>
+        </div>
+        <div id="paoh-view" class="hidden">
+          <div id="paoh-container" class="paoh-wrap"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-crux" class="panel">
+      <div class="card">
+        <div class="card-head">
+          <h2>Crux Split-Screen Battle Cards</h2>
+          <span id="crux-count" class="muted"></span>
+        </div>
+        <div id="crux-grid" class="crux-grid"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Interactive What-If Sensitivity Lab</h2>
+          <span class="muted">Exact deterministic mirror of Rust score::rank_with_weights</span>
+        </div>
+        <div id="whatif-controls" class="whatif-controls"></div>
+        <div id="whatif-results" class="whatif-results"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Signpost Separation &amp; Counterfactual Sensitivity</h2>
+        </div>
+        <div id="signpost-list" class="alerts-list"></div>
+      </div>
+    </section>
+  </div>
+
+  <aside id="drawer" class="drawer">
+    <div class="drawer-head">
+      <h3>Evidence &amp; Provenance Drawer</h3>
+      <button id="drawer-close" class="btn-icon" title="Clear selection">&times;</button>
+    </div>
+    <div id="drawer-body" class="drawer-body">
+      <p class="muted">Select any alert, ledger row, or graph node to inspect verbatim source quotes, spans, and causal links.</p>
+    </div>
+  </aside>
+</main>
+
+<script id="onto-data" type="application/json">__ONTO_JSON__</script>
+<script>__ONTO_JS__</script>
+</body>
+</html>

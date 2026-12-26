@@ -1,0 +1,29 @@
+name = "opportunity"
+title = "Opportunity (Asymmetric Gap Discovery)"
+description = "Connect observed friction, current workarounds, changed constraints, and cheap falsification tests."
+slots = ["friction", "workaround", "constraint_shift", "question", "test"]
+prompt_hint = "Focus on concrete user/market/technical frictions, why they persisted, what recently changed, and cheapest tests."
+extract_qualifiers = ["unit", "basis", "place", "valid_from"]
+blocks = ["summary", "items", "matrix", "known", "contested", "sources"]
+
+[[slot]]
+name = "test"
+role = "test"
+title = "test"
+fields = ["metric", "deadline"]
+
+[[check]]
+code = "slot_filled"
+slot = "test"
+level = "warn"
+
+[[check]]
+code = "min_clusters"
+level = "warn"
+min = 2
+
+[propose]
+slots = ["question", "test"]
+buckets = ["inversion", "analogy", "scale", "mechanism", "stakeholder"]
+max_candidates = 8
+min_buckets = 3

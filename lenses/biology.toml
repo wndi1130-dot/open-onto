@@ -1,0 +1,48 @@
+lens_schema = 2
+name = "biology"
+title = "Biology & Clinical Evidence"
+description = "Separate surrogate biomarkers from clinical endpoints, relative from absolute MCID effects, pooled rates from genotype/subgroup inversions, and observational from randomized evidence."
+slots = ["option", "criterion", "claim", "observation", "question", "test", "note"]
+prompt_hint = "Record species, target population, subgroup/genotype strata, trial design, comparator, dose, follow-up duration, and both relative AND absolute effect sizes against clinical MCID. Never treat surrogate biomarker clearance as proven clinical benefit or pool heterogeneous safety subgroups; this tool does not provide medical diagnosis or treatment advice."
+extract_qualifiers = ["metric", "basis", "unit", "population", "species", "dose", "comparator", "valid_from", "regime.population"]
+blocks = ["summary", "known", "contested", "items", "matrix", "sources"]
+
+[tensor]
+scale_labels = { micro = "Molecule / Cell / Pathway", meso = "Tissue / Organ / Patient", macro = "Subgroup / Clinical Population" }
+regime_keys = ["population", "biomarker_stratum", "dose_range"]
+
+[relations]
+surrogate_of = { amyloid_clearance = "clinical_benefit", centiloid_reduction = "cognitive_improvement", pfs = "overall_survival", biomarker_response = "disease_modification", relative_risk_reduction = "absolute_clinical_benefit" }
+
+[[slot]]
+name = "test"
+role = "test"
+title = "Discriminating Clinical Evidence"
+fields = ["endpoint", "comparator", "duration"]
+
+[[check]]
+code = "rung_matches_claim"
+level = "warn"
+
+[[check]]
+code = "selection_risk_noted"
+level = "warn"
+
+[[check]]
+code = "scale_bridge_valid"
+level = "warn"
+
+[[check]]
+code = "has_rival_test"
+level = "warn"
+
+[[check]]
+code = "min_clusters"
+level = "warn"
+min = 2
+
+[propose]
+slots = ["option", "question", "test"]
+buckets = ["direct_mechanism", "confounding_unblinding", "subgroup_heterogeneity", "downstream_independence", "measurement_artifact"]
+max_candidates = 8
+min_buckets = 3

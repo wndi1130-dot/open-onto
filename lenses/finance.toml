@@ -1,0 +1,54 @@
+lens_schema = 2
+name = "finance"
+title = "Finance & Economy"
+description = "Separate stocks, flows, and ratios; check already-deducted metrics, periods, off-balance-sheet commitments, and source independence."
+slots = ["option", "criterion", "claim", "observation", "question", "test", "note"]
+prompt_hint = "For every numeric figure record entity, metric, stock/flow/intensive kind, period, currency multiplier, and accounting basis (GAAP/non-GAAP, consolidated/segment). Note what profit metrics already deduct (net_of), never mix nominal vs real or YoY vs QoQ, and separate company guidance from audited filings."
+extract_qualifiers = ["metric", "basis", "net_of", "unit", "currency", "valid_from", "valid_to", "segment", "regime.policy_rate"]
+blocks = ["summary", "items", "matrix", "known", "contested", "sources"]
+
+[tensor]
+scale_labels = { micro = "Unit / Firm / Household", meso = "Segment / Sector", macro = "Value Chain / Macro" }
+regime_keys = ["policy_rate", "accounting_standard", "credit_cycle"]
+
+[relations]
+net_of = { operating_income = ["depreciation", "amortization", "d&a", "opex", "감가상각"], operating_profit = ["depreciation", "amortization", "d&a", "감가상각"], net_income = ["depreciation", "amortization", "interest", "tax", "감가상각", "이자", "법인세"], free_cash_flow = ["capex", "capital_expenditure", "자본지출"], ebit = ["depreciation", "amortization", "감가상각"] }
+surrogate_of = { rpo = "revenue_recognized", backlog = "net_profit", gross_bookings = "net_revenue", adjusted_ebitda = "free_cash_flow" }
+
+[[slot]]
+name = "option"
+role = "option"
+title = "Competing Theses"
+fields = ["valuation_driver", "horizon"]
+
+[[slot]]
+name = "test"
+role = "test"
+title = "Falsifiable Signposts"
+fields = ["metric", "deadline", "threshold"]
+
+[[check]]
+code = "no_double_deduction"
+level = "warn"
+
+[[check]]
+code = "stock_flow_consistent"
+level = "warn"
+
+[[check]]
+code = "scale_bridge_valid"
+level = "info"
+
+[[check]]
+code = "has_rival_test"
+level = "warn"
+
+[[check]]
+code = "has_counter_search"
+level = "warn"
+
+[propose]
+slots = ["option", "question", "test"]
+buckets = ["demand", "supply", "balance_sheet", "policy_response", "measurement_artifact"]
+max_candidates = 8
+min_buckets = 3

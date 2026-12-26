@@ -1,0 +1,827 @@
+//! Search coverage, anomalous observations and decision-sensitive counterfactuals.
+use crate::{
+    causal,
+    discover::{EpistemicTag, Finding},
+    lens,
+    model::*,
+    score,
+    state::inactive,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum Coverage {
+    Unsearched,
+    SearchedEmpty,
+    Observed,
+}
+pub fn coverage(s: &State, q: &InquiryId) -> Coverage {
+    let mut empty = false;
+    for (_, _, r) in &s.receipts {
+        if r.inquiry.as_ref() != Some(q) || r.error.is_some() || r.query.trim().is_empty() {
+            continue;
+        }
+        if !r.hits.is_empty() {
+            return Coverage::Observed;
+        }
+        empty = true;
+    }
+    for (_, r) in &s.searches {
+        if r.inquiry.as_ref() != Some(q) || r.error.is_some() {
+            continue;
+        }
+        if r.hits > 0 {
+            return Coverage::Observed;
+        }
+        empty = true;
+    }
+    if empty {
+        Coverage::SearchedEmpty
+    } else {
+        Coverage::Unsearched
+    }
+}
+
+pub fn blast_radius(s: &State, loss: &StatementId) -> BTreeSet<StatementId> {
+    let mut reverse = BTreeMap::<&StatementId, Vec<&StatementId>>::new();
+    for st in s.statements.values() {
+        for p in st.support_sets.iter().flatten() {
+            reverse.entry(p).or_default().push(&st.id)
+        }
+    }
+    let mut lost = BTreeSet::from([loss.clone()]);
+    let mut todo = VecDeque::from([loss.clone()]);
+    while let Some(id) = todo.pop_front() {
+        for &child in reverse.get(&id).into_iter().flatten() {
+            if lost.contains(child) || inactive(s, child) {
+                continue;
+            }
+            let st = &s.statements[child];
+            let direct = st.evidence.iter().any(|e| {
+                e.stance == Stance::Supports
+                    && s.sources
+                        .get(&e.source)
+                        .is_some_and(|src| src.origin.can_be_evidence())
+            });
+            let alt = st.support_sets.iter().any(|set| {
+                !set.is_empty()
+                    && set.iter().all(|p| {
+                        s.statements.contains_key(p) && !lost.contains(p) && !inactive(s, p)
+                    })
+            });
+            if !direct && !alt {
+                lost.insert(child.clone());
+                todo.push_back(child.clone());
+            }
+        }
+    }
+    lost.remove(loss);
+    lost
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NumericConflict {
+    pub entity: EntityId,
+    pub entity_name: String,
+    pub metric: String,
+    pub unit: String,
+    pub a: StatementId,
+    pub b: StatementId,
+    pub reading_a: String,
+    pub reading_b: String,
+    pub cross_cluster: bool,
+}
+
+fn normalized(s: &str) -> String {
+    s.trim()
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+fn period(st: &Statement) -> (i64, i64) {
+    let qualifier = |key: &str| st.qualifiers.get(key).cloned().map(PartialDate);
+    let mut start = st
+        .valid_from
+        .clone()
+        .or_else(|| qualifier("valid_from"))
+        .or_else(|| qualifier("year"));
+    let mut end = st.valid_to.clone().or_else(|| qualifier("valid_to"));
+    if start.is_none() && end.is_none() {
+        // An unambiguous year in prose is useful when no date qualifier survived.
+        let years: BTreeSet<_> = st
+            .text
+            .split(|c: char| !c.is_ascii_digit() && c != ',' && c != '.')
+            .map(|x| x.trim_matches([',', '.']))
+            .filter(|x| x.len() == 4 && x.parse::<u16>().is_ok_and(|y| (1500..=2500).contains(&y)))
+            .collect();
+        if years.len() == 1 {
+            start = years.first().map(|x| PartialDate((*x).into()));
+        }
+    }
+    if end.is_none()
+        && start
+            .as_ref()
+            .is_some_and(|d| d.0.trim_start_matches('-').len() <= 7)
+    {
+        end = start.clone();
+    }
+    (
+        start
+            .and_then(|d| d.to_start_ts())
+            .map_or(i64::MIN, |t| t.0),
+        end.and_then(|d| d.to_end_ts()).map_or(i64::MAX, |t| t.0),
+    )
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct MeasureKey {
+    entity: EntityId,
+    metric: String,
+    dim: crate::units::Dim,
+    basis: String,
+}
+struct Observation<'a> {
+    st: &'a Statement,
+    period: (i64, i64),
+    lo: f64,
+    hi: f64,
+    display: String,
+    unit: String,
+}
+
+fn obs_bounds(raw: Option<&str>, value: f64, scale: f64) -> (f64, f64) {
+    if let Some(r) = raw
+        && r.contains('.')
+    {
+        // Infer any currency/magnitude multiplier already baked into `value` (e.g. "$3.1B" -> value=3.1e9, base=3.1 -> mult=1e9).
+        let digits: String = r
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+            .collect();
+        let base_num = digits.replace(',', "").parse::<f64>().ok();
+        let mult = match base_num {
+            Some(b) if b.abs() > 1e-12 && (value / b).abs() > 1.5 => (value / b).abs(),
+            _ => 1.0,
+        };
+        let (iv, _) = crate::units::rounding_interval(r, value / mult);
+        // Shrink by 0.2% of half-ULP so adjacent boundaries (3.1 vs 3.2) stay disjoint,
+        // while 3.1B covers 3.14B and 3.1% covers 3.14%.
+        let mid = 0.5 * (iv.lo + iv.hi) * mult;
+        let half = 0.5 * (iv.hi - iv.lo) * mult * 0.998;
+        let a = (mid - half) * scale;
+        let b = (mid + half) * scale;
+        return (a.min(b), a.max(b));
+    }
+    let v = value * scale;
+    (v, v)
+}
+
+fn measurement_period(kind: &QuantityKind, st: &Statement) -> (i64, i64) {
+    let bounds = |s: Option<&PartialDate>, e: Option<&PartialDate>| -> Option<(i64, i64)> {
+        if s.is_none() && e.is_none() {
+            return None;
+        }
+        let end_eff = e.or(s);
+        Some((
+            s.and_then(PartialDate::to_start_ts)
+                .map_or(i64::MIN, |t| t.0),
+            end_eff
+                .and_then(PartialDate::to_end_ts)
+                .map_or(i64::MAX, |t| t.0),
+        ))
+    };
+    match kind {
+        QuantityKind::Stock { at } => {
+            bounds(at.as_ref(), at.as_ref()).unwrap_or_else(|| period(st))
+        }
+        QuantityKind::Flow { from, to } => {
+            bounds(from.as_ref(), to.as_ref()).unwrap_or_else(|| period(st))
+        }
+        QuantityKind::Intensive { at, .. } => {
+            bounds(at.as_ref(), at.as_ref()).unwrap_or_else(|| period(st))
+        }
+    }
+}
+
+/// If the same product is written twice with different inputs, its explicit
+/// remaining factors identify a common calculation even without an L record.
+/// This is a comparison of inputs, never an inferred SameAs assertion.
+fn product_input(st: &Statement, m: &crate::units::Measure) -> Option<(EntityId, String)> {
+    let (lhs, _) = st.text.split_once('=')?;
+    let (prefix, factors) = lhs.split_once(['*', '×'])?;
+    if factors.trim().is_empty() {
+        return None;
+    }
+    let first = crate::units::extract_measures(prefix).pop()?;
+    if first.value != m.value || first.unit != m.unit {
+        return None;
+    }
+    let name = prefix
+        .split(|c: char| !c.is_alphanumeric())
+        .rev()
+        .find(|x| x != &m.unit && x.len() > 1 && x.chars().all(|c| c.is_uppercase()))?;
+    Some((
+        EntityId(format!("{name} input")),
+        format!(
+            "× {}",
+            factors.split_whitespace().collect::<Vec<_>>().join(" ")
+        ),
+    ))
+}
+
+fn within(s: &State, id: &StatementId, scope: Option<&InquiryId>) -> bool {
+    !inactive(s, id)
+        && scope.is_none_or(|q| {
+            s.inquiry_statements
+                .get(q)
+                .is_some_and(|set| set.contains(id))
+        })
+}
+
+pub fn numeric_conflicts(s: &State, scope: Option<&InquiryId>) -> Vec<NumericConflict> {
+    use crate::units;
+    let canonical = crate::state::canonical_entities(s).0;
+    let roots = causal::canonical_sources(s);
+    let mut grouped = BTreeMap::<MeasureKey, Vec<Observation<'_>>>::new();
+    let mut associations = BTreeMap::<&StatementId, BTreeSet<(&EntityId, &str)>>::new();
+    for l in s.links.values() {
+        associations
+            .entry(&l.statement)
+            .or_default()
+            .insert((&l.src, &l.label));
+    }
+    for (id, entity) in &s.mentions {
+        if !associations.contains_key(id)
+            || s.statements.get(id).is_some_and(|st| {
+                st.qualifiers.contains_key("metric") || st.qualifiers.contains_key("attribute")
+            })
+        {
+            associations
+                .entry(id)
+                .or_default()
+                .insert((entity, "measurement"));
+        }
+    }
+    for (id, st) in &s.statements {
+        if !within(s, id, scope) {
+            continue;
+        }
+        let mut subjects = associations.remove(id).unwrap_or_default();
+        if subjects.is_empty()
+            && !st.text.contains(['*', '×'])
+            && !(st.qualifiers.contains_key("metric") || st.qualifiers.contains_key("attribute"))
+        {
+            continue;
+        }
+        let obs = units::observations(st);
+        if obs.is_empty() {
+            continue;
+        }
+        let period = period(st);
+        let attr = st
+            .qualifiers
+            .get("metric")
+            .or_else(|| st.qualifiers.get("attribute"))
+            .filter(|m| !m.trim().is_empty());
+        let basis = st
+            .qualifiers
+            .get("basis")
+            .map(|b| normalized(b))
+            .unwrap_or_default();
+        let product = (obs.len() == 1)
+            .then(|| product_input(st, &obs[0]))
+            .flatten();
+        if subjects.is_empty()
+            && let Some((id, label)) = &product
+        {
+            subjects.insert((id, label));
+        }
+        if subjects.is_empty() && attr.is_some() {
+            let text = format!(" {} ", normalized(&st.text));
+            let found: BTreeSet<_> = s
+                .entities
+                .values()
+                .filter(|e| {
+                    !e.name.is_empty() && text.contains(&format!(" {} ", normalized(&e.name)))
+                })
+                .map(|e| canonical.get(&e.id).unwrap_or(&e.id))
+                .collect();
+            if found.len() == 1
+                && let Some(&id) = found.first()
+            {
+                subjects.insert((id, "measurement"));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for (entity, label) in subjects {
+            let entity = canonical.get(entity).unwrap_or(entity);
+            let metric = normalized(attr.map_or(label, String::as_str));
+            if !seen.insert((entity, metric.clone())) {
+                continue;
+            }
+            let spanned = units::extract_measures_spanned(&st.text);
+            for m in &obs {
+                let Ok(u) = units::parse_unit(&m.unit) else {
+                    continue;
+                };
+                let value = m.value * u.scale;
+                if !value.is_finite() {
+                    continue;
+                }
+                let raw_match = spanned
+                    .iter()
+                    .find(|sp| {
+                        sp.unit == m.unit
+                            && (sp.value - m.value).abs() <= 1e-9 * m.value.abs().max(1.0)
+                    })
+                    .map(|sp| sp.raw.as_str());
+                let (lo, hi) = obs_bounds(raw_match, m.value, u.scale);
+                let key = MeasureKey {
+                    entity: entity.clone(),
+                    metric: metric.clone(),
+                    dim: u.dim,
+                    basis: basis.clone(),
+                };
+                let display = format!(
+                    "{} {} = {} {}",
+                    causal::name(s, entity),
+                    metric,
+                    m.value,
+                    m.unit
+                );
+                grouped.entry(key).or_default().push(Observation {
+                    st,
+                    period,
+                    lo,
+                    hi,
+                    display,
+                    unit: m.unit.clone(),
+                });
+            }
+        }
+    }
+    // Also incorporate explicit v2.0 typed `Measurement` records (H3/M3).
+    for m in s.measurements.values() {
+        if !within(s, &m.statement, scope) {
+            continue;
+        }
+        let Some(st) = s.statements.get(&m.statement) else {
+            continue;
+        };
+        let Ok(u) = units::parse_unit(&m.unit) else {
+            continue;
+        };
+        let mid = 0.5 * (m.lo + m.hi) * u.scale;
+        if !mid.is_finite() {
+            continue;
+        }
+        let entity = canonical.get(&m.entity).unwrap_or(&m.entity);
+        let key = MeasureKey {
+            entity: entity.clone(),
+            metric: normalized(&m.metric),
+            dim: u.dim,
+            basis: m.basis.as_deref().map(normalized).unwrap_or_default(),
+        };
+        let display = format!(
+            "{} {} = {} ({})",
+            causal::name(s, entity),
+            key.metric,
+            m.raw,
+            m.unit
+        );
+        let (lo, hi) = if (m.hi - m.lo).abs() <= 1e-12 {
+            obs_bounds(Some(&m.raw), m.lo, u.scale)
+        } else {
+            let a = m.lo * u.scale;
+            let b = m.hi * u.scale;
+            (a.min(b), a.max(b))
+        };
+        grouped.entry(key).or_default().push(Observation {
+            st,
+            period: measurement_period(&m.kind, st),
+            lo,
+            hi,
+            display,
+            unit: m.unit.clone(),
+        });
+    }
+
+    let mut out = Vec::new();
+    for (key, mut group) in grouped {
+        group.sort_by_key(|x| x.period.0);
+        // M3: group values per statement first so two statements stating the exact same
+        // transition/set (e.g. "{3.0%, 3.5%}" in both docs) produce ZERO false conflicts.
+        let mut by_stmt: BTreeMap<&StatementId, Vec<&Observation<'_>>> = BTreeMap::new();
+        for obs in &group {
+            by_stmt.entry(&obs.st.id).or_default().push(obs);
+        }
+        let stmt_groups: Vec<(&StatementId, Vec<&Observation<'_>>)> = by_stmt.into_iter().collect();
+        let intervals_overlap = |oa: &Observation<'_>, ob: &Observation<'_>| {
+            let mag = oa
+                .lo
+                .abs()
+                .max(oa.hi.abs())
+                .max(ob.lo.abs())
+                .max(ob.hi.abs())
+                .max(1.0);
+            let slack = 1e-6 * mag;
+            oa.lo <= ob.hi + slack && ob.lo <= oa.hi + slack
+        };
+        // Emit at most 2 representative disjoint pairs per `(entity, metric, dim, basis)` bucket
+        // (1st cross-cluster conflict if any, plus the widest extreme spread) so large vaults
+        // stay O(k) instead of O(k^2) while surfacing the most diagnostic discrepancies.
+        let mut best_any: Option<(f64, &Observation<'_>, &Observation<'_>, bool)> = None;
+        let mut best_cross: Option<(f64, &Observation<'_>, &Observation<'_>)> = None;
+        // Fast representative selection when bucket has many statements: compare against min/max anchors
+        let anchor_limit = 24usize;
+        if stmt_groups.len() > anchor_limit {
+            let mut indexed: Vec<(f64, usize)> = stmt_groups
+                .iter()
+                .enumerate()
+                .map(|(idx, (_, g))| {
+                    let lo = g.iter().map(|o| o.lo).fold(f64::INFINITY, f64::min);
+                    (lo, idx)
+                })
+                .collect();
+            indexed.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut picks: Vec<usize> = indexed.iter().take(12).map(|&(_, i)| i).collect();
+            for &(_, i) in indexed.iter().rev().take(12) {
+                if !picks.contains(&i) {
+                    picks.push(i);
+                }
+            }
+            for (pi, &i) in picks.iter().enumerate() {
+                for &j in picks.iter().skip(pi + 1) {
+                    let (_, ga) = &stmt_groups[i];
+                    let (_, gb) = &stmt_groups[j];
+                    let (a0, b0) = (ga[0], gb[0]);
+                    if a0.period.0 > b0.period.1 || b0.period.0 > a0.period.1 {
+                        continue;
+                    }
+                    if ga
+                        .iter()
+                        .any(|oa| gb.iter().any(|ob| intervals_overlap(oa, ob)))
+                    {
+                        continue;
+                    }
+                    let spread = (a0.lo - b0.lo).abs();
+                    let left = causal::clusters(a0.st, &roots);
+                    let right = causal::clusters(b0.st, &roots);
+                    let cross = !left.is_empty() && !right.is_empty() && left.is_disjoint(&right);
+                    if best_any.as_ref().is_none_or(|b| spread > b.0) {
+                        best_any = Some((spread, a0, b0, cross));
+                    }
+                    if cross && best_cross.as_ref().is_none_or(|b| spread > b.0) {
+                        best_cross = Some((spread, a0, b0));
+                    }
+                }
+            }
+            let mut emitted_pairs = BTreeSet::new();
+            if let Some((_, a0, b0)) = best_cross {
+                emitted_pairs.insert((a0.st.id.clone(), b0.st.id.clone()));
+                out.push(NumericConflict {
+                    entity: key.entity.clone(),
+                    entity_name: causal::name(s, &key.entity).into(),
+                    metric: key.metric.clone(),
+                    unit: a0.unit.clone(),
+                    a: a0.st.id.clone(),
+                    b: b0.st.id.clone(),
+                    reading_a: a0.display.clone(),
+                    reading_b: b0.display.clone(),
+                    cross_cluster: true,
+                });
+            }
+            if let Some((_, a0, b0, cross)) = best_any
+                && !emitted_pairs.contains(&(a0.st.id.clone(), b0.st.id.clone()))
+            {
+                out.push(NumericConflict {
+                    entity: key.entity.clone(),
+                    entity_name: causal::name(s, &key.entity).into(),
+                    metric: key.metric.clone(),
+                    unit: a0.unit.clone(),
+                    a: a0.st.id.clone(),
+                    b: b0.st.id.clone(),
+                    reading_a: a0.display.clone(),
+                    reading_b: b0.display.clone(),
+                    cross_cluster: cross,
+                });
+            }
+            continue;
+        }
+        for (i, (_, ga)) in stmt_groups.iter().enumerate() {
+            for (_, gb) in stmt_groups.iter().skip(i + 1) {
+                let a0 = ga[0];
+                let b0 = gb[0];
+                if a0.period.0 > b0.period.1 || b0.period.0 > a0.period.1 {
+                    continue;
+                }
+                // Check if the two value sets overlap (including rounding intervals); if so, no conflict.
+                let any_overlap = ga
+                    .iter()
+                    .any(|oa| gb.iter().any(|ob| intervals_overlap(oa, ob)));
+                if any_overlap {
+                    continue;
+                }
+                let left = causal::clusters(a0.st, &roots);
+                let right = causal::clusters(b0.st, &roots);
+                out.push(NumericConflict {
+                    entity: key.entity.clone(),
+                    entity_name: causal::name(s, &key.entity).into(),
+                    metric: key.metric.clone(),
+                    unit: a0.unit.clone(),
+                    a: a0.st.id.clone(),
+                    b: b0.st.id.clone(),
+                    reading_a: a0.display.clone(),
+                    reading_b: b0.display.clone(),
+                    cross_cluster: !left.is_empty()
+                        && !right.is_empty()
+                        && left.is_disjoint(&right),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Different definitions are a scope question, not a numeric contradiction.
+/// Only use an unambiguous multiword subject explicitly present in both texts.
+fn scope_contrasts(s: &State, scope: Option<&InquiryId>) -> Vec<Finding> {
+    let mut groups = BTreeMap::new();
+    let mut out = Vec::new();
+    let mut phrases = BTreeMap::<String, Vec<&Entity>>::new();
+    for e in s.entities.values() {
+        let key = normalized(&e.name);
+        if key.split_whitespace().count() >= 3 {
+            phrases.entry(key).or_default().push(e);
+        }
+    }
+    for (id, st) in &s.statements {
+        let Some(basis) = st.qualifiers.get("basis").filter(|v| !v.trim().is_empty()) else {
+            continue;
+        };
+        if !within(s, id, scope) {
+            continue;
+        }
+        let measures = crate::units::observations(st);
+        let [m] = measures.as_slice() else {
+            continue;
+        };
+        let Ok(unit) = crate::units::parse_unit(&m.unit) else {
+            continue;
+        };
+        let text = format!(" {} ", normalized(&st.text));
+        let Some((_, entities)) = phrases
+            .iter()
+            .filter(|(name, ents)| ents.len() == 1 && text.contains(&format!(" {name} ")))
+            .max_by_key(|(name, _)| name.len())
+        else {
+            continue;
+        };
+        let ent = entities[0];
+        let present = period(st);
+        let metric = st
+            .qualifiers
+            .get("metric")
+            .or_else(|| st.qualifiers.get("attribute"))
+            .map(|v| normalized(v));
+        let key = (&ent.id, unit.dim, metric);
+        let reading = format!("{} {} ({basis})", m.value, m.unit);
+        if let Some((old, old_basis, old_period, previous)) =
+            groups.insert(key, (id, basis, present, reading.clone()))
+            && normalized(old_basis) != normalized(basis)
+            && present.0 <= old_period.1
+            && present.1 >= old_period.0
+        {
+            out.push(
+                Finding::new(
+                    "basis_mismatch",
+                    EpistemicTag::Contested,
+                    0.94,
+                    format!(
+                        "Reading A — {} {previous}. Reading B — {} {reading}.",
+                        ent.name, ent.name
+                    ),
+                    format!("{} compare definitions and included stages", ent.name),
+                )
+                .with_evidence(vec![old.clone(), id.clone()]),
+            );
+        }
+    }
+    out
+}
+
+pub fn horizon(s: &State, scope: Option<&InquiryId>) -> Vec<Finding> {
+    use EpistemicTag::*;
+    let visible = |id: &StatementId| {
+        scope.is_none_or(|q| {
+            s.inquiry_statements
+                .get(q)
+                .is_some_and(|ids| ids.contains(id))
+        })
+    };
+    let mut out = Vec::new();
+    for q in s
+        .inquiries
+        .values()
+        .filter(|q| scope.is_none_or(|id| *id == q.id))
+    {
+        let cov = coverage(s, &q.id);
+        if cov != Coverage::Observed {
+            out.push(Finding::new(
+                "silence",
+                Spark,
+                0.65,
+                format!("{} {cov:?}. Absence remains uncertain.", q.title),
+                format!("{} alternative explanation", q.question),
+            ));
+        }
+        let l = lens::for_inquiry(s, &q.id);
+        for slot in &l.slots {
+            if !lens::filled(s, &q.id, slot) {
+                out.push(Finding::new(
+                    "empty_angle",
+                    Spark,
+                    0.25,
+                    format!("{} has no {slot}", q.title),
+                    format!("{} {slot}", q.question),
+                ));
+            }
+        }
+        let ranks = score::rank(s, &q.id, &[]);
+        for r in &ranks {
+            for cid in &r.unknown_criteria {
+                if let Some(c) = s.criteria.get(cid) {
+                    let boundary = match c.direction {
+                        Direction::AtLeast { limit } => Some(("at least", limit)),
+                        Direction::AtMost { limit } => Some(("at most", limit)),
+                        _ => None,
+                    };
+                    let query = format!(
+                        "{} {} measured range",
+                        r.option_text,
+                        s.items.get(cid).map(|i| i.text.as_str()).unwrap_or(&cid.0)
+                    );
+                    let swing = r.worst_rank.saturating_sub(r.best_rank);
+                    if let Some((rule, x)) = boundary {
+                        let criterion =
+                            s.items.get(cid).map_or(cid.as_str(), |it| it.text.as_str());
+                        let unit = c.unit.as_deref().unwrap_or("");
+                        let evidence = s
+                            .cells
+                            .get(&(r.option.clone(), cid.clone()))
+                            .and_then(|cell| cell.statement.clone())
+                            .into_iter()
+                            .collect();
+                        out.push(Finding::new("constraint_flip",Contested,1.+swing as f64,format!("Reading A — {} meets {criterion} {rule} {x} {unit}. Reading B — it fails and is disqualified. Rank {}–{}.",r.option_text,r.best_rank,r.worst_rank),query).with_evidence(evidence));
+                    } else {
+                        out.push(Finding::new(
+                            "unknown",
+                            Spark,
+                            c.weight * (swing + 1) as f64,
+                            format!(
+                                "{} lacks {}",
+                                r.option_text,
+                                s.items.get(cid).map_or(cid.as_str(), |x| x.text.as_str())
+                            ),
+                            query,
+                        ))
+                    }
+                }
+            }
+        }
+    }
+    let mut counts = BTreeMap::<&EntityId, (usize, usize)>::new();
+    for l in s
+        .links
+        .values()
+        .filter(|l| visible(&l.statement) && !inactive(s, &l.statement))
+    {
+        for e in [&l.src, &l.dst] {
+            let v = counts.entry(e).or_default();
+            v.0 += 1;
+            v.1 += usize::from(l.family == LinkFamily::Contrasts);
+        }
+        if l.family == LinkFamily::Contrasts {
+            out.push(
+                Finding::new(
+                    "contrast",
+                    Contested,
+                    0.8,
+                    format!(
+                        "{} contrasts with {}",
+                        causal::name(s, &l.src),
+                        causal::name(s, &l.dst)
+                    ),
+                    format!(
+                        "{} {} difference",
+                        causal::name(s, &l.src),
+                        causal::name(s, &l.dst)
+                    ),
+                )
+                .with_evidence(vec![l.statement.clone()]),
+            )
+        }
+    }
+    out.extend(scope_contrasts(s, scope));
+    for pair in numeric_conflicts(s, scope) {
+        let text = format!(
+            "Reading A — {}. Reading B — {}.",
+            pair.reading_a, pair.reading_b
+        );
+        let query = format!(
+            "{} {} {} reference measurement",
+            pair.entity_name, pair.metric, pair.unit
+        );
+        let ids = vec![pair.a, pair.b];
+        out.push(
+            Finding::new(
+                "numeric_conflict",
+                Contested,
+                1.3,
+                text.clone(),
+                query.clone(),
+            )
+            .with_evidence(ids.clone()),
+        );
+        if pair.cross_cluster {
+            out.push(
+                Finding::new(
+                    "cross_cluster_shift",
+                    Contested,
+                    1.1,
+                    format!("Independent reports differ. {text}"),
+                    query,
+                )
+                .with_evidence(ids),
+            );
+        }
+    }
+    for (e, (degree, contrasts)) in counts {
+        if degree >= 3 && contrasts == 0 {
+            let e = causal::name(s, e);
+            out.push(Finding::new(
+                "echo_hub",
+                Signal,
+                0.6,
+                format!("{e} has {degree} links and no contrasts"),
+                format!("{e} exception"),
+            ))
+        }
+    }
+    let mut assumptions = BTreeSet::new();
+    for st in s
+        .statements
+        .values()
+        .filter(|x| visible(&x.id) && !inactive(s, &x.id))
+    {
+        if st.evidence.iter().any(|e| e.stance == Stance::Challenges)
+            || crate::state::latest_check(s, &st.id) == Some(CheckOutcome::NotEntailed)
+        {
+            out.push(
+                Finding::new(
+                    "challenge",
+                    Contested,
+                    1.0,
+                    format!("Counter-evidence for {}", st.text),
+                    format!("{} replication", st.text),
+                )
+                .with_evidence(vec![st.id.clone()]),
+            );
+        }
+        assumptions.extend(st.support_sets.iter().flatten().cloned());
+    }
+    for id in assumptions {
+        let lost = blast_radius(s, &id);
+        if lost.is_empty() {
+            continue;
+        }
+        let weight: f64 = s
+            .cells
+            .values()
+            .filter(|c| {
+                c.statement
+                    .as_ref()
+                    .is_some_and(|p| lost.contains(p) || *p == id)
+            })
+            .filter_map(|c| s.criteria.get(&c.criterion))
+            .map(|c| c.weight)
+            .sum();
+        let example = lost
+            .iter()
+            .take(3)
+            .filter_map(|i| s.statements.get(i).map(|st| st.text.clone()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let premise = s
+            .statements
+            .get(&id)
+            .map_or("unidentified premise", |st| st.text.as_str());
+        out.push(Finding::new("crux",Contested,lost.len() as f64+weight,format!("Reading A — retain {premise}. Reading B — remove it and {} conclusions lose support ({example}).",lost.len()),format!("{premise} falsifying evidence")).with_evidence(vec![id]));
+    }
+    out.sort_by(|a, b| b.score.total_cmp(&a.score));
+    crate::discover::prioritize(s, &mut out);
+    out
+}

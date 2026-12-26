@@ -1,0 +1,72 @@
+# lenses/market.toml — 근거 기반 수요·가용성·4힘·ERRC·증분성 탐색 렌즈
+lens_schema = 2
+name = "market"
+title = "Market & Demand Science (CEP, JTBD 4-Forces, ERRC, Incrementality)"
+description = "Ehrenberg-Bass 경험 법칙(침투·CEP), JTBD 4대 진전 힘, ERRC 가치 곡선, 인과적 증분성 검증을 연결해요."
+slots = ["option", "criterion", "observation", "claim", "question", "test"]
+prompt_hint = "이해관계자 속성 대신 구체적 진입 상황(CEP), Push/Pull vs Anxiety/Habit 마찰, 비고객·대체재, 대조군 기반 증분 지표를 뽑아요."
+extract_qualifiers = ["metric", "basis", "unit", "actor", "place", "valid_from"]
+blocks = ["summary", "items", "matrix", "known", "contested", "sources"]
+
+[tensor]
+scale_labels = { micro = "구매 상황(CEP)·개인", meso = "브랜드·카테고리", macro = "시장 침투·대체재" }
+regime_keys = ["channel_regime", "pricing_cycle"]
+
+[[slot]]
+name = "option"
+role = "option"
+title = "제안·가치 곡선 후보"
+fields = ["errc_action", "cep_triggers", "horizon_tier"]
+
+[[slot]]
+name = "criterion"
+role = "criterion"
+title = "평가·가치 곡선 축"
+fields = ["importance", "satisfaction", "metric"]
+
+[[slot]]
+name = "observation"
+role = "observation"
+title = "현장 마찰·4힘 관측"
+fields = ["force_side", "job_context", "baseline_rate"]
+
+[[slot]]
+name = "test"
+role = "test"
+title = "증분성·반증 실험"
+fields = ["metric", "counterfactual_baseline", "control_unit", "deadline"]
+
+[[check]]
+code = "slot_filled"
+slot = "test"
+level = "warn"
+
+[[check]]
+code = "min_clusters"
+level = "warn"
+min = 2
+
+[[check]]
+code = "has_counter_search"
+level = "warn"
+
+[[check]]
+code = "has_forecast"
+level = "info"
+
+[[check]]
+code = "has_unit"
+level = "warn"
+
+[propose]
+slots = ["option", "criterion", "question", "test"]
+buckets = [
+  "non_customer",
+  "substitute_alternative",
+  "errc_eliminate_reduce",
+  "errc_raise_create",
+  "cep_entry_point",
+  "counterfactual_test"
+]
+max_candidates = 8
+min_buckets = 3

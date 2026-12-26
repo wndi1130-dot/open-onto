@@ -1,0 +1,28 @@
+name = "mechanism"
+title = "Mechanism (Competing Explanations)"
+description = "Separate competing explanations and define contrastive observables that discriminate between them."
+slots = ["explanation", "observable", "question", "test"]
+prompt_hint = "Distinguish causal mechanisms, definitions, and forecasts; list observables that tell explanations apart."
+extract_qualifiers = ["unit", "basis", "place", "valid_from"]
+blocks = ["summary", "items", "matrix", "known", "contested", "sources"]
+
+[[slot]]
+name = "observable"
+role = "observation"
+title = "observable"
+fields = ["metric", "deadline"]
+
+[[check]]
+code = "slot_filled"
+slot = "observable"
+level = "warn"
+
+[[check]]
+code = "has_counter_search"
+level = "warn"
+
+[propose]
+slots = ["question", "test"]
+buckets = ["inversion", "analogy", "scale", "mechanism", "stakeholder"]
+max_candidates = 8
+min_buckets = 3

@@ -1,0 +1,14 @@
+[package]
+name = "onto-llm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+onto-core = { path = "../onto-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+toml.workspace = true

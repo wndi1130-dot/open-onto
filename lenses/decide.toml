@@ -1,0 +1,28 @@
+name = "decide"
+title = "Decide (Evidence-Backed Comparison & What-If)"
+description = "Compare explicit options against evidence-locked criteria, backward conditions, and interval What-If sensitivity."
+slots = ["option", "criterion", "question", "test"]
+prompt_hint = "Extract option attributes with units and dates, necessary conditions, and potential disqualifiers."
+extract_qualifiers = ["unit", "basis", "place", "valid_from"]
+blocks = ["summary", "items", "matrix", "known", "contested", "sources"]
+
+[[slot]]
+name = "criterion"
+role = "criterion"
+title = "criterion"
+fields = ["metric", "deadline"]
+
+[[check]]
+code = "slot_filled"
+slot = "criterion"
+level = "warn"
+
+[[check]]
+code = "has_unit"
+level = "warn"
+
+[propose]
+slots = ["question", "test"]
+buckets = ["inversion", "analogy", "scale", "mechanism", "stakeholder"]
+max_candidates = 8
+min_buckets = 3

@@ -1,0 +1,1521 @@
+//! Line-oriented, domain-agnostic claim and entity extraction from LLM replies.
+//!
+//! The model never authors quotes: it selects 1-based sentence indices and Rust
+//! slices the exact byte span from the normalized source text.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::model::{
+    BadLine, Basis, Entity, EntityId, EpistemicFrame, Event, Evidence, EvidenceDesign,
+    HyperCombinator, HyperLink, HyperLinkId, HyperMember, HyperRole, Incentive, Link, LinkAttr,
+    LinkFamily, LinkId, Measurement, MeasurementId, Modality, PartialDate, Polarity, QuantityKind,
+    RegimeGuard, Source, Span, Stance, State, Statement, StatementId,
+};
+
+/// Maximum number of consecutive sentences a single claim may cite.
+const MAX_SPAN_SENTENCES: usize = 5;
+
+const DUMMY_SPEAKERS: &[&str] = &["", "-", "n/a", "none", "unknown"];
+const DUMMY_VALUES: &[&str] = &["", "-", "n/a", "none", "null", "unknown"];
+
+/// Byte-identical system prefix for extraction calls (KV-cache friendly).
+pub const EXTRACTION_SYSTEM_PROMPT: &str = "\
+You extract structured, atomic claims from numbered source sentences. Reply with ONLY record lines; no prose and no markdown fences.
+
+Record grammar (pipe-delimited, one record per line):
+C|<sent_range>|<modality>|<speaker>|<decontextualized claim text>
+Q|<key>|<value>
+E|<name>|<kind>|<optional_context>
+L|<src_entity_name>|<family[+|-]>|<label>|<dst_entity_name>
+H|<all|any|k2>|<effect_entity[+|-]>|<input1;input2>[|if <cond1;cond2>][|unless <inhib1>]
+M|<entity>|<metric>|<stock|flow|intensive>|<period>|<verbatim_raw_number_and_unit>[|<basis>[|<net_of>]]
+
+Rules:
+- <sent_range> is one 1-based sentence number (e.g. 12) or an inclusive range of at most 5 consecutive sentences (e.g. 12-13) taken from the numbered list in the user message.
+- NEVER invent wording: every claim must be supported by the cited sentences. Copy their wording, adding only the minimal noun phrase needed to make the claim stand alone.
+- Decontextualize. Replace pronouns, \"this table\", \"above\", \"the company\" with the concrete referent. For a markdown table, fold the column header into each claim (\"<header> of <row> is <value>\"). For a bullet list, fold in the parent term.
+- <modality> is one of: asserted, definition, opinion, forecast, unclear.
+- <speaker> is the person or organization making the claim, or unknown.
+- <claim text> is exactly one self-contained sentence. Skip boilerplate, navigation, and pure questions. Abstain when a sentence is ambiguous or unresolvable.
+- Q attaches a qualifier to the preceding C. Use short snake_case keys (metric, basis, net_of, valid_from, valid_to, unit, place, currency, ...). Dates use YYYY, YYYY-MM, or YYYY-MM-DD. Write unknown when the value is unclear.
+- E declares one entity named by the preceding C: surface name, short lowercase kind (person, org, place, concept, work, event, product, ...), optional context to disambiguate homonyms.
+- L declares a relation between two entities named by the preceding C. <family> is one of: is_a, part_of, causes, depends_on, precedes, contrasts, analogous, related. For causes/depends_on, attach + or - only when directional sign is explicitly stated (e.g. causes+, causes-).
+- Short links are also valid: L|Graphiti|part_of|Zep or L|InterestRate|causes-|HousingDemand
+- H (optional) declares a multi-input causal hyperedge when 2+ causes/conditions jointly drive an effect.
+- M (optional) declares a typed quantitative measurement; copy the verbatim numeric literal and unit exactly as written in the sentence (do NOT compute multipliers yourself).
+- Claimify: if the subject, scope, or referent cannot be disambiguated from this passage, abstain. Never complete missing facts.";
+
+/// Render sentences as `[1] ...\n[2] ...\n` for the extraction prompt.
+pub fn format_numbered_sentences(text: &str, sents: &[Span]) -> String {
+    let mut out = String::new();
+    for (i, sp) in sents.iter().enumerate() {
+        let raw = text.get(sp.start as usize..sp.end as usize).unwrap_or("");
+        let mut collapsed = String::with_capacity(raw.len());
+        let mut prev_ws = false;
+        for ch in raw.chars() {
+            if ch.is_whitespace() {
+                if !prev_ws {
+                    collapsed.push(' ');
+                }
+                prev_ws = true;
+            } else {
+                collapsed.push(ch);
+                prev_ws = false;
+            }
+        }
+        out.push_str(&format!("[{}] {}\n", i + 1, collapsed.trim()));
+    }
+    out
+}
+
+/// Parse an LLM extraction reply into ledger events, collecting every invalid
+/// line into `BadLine` without aborting the remaining lines.
+pub fn parse_lines(
+    reply: &str,
+    sents: &[Span],
+    src: &Source,
+    text: &str,
+    id_prefix: &str,
+) -> (Vec<Event>, Vec<BadLine>) {
+    let mut parser = Parser::new(sents, src, text, id_prefix);
+    // Collect declarations first without moving claims or their qualifiers.
+    let mut declarations = Parser::new(sents, src, text, id_prefix);
+    for (i, line) in reply.lines().enumerate() {
+        if let Some((tag, rest)) = line.split_once('|')
+            && tag.trim().eq_ignore_ascii_case("E")
+        {
+            declarations.handle_entity(i + 1, line, rest);
+        }
+    }
+    for ev in declarations.events {
+        if let Event::Entity(e) = ev {
+            parser
+                .declared
+                .entry(e.name.to_lowercase())
+                .or_default()
+                .push(e);
+        }
+    }
+    for (i, line) in reply.lines().enumerate() {
+        parser.feed(i + 1, line);
+    }
+    (parser.events, parser.bad)
+}
+
+fn normalize_speaker(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || DUMMY_SPEAKERS.contains(&t.to_ascii_lowercase().as_str()) {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+fn is_dummy(raw: &str) -> bool {
+    let t = raw.trim().to_ascii_lowercase();
+    DUMMY_VALUES.contains(&t.as_str())
+}
+
+fn parse_modality(raw: &str) -> Option<Modality> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "asserted" => Some(Modality::Asserted),
+        "definition" => Some(Modality::Definition),
+        "opinion" => Some(Modality::Opinion),
+        "forecast" => Some(Modality::Forecast),
+        "unclear" => Some(Modality::Unclear),
+        _ => None,
+    }
+}
+
+fn parse_family(raw: &str) -> Option<LinkFamily> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "is_a" => Some(LinkFamily::IsA),
+        "part_of" => Some(LinkFamily::PartOf),
+        "causes" => Some(LinkFamily::Causes),
+        "depends_on" => Some(LinkFamily::DependsOn),
+        "precedes" => Some(LinkFamily::Precedes),
+        "contrasts" => Some(LinkFamily::Contrasts),
+        "analogous" => Some(LinkFamily::Analogous),
+        "related" => Some(LinkFamily::Related),
+        _ => None,
+    }
+}
+
+fn parse_signed_family(raw: &str) -> Option<(LinkFamily, Option<Polarity>)> {
+    let t = raw.trim();
+    let (name, sign) = match t.chars().last() {
+        Some('+') => (&t[..t.len() - 1], Some(Polarity::Promotes)),
+        Some('-') => (&t[..t.len() - 1], Some(Polarity::Inhibits)),
+        _ => (t, None),
+    };
+    let family = parse_family(name)?;
+    (sign.is_none() || matches!(family, LinkFamily::Causes | LinkFamily::DependsOn))
+        .then_some((family, sign))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KindMatch {
+    Same,
+    Refinable,
+    Different,
+}
+
+fn kind_match(a: &str, b: &str) -> KindMatch {
+    let a = a.trim().to_ascii_lowercase();
+    let b = b.trim().to_ascii_lowercase();
+    if a == b {
+        KindMatch::Same
+    } else if a == "unknown" || b == "unknown" {
+        KindMatch::Refinable
+    } else {
+        KindMatch::Different
+    }
+}
+
+fn contains_whole_word(haystack: &str, needle: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let left_ok = haystack[..abs]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '-' && c != '_');
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '-' && c != '_');
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + needle.len();
+    }
+    false
+}
+
+/// Check if `lit` occurs verbatim in `quote` with numeric/word boundaries so `5%` cannot match `15%`.
+fn contains_bounded_literal(quote: &str, lit: &str) -> bool {
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let q = norm(quote);
+    let l = norm(lit);
+    if l.is_empty() {
+        return false;
+    }
+    let is_token_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ',' | '$');
+    let mut start = 0usize;
+    while let Some(pos) = q[start..].find(&l) {
+        let abs = start + pos;
+        let end = abs + l.len();
+        let left_ok = q[..abs]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_token_char(c));
+        let right_ok = q[end..].chars().next().is_none_or(|c| !is_token_char(c));
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+        while start < q.len() && !q.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
+}
+
+fn infer_frame(src: &Source, quote: &str, stmt_id: &StatementId) -> Option<EpistemicFrame> {
+    let q = quote.to_ascii_lowercase();
+    let title = src.title.to_ascii_lowercase();
+    let design = if (!q.contains("non-randomized")
+        && !q.contains("unrandomized")
+        && contains_whole_word(&q, "randomized"))
+        || contains_whole_word(&q, "double-blind")
+        || contains_whole_word(&q, "placebo-controlled")
+    {
+        EvidenceDesign::Randomized
+    } else if contains_whole_word(&q, "meta-analysis")
+        || contains_whole_word(&q, "systematic review")
+    {
+        EvidenceDesign::Synthesis
+    } else if contains_whole_word(&q, "quasi-experimental")
+        || contains_whole_word(&q, "difference-in-differences")
+        || contains_whole_word(&q, "instrumental variable")
+    {
+        EvidenceDesign::QuasiExperimental
+    } else if contains_whole_word(&q, "observational")
+        || contains_whole_word(&q, "cohort")
+        || contains_whole_word(&q, "retrospective")
+        || contains_whole_word(&q, "survey")
+    {
+        EvidenceDesign::Observational
+    } else {
+        EvidenceDesign::Unknown
+    };
+    // Domain-neutral structural document cues only (zero hardcoded domain host literals).
+    let incentive = if title.contains("form 10-k")
+        || title.contains("form 10-q")
+        || title.contains("form 20-f")
+        || title.contains("independent audit")
+        || title.contains("independent market monitor")
+        || q.contains("audited consolidated")
+        || q.contains("form 10-k")
+    {
+        Incentive::Disinterested
+    } else if title.contains("press release")
+        || q.contains("press release")
+        || q.contains("investor presentation")
+        || contains_whole_word(&q, "sponsor")
+    {
+        Incentive::FavorsClaim
+    } else {
+        Incentive::Unknown
+    };
+    if design == EvidenceDesign::Unknown && incentive == Incentive::Unknown {
+        return None;
+    }
+    Some(EpistemicFrame {
+        statement: stmt_id.clone(),
+        design,
+        incentive,
+        selection: BTreeSet::new(),
+        adjusted_for: BTreeSet::new(),
+    })
+}
+
+fn parse_range(raw: &str, sent_count: usize) -> Option<(usize, usize)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (a, b) = match s.split_once('-') {
+        Some((a, b)) => (a.trim(), b.trim()),
+        None => (s, s),
+    };
+    let a: usize = a.parse().ok()?;
+    let b: usize = b.parse().ok()?;
+    if a == 0 || b < a || b > sent_count {
+        return None;
+    }
+    if b - a + 1 > MAX_SPAN_SENTENCES {
+        return None;
+    }
+    Some((a, b))
+}
+
+struct Parser<'a> {
+    sents: &'a [Span],
+    src: &'a Source,
+    text: &'a str,
+    id_prefix: &'a str,
+    events: Vec<Event>,
+    bad: Vec<BadLine>,
+    cur_stmt_idx: Option<usize>,
+    cur_stmt_id: Option<StatementId>,
+    declared: BTreeMap<String, Vec<Entity>>,
+    entity_keys: BTreeSet<(String, String, Option<String>)>,
+    entity_ids: BTreeMap<String, Vec<EntityId>>,
+    stmt_count: usize,
+    entity_count: usize,
+    link_count: usize,
+    hyper_count: usize,
+    measure_count: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(sents: &'a [Span], src: &'a Source, text: &'a str, id_prefix: &'a str) -> Self {
+        Self {
+            sents,
+            src,
+            text,
+            id_prefix,
+            events: Vec::new(),
+            bad: Vec::new(),
+            cur_stmt_idx: None,
+            cur_stmt_id: None,
+            declared: BTreeMap::new(),
+            entity_keys: BTreeSet::new(),
+            entity_ids: BTreeMap::new(),
+            stmt_count: 0,
+            entity_count: 0,
+            link_count: 0,
+            hyper_count: 0,
+            measure_count: 0,
+        }
+    }
+
+    fn bad_line(&mut self, line_no: usize, raw: &str, reason: &str) {
+        self.bad.push(BadLine {
+            line_no,
+            raw: raw.to_string(),
+            reason: reason.to_string(),
+        });
+    }
+
+    fn feed(&mut self, line_no: usize, raw: &str) {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("```") {
+            return;
+        }
+        let Some((tag, rest)) = line.split_once('|') else {
+            self.bad_line(line_no, raw, "missing pipe-delimited record tag");
+            return;
+        };
+        match tag.trim().to_ascii_uppercase().as_str() {
+            "C" => self.handle_claim(line_no, raw, rest),
+            "Q" => self.handle_qualifier(line_no, raw, rest),
+            "E" => self.handle_entity(line_no, raw, rest),
+            "L" => self.handle_link(line_no, raw, rest),
+            "H" => self.handle_hyper(line_no, raw, rest),
+            "M" => self.handle_measure(line_no, raw, rest),
+            _ => self.bad_line(line_no, raw, "unknown record tag"),
+        }
+    }
+
+    fn handle_claim(&mut self, line_no: usize, raw: &str, rest: &str) {
+        self.cur_stmt_idx = None;
+        self.cur_stmt_id = None;
+        let parts: Vec<&str> = rest.splitn(4, '|').collect();
+        if parts.len() < 4 {
+            self.bad_line(line_no, raw, "C expects 5 pipe-delimited fields");
+            return;
+        }
+        let range_raw = parts[0];
+        let modality_raw = parts[1];
+        let speaker_raw = parts[2];
+        let claim = parts[3].trim();
+        if claim.is_empty() {
+            self.bad_line(line_no, raw, "C has empty claim text");
+            return;
+        }
+        let Some(modality) = parse_modality(modality_raw) else {
+            self.bad_line(line_no, raw, "unknown modality");
+            return;
+        };
+        let Some((a, b)) = parse_range(range_raw, self.sents.len()) else {
+            self.bad_line(line_no, raw, "sentence range out of bounds or too wide");
+            return;
+        };
+        let start = self.sents[a - 1].start;
+        let end = self.sents[b - 1].end;
+        if start >= end {
+            self.bad_line(line_no, raw, "empty sentence span");
+            return;
+        }
+        let text: &'a str = self.text;
+        let Some(quote) = text.get(start as usize..end as usize) else {
+            self.bad_line(line_no, raw, "sentence span out of range");
+            return;
+        };
+        let source_id = self.src.id.clone();
+
+        self.stmt_count += 1;
+        let id = StatementId(format!("{}_s{}", self.id_prefix, self.stmt_count));
+        let stmt = Statement {
+            id: id.clone(),
+            basis: Basis::Reported,
+            modality,
+            text: claim.to_string(),
+            speaker: normalize_speaker(speaker_raw),
+            qualifiers: BTreeMap::new(),
+            valid_from: None,
+            valid_to: None,
+            evidence: vec![Evidence {
+                source: source_id,
+                span: Span { start, end },
+                quote: quote.to_string(),
+                stance: Stance::Supports,
+            }],
+            support_sets: Vec::new(),
+        };
+        self.events.push(Event::Statement(stmt));
+        self.cur_stmt_idx = Some(self.events.len() - 1);
+        self.cur_stmt_id = Some(id.clone());
+        if let Some(frame) = infer_frame(self.src, quote, &id) {
+            self.events.push(Event::Frame(frame));
+        }
+    }
+
+    fn handle_qualifier(&mut self, line_no: usize, raw: &str, rest: &str) {
+        let Some((key_raw, value_raw)) = rest.split_once('|') else {
+            self.bad_line(line_no, raw, "Q expects 3 pipe-delimited fields");
+            return;
+        };
+        let key = key_raw.trim();
+        let value = value_raw.trim();
+        if key.is_empty() {
+            self.bad_line(line_no, raw, "Q has empty key");
+            return;
+        }
+        let Some(idx) = self.cur_stmt_idx else {
+            self.bad_line(line_no, raw, "Q before any C");
+            return;
+        };
+        if is_dummy(value) {
+            return;
+        }
+        let Some(Event::Statement(s)) = self.events.get_mut(idx) else {
+            self.bad_line(line_no, raw, "Q has no target statement");
+            return;
+        };
+        s.qualifiers.insert(key.to_string(), value.to_string());
+        if matches!(key, "valid_from" | "valid_to") {
+            let date = PartialDate(value.to_string());
+            if date.to_end_ts().is_some() {
+                if key == "valid_from" {
+                    s.valid_from = Some(date);
+                } else {
+                    s.valid_to = Some(date);
+                }
+            }
+        }
+    }
+
+    fn handle_entity(&mut self, line_no: usize, raw: &str, rest: &str) {
+        let parts: Vec<&str> = rest.splitn(3, '|').collect();
+        if parts.len() < 2 {
+            self.bad_line(line_no, raw, "E expects 3 or 4 pipe-delimited fields");
+            return;
+        }
+        let name = parts[0].trim();
+        let kind = parts[1].trim();
+        if name.is_empty() || kind.is_empty() {
+            self.bad_line(line_no, raw, "E requires name and kind");
+            return;
+        }
+        let context = parts
+            .get(2)
+            .map(|c| c.trim())
+            .filter(|c| {
+                let c = c.trim();
+                !c.is_empty() && !is_dummy(c)
+            })
+            .map(str::to_string);
+        self.ensure_entity(name, kind, context);
+    }
+
+    fn handle_link(&mut self, line_no: usize, raw: &str, rest: &str) {
+        let fields: Vec<_> = rest.split('|').map(str::trim).collect();
+        let (src_name, family_raw, label, dst_name, trail_sign) = match fields.as_slice() {
+            [a, f, b] => (*a, *f, f.trim_end_matches(['+', '-']), *b, None),
+            [a, f, l, b] => (*a, *f, *l, *b, None),
+            [a, f, l, b, s] => {
+                let pol = match *s {
+                    "+" => Some(Polarity::Promotes),
+                    "-" => Some(Polarity::Inhibits),
+                    "?" | "unknown" | "" => None,
+                    _ => {
+                        self.bad_line(line_no, raw, "L polarity must be +, -, or ?");
+                        return;
+                    }
+                };
+                (*a, *f, *l, *b, pol)
+            }
+            _ => {
+                self.bad_line(line_no, raw, "L expects 4, 5, or 6 fields");
+                return;
+            }
+        };
+        if src_name.is_empty() || dst_name.is_empty() || label.is_empty() {
+            self.bad_line(line_no, raw, "L requires endpoints and a label");
+            return;
+        }
+        let Some((family, fam_sign)) = parse_signed_family(family_raw) else {
+            self.bad_line(
+                line_no,
+                raw,
+                "unknown link family or sign on non-causal family",
+            );
+            return;
+        };
+        let polarity = fam_sign.or(trail_sign);
+        if polarity.is_some() && !matches!(family, LinkFamily::Causes | LinkFamily::DependsOn) {
+            self.bad_line(
+                line_no,
+                raw,
+                "polarity is only allowed on causes or depends_on",
+            );
+            return;
+        }
+        let Some(stmt_id) = self.cur_stmt_id.clone() else {
+            self.bad_line(line_no, raw, "L before any C");
+            return;
+        };
+        let Some(a) = self.resolve_endpoint(src_name) else {
+            self.bad_line(line_no, raw, "ambiguous endpoint");
+            return;
+        };
+        let Some(b) = self.resolve_endpoint(dst_name) else {
+            self.bad_line(line_no, raw, "ambiguous endpoint");
+            return;
+        };
+        self.link_count += 1;
+        let id = LinkId(format!("{}_l{}", self.id_prefix, self.link_count));
+        self.events.push(Event::Link(Link {
+            id: id.clone(),
+            src: a,
+            dst: b,
+            family,
+            label: label.to_string(),
+            statement: stmt_id,
+        }));
+        if let Some(pol) = polarity {
+            self.events.push(Event::LinkAttr(LinkAttr {
+                link: id,
+                polarity: Some(pol),
+                note: None,
+            }));
+        }
+    }
+
+    fn handle_hyper(&mut self, line_no: usize, raw: &str, rest: &str) {
+        let Some(stmt_id) = self.cur_stmt_id.clone() else {
+            self.bad_line(line_no, raw, "H before any C");
+            return;
+        };
+        let fields: Vec<&str> = rest.split('|').map(str::trim).collect();
+        if fields.len() < 3 {
+            self.bad_line(line_no, raw, "H expects at least 4 pipe-delimited fields");
+            return;
+        }
+        let comb = match fields[0].to_ascii_lowercase().as_str() {
+            "all" | "and" => HyperCombinator::AllOf,
+            "any" | "or" => HyperCombinator::AnyOf,
+            s if s.starts_with('k') => {
+                let Ok(k) = s[1..].parse::<u16>() else {
+                    self.bad_line(line_no, raw, "invalid H k-of-n combinator");
+                    return;
+                };
+                HyperCombinator::AtLeast { min_active: k }
+            }
+            s if s.ends_with("of") => {
+                let Ok(k) = s[..s.len() - 2].parse::<u16>() else {
+                    self.bad_line(line_no, raw, "invalid H k-of-n combinator");
+                    return;
+                };
+                HyperCombinator::AtLeast { min_active: k }
+            }
+            _ => {
+                self.bad_line(line_no, raw, "unknown H combinator (expected all, any, k2)");
+                return;
+            }
+        };
+        let eff_raw = fields[1];
+        let (eff_name, polarity) = match eff_raw.chars().last() {
+            Some('+') => (&eff_raw[..eff_raw.len() - 1], Some(Polarity::Promotes)),
+            Some('-') => (&eff_raw[..eff_raw.len() - 1], Some(Polarity::Inhibits)),
+            _ => (eff_raw, None),
+        };
+        let eff_name = eff_name.trim();
+        if eff_name.is_empty() {
+            self.bad_line(line_no, raw, "H requires effect entity");
+            return;
+        }
+        let Some(eff_id) = self.resolve_endpoint(eff_name) else {
+            self.bad_line(line_no, raw, "ambiguous H effect endpoint");
+            return;
+        };
+        let mut members = BTreeSet::new();
+        members.insert(HyperMember {
+            role: HyperRole::Effect,
+            entity: eff_id.clone(),
+        });
+        let mut input_count = 0usize;
+        for part in fields[2]
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let Some(eid) = self.resolve_endpoint(part) else {
+                self.bad_line(line_no, raw, "ambiguous H input endpoint");
+                return;
+            };
+            if eid != eff_id
+                && members.insert(HyperMember {
+                    role: HyperRole::Cause,
+                    entity: eid,
+                })
+            {
+                input_count += 1;
+            }
+        }
+        if input_count == 0 {
+            self.bad_line(line_no, raw, "H requires >= 1 input distinct from effect");
+            return;
+        }
+        let mut guard = RegimeGuard::default();
+        for extra in &fields[3..] {
+            if extra.is_empty() {
+                continue;
+            }
+            if let Some(conds) = extra
+                .strip_prefix("if ")
+                .or_else(|| extra.strip_prefix("IF "))
+                .or_else(|| extra.strip_prefix("If "))
+            {
+                let mut any_cond = false;
+                for c in conds.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    any_cond = true;
+                    if let Some((k, v)) = c.split_once('=') {
+                        let kk = k.trim().to_ascii_lowercase();
+                        let vv = v.trim().to_ascii_lowercase();
+                        if kk.is_empty() || vv.is_empty() {
+                            self.bad_line(line_no, raw, "malformed H if-guard predicate");
+                            return;
+                        }
+                        guard.predicates.entry(kk).or_default().insert(vv);
+                    } else if let Some(cid) = self.resolve_endpoint(c) {
+                        if cid == eff_id {
+                            self.bad_line(line_no, raw, "H condition cannot equal effect");
+                            return;
+                        }
+                        members.insert(HyperMember {
+                            role: HyperRole::Condition,
+                            entity: cid,
+                        });
+                    } else {
+                        self.bad_line(line_no, raw, "ambiguous H condition endpoint");
+                        return;
+                    }
+                }
+                if !any_cond {
+                    self.bad_line(line_no, raw, "empty H if-clause");
+                    return;
+                }
+            } else if let Some(inhs) = extra
+                .strip_prefix("unless ")
+                .or_else(|| extra.strip_prefix("UNLESS "))
+                .or_else(|| extra.strip_prefix("Unless "))
+            {
+                let mut any_inh = false;
+                for inh in inhs.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    any_inh = true;
+                    if let Some(iid) = self.resolve_endpoint(inh) {
+                        if iid == eff_id {
+                            self.bad_line(line_no, raw, "H inhibitor cannot equal effect");
+                            return;
+                        }
+                        members.insert(HyperMember {
+                            role: HyperRole::Inhibitor,
+                            entity: iid,
+                        });
+                    } else {
+                        self.bad_line(line_no, raw, "ambiguous H inhibitor endpoint");
+                        return;
+                    }
+                }
+                if !any_inh {
+                    self.bad_line(line_no, raw, "empty H unless-clause");
+                    return;
+                }
+            } else {
+                self.bad_line(line_no, raw, "unrecognized H clause (expected if/unless)");
+                return;
+            }
+        }
+        if let HyperCombinator::AtLeast { min_active } = comb
+            && (usize::from(min_active) < 2 || usize::from(min_active) >= input_count)
+        {
+            self.bad_line(line_no, raw, "H AtLeast min_active out of range");
+            return;
+        }
+        if members.len() > 16 {
+            self.bad_line(line_no, raw, "H arity exceeds 16");
+            return;
+        }
+        self.hyper_count += 1;
+        let id = HyperLinkId(format!("{}_h{}", self.id_prefix, self.hyper_count));
+        self.events.push(Event::HyperLink(HyperLink {
+            id,
+            family: LinkFamily::Causes,
+            combinator: comb,
+            members,
+            polarity,
+            guard,
+            dynamics: None,
+            refines: None,
+            label: "causes".into(),
+            statement: stmt_id,
+        }));
+    }
+
+    fn handle_measure(&mut self, line_no: usize, raw: &str, rest: &str) {
+        let Some(stmt_idx) = self.cur_stmt_idx else {
+            self.bad_line(line_no, raw, "M before any C");
+            return;
+        };
+        let Some(stmt_id) = self.cur_stmt_id.clone() else {
+            self.bad_line(line_no, raw, "M before any C");
+            return;
+        };
+        let fields: Vec<&str> = rest.split('|').map(str::trim).collect();
+        if fields.len() < 5 {
+            self.bad_line(
+                line_no,
+                raw,
+                "M expects entity|metric|kind|period|raw_literal",
+            );
+            return;
+        }
+        let (ent_name, metric, kind_raw, period_raw, raw_lit) =
+            (fields[0], fields[1], fields[2], fields[3], fields[4]);
+        if ent_name.is_empty() || metric.is_empty() || raw_lit.is_empty() {
+            self.bad_line(line_no, raw, "M requires non-empty entity, metric, literal");
+            return;
+        }
+        // H2: Verify raw_lit appears verbatim WITH token boundaries ONLY in the cited source quote
+        // (never trusting LLM-authored claim text alone, and blocking `5%` matching `15%`).
+        let quote_ok = if let Some(Event::Statement(st)) = self.events.get(stmt_idx) {
+            st.evidence
+                .iter()
+                .any(|e| contains_bounded_literal(&e.quote, raw_lit))
+        } else {
+            false
+        };
+        if !quote_ok {
+            self.bad_line(
+                line_no,
+                raw,
+                "M literal not found verbatim with boundaries in cited quote",
+            );
+            return;
+        }
+        // H2: Rust deterministically parses the ENTIRE raw_lit (no partial-fragment fallback).
+        let trimmed_lit = raw_lit.trim();
+        let (lo, hi, unit) = match crate::units::parse_measure(trimmed_lit) {
+            Ok(crate::model::CellValue::Measure { lo, hi, unit }) => {
+                (lo, hi, unit.unwrap_or_else(|| "1".into()))
+            }
+            _ => {
+                let spans = crate::units::extract_measures_spanned(trimmed_lit);
+                if spans.len() == 1 && spans[0].start == 0 && spans[0].end == trimmed_lit.len() {
+                    (spans[0].value, spans[0].value, spans[0].unit.clone())
+                } else {
+                    self.bad_line(
+                        line_no,
+                        raw,
+                        "M literal could not be parsed cleanly as a full finite measure",
+                    );
+                    return;
+                }
+            }
+        };
+        let period_opt = (!is_dummy(period_raw) && period_raw != "?").then_some(period_raw);
+        let parse_pd = |s: &str| {
+            let pd = PartialDate(s.trim().to_owned());
+            pd.to_end_ts().map(|_| pd)
+        };
+        let kind = match kind_raw.to_ascii_lowercase().as_str() {
+            "s" | "stock" => QuantityKind::Stock {
+                at: period_opt.and_then(parse_pd),
+            },
+            "f" | "flow" => {
+                let (from, to) = match period_opt.and_then(|p| p.split_once("..")) {
+                    Some((a, b)) => (parse_pd(a), parse_pd(b)),
+                    None => (period_opt.and_then(parse_pd), period_opt.and_then(parse_pd)),
+                };
+                QuantityKind::Flow { from, to }
+            }
+            "i" | "intensive" | "ratio" => {
+                let per = fields
+                    .get(6)
+                    .copied()
+                    .filter(|s| !is_dummy(s) && *s != "?")
+                    .unwrap_or("unit")
+                    .to_owned();
+                QuantityKind::Intensive {
+                    per,
+                    at: period_opt.and_then(parse_pd),
+                    weight: None,
+                }
+            }
+            _ => {
+                self.bad_line(line_no, raw, "M kind must be stock, flow, or intensive");
+                return;
+            }
+        };
+        let Some(entity) = self.resolve_endpoint(ent_name) else {
+            self.bad_line(line_no, raw, "ambiguous M entity");
+            return;
+        };
+        let basis = fields
+            .get(5)
+            .copied()
+            .filter(|s| !is_dummy(s) && *s != "?")
+            .map(str::to_owned);
+        let mut net_of = BTreeSet::new();
+        if let Some(nof) = fields.get(6).copied().filter(|s| !is_dummy(s) && *s != "?")
+            && !matches!(kind, QuantityKind::Intensive { .. })
+        {
+            for item in nof.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                net_of.insert(item.to_ascii_lowercase());
+            }
+        }
+        self.measure_count += 1;
+        let id = MeasurementId(format!("{}_m{}", self.id_prefix, self.measure_count));
+        self.events.push(Event::Measurement(Measurement {
+            id,
+            statement: stmt_id,
+            entity,
+            metric: metric.to_owned(),
+            kind,
+            raw: raw_lit.to_owned(),
+            lo,
+            hi,
+            unit,
+            basis,
+            net_of,
+            surrogate_of: None,
+        }));
+    }
+
+    /// Resolve a link/hyperedge endpoint; returns None if the name is ambiguous across distinct kinds (H4).
+    fn resolve_endpoint(&mut self, name: &str) -> Option<EntityId> {
+        let key = name.to_lowercase();
+        if !self.entity_ids.contains_key(&key) {
+            if let Some(decls) = self.declared.get(&key).cloned() {
+                if decls.len() > 1 {
+                    let distinct_kinds: BTreeSet<String> = decls
+                        .iter()
+                        .map(|e| e.kind.to_ascii_lowercase())
+                        .filter(|k| k != "unknown")
+                        .collect();
+                    if distinct_kinds.len() > 1 {
+                        return None;
+                    }
+                }
+                if let Some(e) = decls.into_iter().next() {
+                    self.ensure_entity(&e.name, &e.kind, e.context);
+                }
+            } else {
+                self.ensure_entity(name, "unknown", None);
+            }
+        }
+        let ids = self.entity_ids.get(&key)?;
+        if ids.len() > 1 {
+            return None;
+        }
+        ids.first().cloned()
+    }
+
+    /// Deduplicate by `(name.to_lowercase(), kind, context)` so different kinds never silently merge (H4).
+    fn ensure_entity(&mut self, name: &str, kind: &str, context: Option<String>) {
+        let key = name.to_lowercase();
+        let norm_kind = kind.trim().to_ascii_lowercase();
+        // If an existing unknown-kind entity with same name+context exists, refine it in place.
+        if norm_kind != "unknown"
+            && self
+                .entity_keys
+                .contains(&(key.clone(), "unknown".into(), context.clone()))
+        {
+            for ev in &mut self.events {
+                if let Event::Entity(e) = ev
+                    && e.name.to_lowercase() == key
+                    && e.kind.eq_ignore_ascii_case("unknown")
+                    && e.context == context
+                {
+                    e.kind = kind.to_string();
+                    self.entity_keys
+                        .remove(&(key.clone(), "unknown".into(), context.clone()));
+                    self.entity_keys.insert((key, norm_kind, context));
+                    return;
+                }
+            }
+        }
+        if !self
+            .entity_keys
+            .insert((key.clone(), norm_kind, context.clone()))
+        {
+            return;
+        }
+        self.entity_count += 1;
+        let id = EntityId(format!("{}_e{}", self.id_prefix, self.entity_count));
+        self.events.push(Event::Entity(Entity {
+            id: id.clone(),
+            name: name.to_string(),
+            kind: kind.to_string(),
+            context,
+            aliases: Vec::new(),
+            external_ids: BTreeMap::new(),
+        }));
+        self.entity_ids.entry(key).or_default().push(id);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    pub first: usize,
+    pub last: usize,
+    pub own_last: usize,
+}
+
+/// One-based windows. Every sentence start belongs to exactly one window.
+pub fn windows(n: usize, size: usize, overlap: usize) -> Vec<Window> {
+    let size = size.max(1);
+    let step = size - overlap.min(size - 1);
+    let mut first = 1;
+    let mut out = Vec::new();
+    while first <= n {
+        let last = first.saturating_add(size - 1).min(n);
+        let own_last = if last == n { n } else { first + step - 1 };
+        out.push(Window {
+            first,
+            last,
+            own_last,
+        });
+        if last == n {
+            break;
+        }
+        first += step;
+    }
+    out
+}
+
+/// Give dense passages smaller windows while preserving overlapping context.
+pub fn adaptive_windows(spans: &[Span]) -> Vec<Window> {
+    let mut out = Vec::new();
+    let mut first = 1;
+    while first <= spans.len() {
+        let mut last = (first + 17).min(spans.len());
+        while last > first + 2 && spans[last - 1].end.saturating_sub(spans[first - 1].start) > 12000
+        {
+            last -= 1;
+        }
+        let own_last = if last == spans.len() { last } else { last - 2 };
+        out.push(Window {
+            first,
+            last,
+            own_last,
+        });
+        first = own_last + 1;
+    }
+    out
+}
+
+pub fn parse_window(
+    reply: &str,
+    spans: &[Span],
+    src: &Source,
+    text: &str,
+    prefix: &str,
+    w: Window,
+) -> (Vec<Event>, Vec<BadLine>) {
+    let local = &spans[w.first - 1..w.last];
+    let (mut events, bad) = parse_lines(reply, local, src, text, prefix);
+    let end = spans[w.own_last - 1].end;
+    let mut owned = BTreeSet::new();
+    let mut owned_links = BTreeSet::new();
+    events.retain(|ev| match ev {
+        Event::Statement(s) => {
+            s.evidence.first().is_some_and(|e| e.span.start < end) && owned.insert(s.id.clone())
+        }
+        Event::Link(l) => owned.contains(&l.statement) && owned_links.insert(l.id.clone()),
+        Event::LinkAttr(a) => owned_links.contains(&a.link),
+        Event::HyperLink(h) => owned.contains(&h.statement),
+        Event::Measurement(m) => owned.contains(&m.statement),
+        Event::Frame(f) => owned.contains(&f.statement),
+        _ => true,
+    });
+    (events, bad)
+}
+
+/// Canonical IDs are chosen in input order, independent of worker completion order.
+/// Homonyms retain their contexts and distinct kinds NEVER silently merge (H4).
+pub fn merge_chunks(chunks: Vec<Vec<Event>>) -> Vec<Event> {
+    let mut declared = BTreeMap::<String, BTreeSet<(String, Option<String>)>>::new();
+    for ev in chunks.iter().flatten() {
+        if let Event::Entity(e) = ev
+            && !e.kind.eq_ignore_ascii_case("unknown")
+        {
+            declared
+                .entry(e.name.to_lowercase())
+                .or_default()
+                .insert((e.kind.to_ascii_lowercase(), e.context.clone()));
+        }
+    }
+    let mut reps = BTreeMap::<(String, String, Option<String>), Entity>::new();
+    let mut ids = BTreeMap::new();
+    let mut rest = Vec::new();
+    for ev in chunks.into_iter().flatten() {
+        if let Event::Entity(mut e) = ev {
+            let name = e.name.to_lowercase();
+            let norm_kind = e.kind.to_ascii_lowercase();
+            if norm_kind == "unknown"
+                && let Some(cands) = declared.get(&name)
+                && cands.len() == 1
+                && let Some((k, ctx)) = cands.first()
+            {
+                e.kind = k.clone();
+                if e.context.is_none() {
+                    e.context = ctx.clone();
+                }
+            }
+            let key_kind = e.kind.to_ascii_lowercase();
+            let entry = reps
+                .entry((name, key_kind, e.context.clone()))
+                .or_insert_with(|| e.clone());
+            ids.insert(e.id.clone(), entry.id.clone());
+        } else {
+            rest.push(ev)
+        }
+    }
+    remap_entities(&mut rest, &ids);
+    reps.into_values().map(Event::Entity).chain(rest).collect()
+}
+
+fn remap_entities(events: &mut [Event], ids: &BTreeMap<EntityId, EntityId>) {
+    let rewrite = |id: &mut EntityId| {
+        if let Some(new) = ids.get(id) {
+            id.clone_from(new);
+        }
+    };
+    for ev in events {
+        match ev {
+            Event::Link(l) => {
+                rewrite(&mut l.src);
+                rewrite(&mut l.dst);
+            }
+            Event::Mention { entity, .. } => rewrite(entity),
+            Event::HyperLink(h) => {
+                let updated: BTreeSet<HyperMember> = h
+                    .members
+                    .iter()
+                    .map(|m| HyperMember {
+                        role: m.role,
+                        entity: ids
+                            .get(&m.entity)
+                            .cloned()
+                            .unwrap_or_else(|| m.entity.clone()),
+                    })
+                    .collect();
+                h.members = updated;
+            }
+            Event::Measurement(m) => rewrite(&mut m.entity),
+            Event::ScaleAnchor(a) => rewrite(&mut a.entity),
+            Event::Frame(f) => {
+                f.adjusted_for = f
+                    .adjusted_for
+                    .iter()
+                    .map(|e| ids.get(e).cloned().unwrap_or_else(|| e.clone()))
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Connect a new document to unambiguous existing names with compatible kinds.
+/// Distinct kinds (e.g. `Jordan|person` vs `Jordan|place`) NEVER auto-merge (H4).
+pub fn link_existing_entities(state: &State, events: &mut Vec<Event>) {
+    let mut existing = BTreeMap::<String, Vec<&Entity>>::new();
+    for e in state.entities.values() {
+        existing
+            .entry(e.name.trim().to_lowercase())
+            .or_default()
+            .push(e);
+    }
+    let mut contexts = BTreeMap::<String, BTreeSet<&str>>::new();
+    for event in events.iter() {
+        if let Event::Entity(e) = event
+            && let Some(ctx) = &e.context
+        {
+            contexts
+                .entry(e.name.trim().to_lowercase())
+                .or_default()
+                .insert(ctx);
+        }
+    }
+    let ambiguous: BTreeSet<_> = contexts
+        .into_iter()
+        .filter_map(|(name, set)| (set.len() > 1).then_some(name))
+        .collect();
+    let mut ids = BTreeMap::new();
+    events.retain_mut(|event| {
+        let Event::Entity(e) = event else { return true };
+        let name = e.name.trim().to_lowercase();
+        let Some(candidates) = existing.get(&name) else {
+            return true;
+        };
+        let compatible: Vec<&Entity> = candidates
+            .iter()
+            .copied()
+            .filter(|old| kind_match(&old.kind, &e.kind) != KindMatch::Different)
+            .collect();
+        if compatible.is_empty() {
+            return true;
+        }
+        let mut exact = compatible
+            .iter()
+            .copied()
+            .filter(|old| old.context == e.context);
+        let old = if let Some(first) = exact.next() {
+            if exact.next().is_some() {
+                return true;
+            }
+            first
+        } else if candidates.len() == 1
+            && compatible.len() == 1
+            && (e.context.is_none() || compatible[0].context.is_none())
+            && !ambiguous.contains(&name)
+        {
+            compatible[0]
+        } else {
+            return true;
+        };
+        ids.insert(e.id.clone(), old.id.clone());
+        let needs_ctx = old.context.is_none() && e.context.is_some();
+        let needs_kind =
+            old.kind.eq_ignore_ascii_case("unknown") && !e.kind.eq_ignore_ascii_case("unknown");
+        if needs_ctx || needs_kind {
+            let new_ctx = if needs_ctx {
+                e.context.take()
+            } else {
+                old.context.clone()
+            };
+            let new_kind = if needs_kind {
+                e.kind.clone()
+            } else {
+                old.kind.clone()
+            };
+            e.clone_from(old);
+            e.context = new_ctx;
+            e.kind = new_kind;
+            true
+        } else {
+            false
+        }
+    });
+    remap_entities(events, &ids);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{LinkId, Origin, SourceId, Ts};
+
+    fn source() -> Source {
+        Source {
+            id: SourceId("src1".into()),
+            origin: Origin::Web,
+            uri: "https://example.org/a".into(),
+            title: "Example".into(),
+            published: None,
+            retrieved_at: Ts(1_700_000_000_000),
+            raw_sha256: "0".repeat(64),
+            text_sha256: "0".repeat(64),
+            extractor: "test".into(),
+            supersedes: None,
+        }
+    }
+
+    fn spans_for(text: &str, parts: &[&str]) -> Vec<Span> {
+        let mut out = Vec::new();
+        let mut cursor = 0usize;
+        for p in parts {
+            let rel = text[cursor..].find(p).expect("sentence present");
+            let start = cursor + rel;
+            let end = start + p.len();
+            out.push(Span {
+                start: start as u32,
+                end: end as u32,
+            });
+            cursor = end;
+        }
+        out
+    }
+
+    fn statement(ev: &Event) -> &Statement {
+        match ev {
+            Event::Statement(s) => s,
+            other => panic!("expected statement, got {other:?}"),
+        }
+    }
+
+    fn entity(ev: &Event) -> &Entity {
+        match ev {
+            Event::Entity(e) => e,
+            other => panic!("expected entity, got {other:?}"),
+        }
+    }
+
+    fn link(ev: &Event) -> &Link {
+        match ev {
+            Event::Link(l) => l,
+            other => panic!("expected link, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prompt_mentions_grammar() {
+        assert!(EXTRACTION_SYSTEM_PROMPT.contains("C|<sent_range>"));
+        assert!(EXTRACTION_SYSTEM_PROMPT.contains("Q|<key>"));
+        assert!(EXTRACTION_SYSTEM_PROMPT.contains("E|<name>"));
+        assert!(EXTRACTION_SYSTEM_PROMPT.contains("L|<src_entity_name>"));
+        assert!(EXTRACTION_SYSTEM_PROMPT.contains("is_a"));
+    }
+
+    #[test]
+    fn formats_numbered_sentences() {
+        let text = "Hello world.\nSecond line.";
+        let sents = vec![Span { start: 0, end: 12 }, Span { start: 13, end: 25 }];
+        assert_eq!(
+            format_numbered_sentences(text, &sents),
+            "[1] Hello world.\n[2] Second line.\n"
+        );
+    }
+
+    #[test]
+    fn collapses_whitespace_and_tolerates_bad_spans() {
+        let text = "a  b\nc";
+        let sents = vec![
+            Span { start: 0, end: 6 },
+            Span {
+                start: 100,
+                end: 200,
+            },
+        ];
+        assert_eq!(format_numbered_sentences(text, &sents), "[1] a b c\n[2] \n");
+    }
+
+    #[test]
+    fn english_c_q_e_l_pipeline() {
+        let text =
+            "Alpha Corp reported output of 10 million in 2023. Beta LLC was founded in 1999.";
+        let sents = spans_for(
+            text,
+            &[
+                "Alpha Corp reported output of 10 million in 2023.",
+                "Beta LLC was founded in 1999.",
+            ],
+        );
+        let reply = "\
+```text
+C|1|asserted|Alpha Corp|Alpha Corp reported output of 10 million in 2023.
+Q|valid_from|2023
+Q|unit|millions
+Q|note|none
+E|Alpha Corp|org|
+E|alpha corp|org|
+L|Alpha Corp|related|operates in|Widget Market
+```
+";
+        let (events, bad) = parse_lines(reply, &sents, &source(), text, "p");
+        assert!(bad.is_empty(), "unexpected bad lines: {bad:?}");
+        assert_eq!(events.len(), 4);
+
+        let st = statement(&events[0]);
+        assert_eq!(st.id.as_str(), "p_s1");
+        assert_eq!(st.basis, Basis::Reported);
+        assert_eq!(st.modality, Modality::Asserted);
+        assert_eq!(st.speaker.as_deref(), Some("Alpha Corp"));
+        assert_eq!(
+            st.qualifiers.get("unit").map(String::as_str),
+            Some("millions")
+        );
+        assert!(!st.qualifiers.contains_key("note"));
+        assert_eq!(st.valid_from, Some(PartialDate("2023".into())));
+        assert_eq!(st.valid_to, None);
+        assert_eq!(st.evidence.len(), 1);
+        assert_eq!(
+            st.evidence[0].quote,
+            "Alpha Corp reported output of 10 million in 2023."
+        );
+        assert_eq!(st.evidence[0].span, sents[0]);
+        assert_eq!(st.evidence[0].stance, Stance::Supports);
+
+        let alpha = entity(&events[1]);
+        assert_eq!(alpha.id.as_str(), "p_e1");
+        assert_eq!(alpha.name, "Alpha Corp");
+        assert_eq!(alpha.kind, "org");
+        assert_eq!(alpha.context, None);
+
+        // Deduplicated by lowercase name + context, and auto-created from the link.
+        let widget = entity(&events[2]);
+        assert_eq!(widget.id.as_str(), "p_e2");
+        assert_eq!(widget.name, "Widget Market");
+        assert_eq!(widget.kind, "unknown");
+
+        let l = link(&events[3]);
+        assert_eq!(l.src, alpha.id);
+        assert_eq!(l.dst, widget.id);
+        assert_eq!(l.family, LinkFamily::Related);
+        assert_eq!(l.label, "operates in");
+        assert_eq!(l.statement.as_str(), "p_s1");
+        assert_eq!(l.id, LinkId("p_l1".into()));
+    }
+
+    #[test]
+    fn korean_and_chinese_sentences_slice_by_byte_span() {
+        let text = "한국은행은 기준금리를 3.5%로 동결했다.该公司成立于2010年。";
+        let sents = spans_for(
+            text,
+            &[
+                "한국은행은 기준금리를 3.5%로 동결했다.",
+                "该公司成立于2010年。",
+            ],
+        );
+        let reply = "\
+C|1|asserted|한국은행|한국은행은 기준금리를 3.5%로 동결했다.
+C|2|asserted|unknown|该公司成立于2010年。
+Q|valid_from|2010
+";
+        let (events, bad) = parse_lines(reply, &sents, &source(), text, "k");
+        assert!(bad.is_empty(), "unexpected bad lines: {bad:?}");
+        assert_eq!(events.len(), 2);
+
+        let first = statement(&events[0]);
+        assert_eq!(first.speaker.as_deref(), Some("한국은행"));
+        assert_eq!(
+            first.evidence[0].quote,
+            "한국은행은 기준금리를 3.5%로 동결했다."
+        );
+
+        let second = statement(&events[1]);
+        assert_eq!(second.speaker, None);
+        assert_eq!(second.id.as_str(), "k_s2");
+        assert_eq!(second.evidence[0].quote, "该公司成立于2010年。");
+        assert_eq!(second.valid_from, Some(PartialDate("2010".into())));
+    }
+
+    #[test]
+    fn qualifiers_attach_to_preceding_claim() {
+        let text = "One. Two.";
+        let sents = spans_for(text, &["One.", "Two."]);
+        let reply = "\
+C|1|asserted|A|One.
+Q|unit|x
+C|2|opinion|B|Two.
+Q|unit|y
+";
+        let (events, bad) = parse_lines(reply, &sents, &source(), text, "q");
+        assert!(bad.is_empty(), "unexpected bad lines: {bad:?}");
+        assert_eq!(events.len(), 2);
+        let a = statement(&events[0]);
+        let b = statement(&events[1]);
+        assert_eq!(a.qualifiers.get("unit").map(String::as_str), Some("x"));
+        assert_eq!(b.qualifiers.get("unit").map(String::as_str), Some("y"));
+        assert_eq!(b.modality, Modality::Opinion);
+    }
+
+    #[test]
+    fn merged_range_span_and_wide_range_rejected() {
+        let text = "One. Two. Three. Four. Five. Six.";
+        let sents = spans_for(text, &["One.", "Two.", "Three.", "Four.", "Five.", "Six."]);
+        let reply = "\
+C|2-3|asserted|spk|Two. Three.
+C|1-6|asserted|spk|too wide
+";
+        let (events, bad) = parse_lines(reply, &sents, &source(), text, "r");
+        assert_eq!(events.len(), 1);
+        let st = statement(&events[0]);
+        assert_eq!(st.evidence[0].quote, "Two. Three.");
+        assert_eq!(
+            st.evidence[0].span,
+            Span {
+                start: sents[1].start,
+                end: sents[2].end
+            }
+        );
+        assert_eq!(bad.len(), 1);
+        assert_eq!(bad[0].line_no, 2);
+    }
+
+    #[test]
+    fn malformed_lines_are_collected_without_aborting() {
+        let text = "Claim text.";
+        let sents = spans_for(text, &["Claim text."]);
+        let reply = "
+C|1|asserted|spk
+Q|k|v
+L|a|bad_family|l|b
+C|9|asserted|spk|claim
+E||org|
+garbage
+C|1|nope|spk|claim
+C|1|asserted|-|Claim text.
+";
+        let (events, bad) = parse_lines(reply, &sents, &source(), text, "m");
+        assert_eq!(bad.len(), 7, "bad: {bad:?}");
+        assert_eq!(
+            bad.iter().map(|b| b.line_no).collect::<Vec<_>>(),
+            vec![2, 3, 4, 5, 6, 7, 8]
+        );
+        assert_eq!(events.len(), 1);
+        let st = statement(&events[0]);
+        assert_eq!(st.speaker, None);
+        assert_eq!(st.text, "Claim text.");
+    }
+
+    #[test]
+    fn link_without_claim_and_unknown_family_are_bad() {
+        let text = "Claim text.";
+        let sents = spans_for(text, &["Claim text."]);
+        let reply = "\
+L|A|related|rel|B
+C|1|asserted|spk|Claim text.
+L|A|mystery|rel|B
+L|A|part_of|rel|B
+";
+        let (events, bad) = parse_lines(reply, &sents, &source(), text, "x");
+        assert_eq!(bad.len(), 2);
+        // Statement + entity A + entity B + link.
+        assert_eq!(events.len(), 4);
+        assert!(matches!(events[0], Event::Statement(_)));
+        assert!(matches!(events[3], Event::Link(_)));
+        assert_eq!(link(&events[3]).family, LinkFamily::PartOf);
+    }
+
+    #[test]
+    fn entity_context_distinguishes_homonyms() {
+        let text = "RL means reinforcement learning. RL also means reverse logistics.";
+        let sents = spans_for(
+            text,
+            &[
+                "RL means reinforcement learning.",
+                "RL also means reverse logistics.",
+            ],
+        );
+        let reply = "\
+C|1|definition|spk|RL means reinforcement learning.
+E|RL|concept|reinforcement learning
+C|2|definition|spk|RL also means reverse logistics.
+E|RL|concept|reverse logistics
+E|RL|concept|reverse logistics
+";
+        let (events, bad) = parse_lines(reply, &sents, &source(), text, "h");
+        assert!(bad.is_empty(), "unexpected bad lines: {bad:?}");
+        let entities: Vec<&Entity> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Entity(x) => Some(x),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(entities.len(), 2);
+        assert_eq!(
+            entities[0].context.as_deref(),
+            Some("reinforcement learning")
+        );
+        assert_eq!(entities[1].context.as_deref(), Some("reverse logistics"));
+        assert_eq!(entities[0].id.as_str(), "h_e1");
+        assert_eq!(entities[1].id.as_str(), "h_e2");
+    }
+
+    #[test]
+    fn invalid_dates_stay_qualifiers_only() {
+        let text = "Something happened.";
+        let sents = spans_for(text, &["Something happened."]);
+        let reply = "\
+C|1|asserted|spk|Something happened.
+Q|valid_to|2023-13
+Q|valid_from|2023-06-15
+";
+        let (events, bad) = parse_lines(reply, &sents, &source(), text, "d");
+        assert!(bad.is_empty(), "unexpected bad lines: {bad:?}");
+        let st = statement(&events[0]);
+        assert_eq!(st.valid_to, None);
+        assert_eq!(
+            st.qualifiers.get("valid_to").map(String::as_str),
+            Some("2023-13")
+        );
+        assert_eq!(st.valid_from, Some(PartialDate("2023-06-15".into())));
+    }
+}

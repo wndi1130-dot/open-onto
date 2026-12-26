@@ -1,0 +1,13 @@
+# Vault settings. Provider endpoints, models, extra_body and API key names
+# are ignored in this file. Configure those in the user profile or environment.
+lens = "explore"
+
+[http]
+user_agent = "open-onto/1.0 (local research)"
+timeout_secs = 20
+max_bytes = 5242880
+min_delay_ms = 500
+
+[llm]
+# The vault may only lower the trusted per-run ceiling.
+max_budget_usd = 0.50

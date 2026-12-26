@@ -1,0 +1,946 @@
+//! SI dimensional analysis and closed Moore intervals. No implicit exchange rates.
+use std::collections::BTreeMap;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub struct Dim {
+    pub si: [i8; 7],
+    pub custom: BTreeMap<String, i8>,
+}
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Unit {
+    pub scale: f64,
+    pub dim: Dim,
+    pub approx: bool,
+}
+#[derive(Debug, Copy, Clone, PartialEq, serde::Serialize)]
+pub struct Interval {
+    pub lo: f64,
+    pub hi: f64,
+}
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Quantity {
+    pub v: Interval,
+    pub unit: Unit,
+}
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum UnitError {
+    #[error("unit mismatch")]
+    UnitMismatch,
+    #[error("division by a zero-containing interval")]
+    DivByZeroInterval,
+    #[error("not finite or reversed bounds")]
+    NotFinite,
+    #[error("invalid unit or expression: {0}")]
+    Parse(String),
+    #[error("undefined variable {0}")]
+    UnknownVar(String),
+}
+
+impl Interval {
+    pub fn new(lo: f64, hi: f64) -> Result<Self, UnitError> {
+        if !lo.is_finite() || !hi.is_finite() || lo > hi {
+            Err(UnitError::NotFinite)
+        } else {
+            Ok(Self { lo, hi })
+        }
+    }
+    pub fn plus(self, r: Self) -> Result<Self, UnitError> {
+        Self::new(self.lo + r.lo, self.hi + r.hi)
+    }
+    pub fn minus(self, r: Self) -> Result<Self, UnitError> {
+        Self::new(self.lo - r.hi, self.hi - r.lo)
+    }
+    pub fn times(self, r: Self) -> Result<Self, UnitError> {
+        let p = [
+            self.lo * r.lo,
+            self.lo * r.hi,
+            self.hi * r.lo,
+            self.hi * r.hi,
+        ];
+        Self::new(
+            p.into_iter().fold(f64::INFINITY, f64::min),
+            p.into_iter().fold(f64::NEG_INFINITY, f64::max),
+        )
+    }
+    pub fn divided_by(self, r: Self) -> Result<Self, UnitError> {
+        if r.lo <= 0. && r.hi >= 0. {
+            return Err(UnitError::DivByZeroInterval);
+        }
+        self.times(Self::new(1. / r.hi, 1. / r.lo)?)
+    }
+}
+
+impl Unit {
+    fn combine(&mut self, r: &Unit, power: i8) -> Result<(), UnitError> {
+        let exponent = |a: i8, b: i8| {
+            i8::try_from(i16::from(a) + i16::from(b) * i16::from(power))
+                .map_err(|_| UnitError::NotFinite)
+        };
+        for (a, b) in self.dim.si.iter_mut().zip(r.dim.si) {
+            *a = exponent(*a, b)?
+        }
+        for (k, b) in &r.dim.custom {
+            let x = self.dim.custom.entry(k.clone()).or_default();
+            *x = exponent(*x, *b)?;
+        }
+        self.dim.custom.retain(|_, v| *v != 0);
+        self.approx |= r.approx;
+        self.scale *= r.scale.powi(power.into());
+        if self.scale <= 0. || !self.scale.is_finite() {
+            return Err(UnitError::NotFinite);
+        }
+        Ok(())
+    }
+}
+
+fn atom(name: &str) -> Unit {
+    let mut dim = Dim::default();
+    let mut approx = false;
+    let (scale, si) = match name {
+        "" | "1" => (1., [0; 7]),
+        "%" | "percent" | "퍼센트" | "프로" => (0.01, [0; 7]),
+        "bps" | "bp" => (1e-4, [0; 7]),
+        "%p" | "pp" | "퍼센트포인트" => {
+            dim.custom.insert("pp".into(), 1);
+            (1., [0; 7])
+        }
+        "만" => (1e4, [0; 7]),
+        "억" => (1e8, [0; 7]),
+        "조" => (1e12, [0; 7]),
+        "m" => (1., [1, 0, 0, 0, 0, 0, 0]),
+        "kg" => (1., [0, 1, 0, 0, 0, 0, 0]),
+        "g" => (0.001, [0, 1, 0, 0, 0, 0, 0]),
+        "s" | "sec" | "secs" | "second" | "seconds" | "초" => (1., [0, 0, 1, 0, 0, 0, 0]),
+        "min" | "mins" | "minute" | "minutes" | "분" => (60., [0, 0, 1, 0, 0, 0, 0]),
+        "h" | "hr" | "hrs" | "hour" | "hours" | "시간" => (3600., [0, 0, 1, 0, 0, 0, 0]),
+        "d" | "day" | "days" | "일" => (86400., [0, 0, 1, 0, 0, 0, 0]),
+        "week" | "weeks" | "wk" | "wks" | "주" => (604800., [0, 0, 1, 0, 0, 0, 0]),
+        "month" | "months" | "월" => {
+            approx = true;
+            (2629800., [0, 0, 1, 0, 0, 0, 0])
+        }
+        "year" | "years" | "yr" | "년" => {
+            approx = true;
+            (31557600., [0, 0, 1, 0, 0, 0, 0])
+        }
+        "A" => (1., [0, 0, 0, 1, 0, 0, 0]),
+        "K" => (1., [0, 0, 0, 0, 1, 0, 0]),
+        "mol" => (1., [0, 0, 0, 0, 0, 1, 0]),
+        "cd" => (1., [0, 0, 0, 0, 0, 0, 1]),
+        "Hz" => (1., [0, 0, -1, 0, 0, 0, 0]),
+        "N" => (1., [1, 1, -2, 0, 0, 0, 0]),
+        "Pa" => (1., [-1, 1, -2, 0, 0, 0, 0]),
+        "J" => (1., [2, 1, -2, 0, 0, 0, 0]),
+        "Wh" => (3600., [2, 1, -2, 0, 0, 0, 0]),
+        "W" => (1., [2, 1, -3, 0, 0, 0, 0]),
+        "L" | "l" => (0.001, [3, 0, 0, 0, 0, 0, 0]),
+        "V" => (1., [2, 1, -3, -1, 0, 0, 0]),
+        x => {
+            for (prefix, scale) in [
+                ("T", 1e12),
+                ("G", 1e9),
+                ("M", 1e6),
+                ("k", 1e3),
+                ("c", 1e-2),
+                ("m", 1e-3),
+                ("u", 1e-6),
+                ("µ", 1e-6),
+                ("n", 1e-9),
+            ] {
+                if let Some(base) = x.strip_prefix(prefix)
+                    && matches!(
+                        base,
+                        "m" | "g"
+                            | "s"
+                            | "Hz"
+                            | "W"
+                            | "Wh"
+                            | "J"
+                            | "L"
+                            | "l"
+                            | "A"
+                            | "V"
+                            | "Pa"
+                            | "N"
+                            | "mol"
+                    )
+                {
+                    let mut u = atom(base);
+                    u.scale *= scale;
+                    return u;
+                }
+            }
+            let key = match x {
+                "원" | "₩" => "KRW",
+                "$" | "달러" => "USD",
+                "€" | "유로" => "EUR",
+                "¥" | "엔" => "JPY",
+                "위안" => "CNY",
+                _ => x,
+            };
+            dim.custom.insert(key.into(), 1);
+            (1., [0; 7])
+        }
+    };
+    dim.si = si;
+    Unit { scale, dim, approx }
+}
+
+pub fn parse_unit(raw: &str) -> Result<Unit, UnitError> {
+    let s = raw.trim();
+    let mut result = atom("1");
+    if s.is_empty() {
+        return Ok(result);
+    }
+    let mut sign = 1i8;
+    for term in s.split_inclusive(['*', '/', '·']) {
+        let op = term.chars().last().filter(|c| matches!(c, '*' | '/' | '·'));
+        let token = term.trim_end_matches(['*', '/', '·']).trim();
+        let (name, power) = if let Some((v, p)) = token.split_once('^') {
+            (
+                v.trim(),
+                p.trim()
+                    .parse::<i8>()
+                    .map_err(|_| UnitError::Parse(token.into()))?,
+            )
+        } else {
+            (token, 1)
+        };
+        if name.is_empty()
+            || name
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '+' | '-' | '^'))
+        {
+            return Err(UnitError::Parse(s.into()));
+        }
+        result.combine(
+            &atom(name),
+            power.checked_mul(sign).ok_or(UnitError::NotFinite)?,
+        )?;
+        sign = if op == Some('/') { -1 } else { 1 };
+    }
+    if s.ends_with(['*', '/', '·']) {
+        return Err(UnitError::Parse(s.into()));
+    }
+    Ok(result)
+}
+
+pub fn convert(v: Interval, from: &Unit, to: &Unit) -> Result<Interval, UnitError> {
+    if from.dim != to.dim {
+        return Err(UnitError::UnitMismatch);
+    }
+    let f = from.scale / to.scale;
+    Interval::new(v.lo * f, v.hi * f)
+}
+
+pub fn basis_warning(a: Option<&str>, b: Option<&str>) -> Option<&'static str> {
+    match (a, b) {
+        (Some(a), Some(b)) if !a.trim().eq_ignore_ascii_case(b.trim()) => Some("BASIS_MISMATCH"),
+        _ => None,
+    }
+}
+
+impl Quantity {
+    pub fn calculate(&self, op: char, r: &Self) -> Result<Self, UnitError> {
+        let mut unit = self.unit.clone();
+        let v = match op {
+            '+' | '-' => {
+                let rhs = convert(r.v, &r.unit, &unit)?;
+                unit.approx |= r.unit.approx;
+                if op == '+' {
+                    self.v.plus(rhs)?
+                } else {
+                    self.v.minus(rhs)?
+                }
+            }
+            '*' => {
+                unit.combine(&r.unit, 1)?;
+                self.v.times(r.v)?
+            }
+            '/' => {
+                unit.combine(&r.unit, -1)?;
+                self.v.divided_by(r.v)?
+            }
+            _ => return Err(UnitError::Parse(op.to_string())),
+        };
+        Ok(Quantity { v, unit })
+    }
+}
+
+/// Currency multiplier tail parsed only when an explicit currency symbol or word is present (H3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoneyTail<'a> {
+    pub multiplier: f64,
+    pub currency: &'static str,
+    pub per: Option<&'a str>,
+    pub used: usize,
+}
+
+fn prefix_currency_code(ch: char) -> Option<&'static str> {
+    match ch {
+        '$' => Some("USD"),
+        '€' => Some("EUR"),
+        '₩' => Some("KRW"),
+        '¥' => Some("JPY"),
+        '£' => Some("GBP"),
+        _ => None,
+    }
+}
+
+fn currency_word_code(word: &str) -> Option<&'static str> {
+    match word {
+        "원" | "KRW" | "₩" => Some("KRW"),
+        "달러" | "USD" | "$" => Some("USD"),
+        "유로" | "EUR" | "€" => Some("EUR"),
+        "엔" | "JPY" | "¥" => Some("JPY"),
+        "위안" | "CNY" => Some("CNY"),
+        "GBP" | "£" => Some("GBP"),
+        "CAD" => Some("CAD"),
+        "AUD" => Some("AUD"),
+        "INR" => Some("INR"),
+        "CHF" => Some("CHF"),
+        "TWD" => Some("TWD"),
+        "HKD" => Some("HKD"),
+        "SGD" => Some("SGD"),
+        _ => None,
+    }
+}
+
+fn currency_multiplier(tok: &str) -> Option<f64> {
+    match tok {
+        "K" | "k" | "thousand" | "천" => Some(1e3),
+        "만" => Some(1e4),
+        "M" | "MM" | "mn" | "mln" | "million" | "백만" => Some(1e6),
+        "억" => Some(1e8),
+        "B" | "bn" | "bln" | "billion" | "십억" => Some(1e9),
+        "T" | "tn" | "trillion" | "조" => Some(1e12),
+        _ => None,
+    }
+}
+
+/// Parse descending compound Korean currency chains (`3조 2,000억원`, `1억 5,000만원`, `3조 2,000억 5,000만원`).
+fn korean_compound_currency(first_val: f64, after: &str) -> Option<(f64, String, usize)> {
+    const PLACES: &[(&str, f64)] = &[("조", 1e12), ("억", 1e8), ("만", 1e4)];
+    let (tok0, mult0) = PLACES.iter().copied().find(|(p, _)| after.starts_with(p))?;
+    // If directly followed by `원` (`조원`/`억원`/`만원`), let standard `money_tail` handle it.
+    let mut offset = tok0.len();
+    if after[offset..].starts_with("원") {
+        return None;
+    }
+    let mut total = first_val * mult0;
+    let mut last_mult = mult0;
+    loop {
+        let rest = &after[offset..];
+        let ws = rest.len() - rest.trim_start().len();
+        let (v, vlen) = number_prefix(&rest[ws..])?;
+        let tail = &rest[ws + vlen..];
+        if let Ok(Some(mt)) = money_tail(None, tail)
+            && mt.multiplier < last_mult
+        {
+            total += v * mt.multiplier;
+            let used = offset + ws + vlen + mt.used;
+            let unit_str = match mt.per {
+                Some(d) => format!("{}/{}", mt.currency, normalize_denom(d)),
+                None => mt.currency.to_owned(),
+            };
+            if total.is_finite() && parse_unit(&unit_str).is_ok() {
+                return Some((total, unit_str, used));
+            }
+            return None;
+        }
+        if let Some((ptok, pmult)) = PLACES
+            .iter()
+            .copied()
+            .find(|(p, m)| *m < last_mult && tail.starts_with(p))
+            && !tail[ptok.len()..].starts_with("원")
+        {
+            total += v * pmult;
+            last_mult = pmult;
+            offset += ws + vlen + ptok.len();
+            continue;
+        }
+        return None;
+    }
+}
+
+/// Parse currency multiplier + optional `/denominator` when currency context is present.
+/// Returns `Ok(None)` if there is no currency context (so `16 B` stays bytes and `3조` stays non-money).
+pub fn money_tail<'a>(
+    prefix_currency: Option<char>,
+    rest: &'a str,
+) -> Result<Option<MoneyTail<'a>>, UnitError> {
+    let pref = prefix_currency.and_then(prefix_currency_code);
+    let trimmed_len = rest.len() - rest.trim_start().len();
+    let body = &rest[trimmed_len..];
+    // Split denominator (e.g. "$12/MWh", "$333.44/MW-day", "$1.2B/yr")
+    let token_end = body
+        .find(|c: char| {
+            !(c.is_alphabetic() || matches!(c, '/' | '·' | '-' | '%' | '₩' | '€' | '$' | '¥' | '£'))
+        })
+        .unwrap_or(body.len());
+    let raw_tok = body[..token_end].trim_end_matches(['/', '-']);
+    let (head, per) = match raw_tok.split_once('/') {
+        Some((h, d)) if !d.is_empty() => (h, Some(d)),
+        _ => (raw_tok, None),
+    };
+
+    // Case 1: Prefix currency symbol (`$815B`, `$12/MWh`, `$1.2T`, `€8.32B`)
+    if let Some(cur) = pref {
+        if head.is_empty() {
+            return Ok(Some(MoneyTail {
+                multiplier: 1.0,
+                currency: cur,
+                per,
+                used: trimmed_len + raw_tok.len(),
+            }));
+        }
+        if let Some(mult) = currency_multiplier(head) {
+            return Ok(Some(MoneyTail {
+                multiplier: mult,
+                currency: cur,
+                per,
+                used: trimmed_len + raw_tok.len(),
+            }));
+        }
+        // Check multi-word English multiplier like "$12 million" or "$815 billion"
+        let lower = head.to_ascii_lowercase();
+        if let Some(mult) = currency_multiplier(&lower) {
+            return Ok(Some(MoneyTail {
+                multiplier: mult,
+                currency: cur,
+                per,
+                used: trimmed_len + raw_tok.len(),
+            }));
+        }
+        // Unknown attached suffix on currency symbol (e.g. "$10Q") -> reject at input boundary!
+        if trimmed_len == 0 {
+            return Err(UnitError::Parse(format!(
+                "unknown currency multiplier: {head}"
+            )));
+        }
+        return Ok(Some(MoneyTail {
+            multiplier: 1.0,
+            currency: cur,
+            per: None,
+            used: 0,
+        }));
+    }
+
+    // Case 2: Attached Korean multiplier+currency (`조원`, `억원`, `만원`, `천원`, `백만원`),
+    // allowing trailing Korean postpositions (`이다`, `과`, `은`, `는`, `을`, `를`, ...).
+    for (suf, mult, cur) in [
+        ("조원", 1e12, "KRW"),
+        ("억원", 1e8, "KRW"),
+        ("백만원", 1e6, "KRW"),
+        ("만원", 1e4, "KRW"),
+        ("천원", 1e3, "KRW"),
+    ] {
+        if head.starts_with(suf) {
+            let consumed_tok = if per.is_some() {
+                raw_tok.len()
+            } else {
+                suf.len()
+            };
+            return Ok(Some(MoneyTail {
+                multiplier: mult,
+                currency: cur,
+                per,
+                used: trimmed_len + consumed_tok,
+            }));
+        }
+    }
+
+    // Case 3: Multiplier word followed by space + currency word (`3.2조 원`, `10억 달러`, `500M USD`, `1.2B EUR`)
+    if let Some(mult) =
+        currency_multiplier(head).or_else(|| currency_multiplier(&head.to_ascii_lowercase()))
+    {
+        let after_head = &body[raw_tok.len()..];
+        let ws2 = after_head.len() - after_head.trim_start().len();
+        let tail2 = &after_head[ws2..];
+        let end2 = tail2
+            .find(|c: char| {
+                !(c.is_alphabetic() || matches!(c, '/' | '·' | '-' | '₩' | '€' | '$' | '¥' | '£'))
+            })
+            .unwrap_or(tail2.len());
+        let raw2 = tail2[..end2].trim_end_matches(['/', '-']);
+        let (w2, per2) = match raw2.split_once('/') {
+            Some((a, b)) if !b.is_empty() => (a, Some(b)),
+            _ => (raw2, None),
+        };
+        if let Some(cur) = currency_word_code(w2) {
+            return Ok(Some(MoneyTail {
+                multiplier: mult,
+                currency: cur,
+                per: per.or(per2),
+                used: trimmed_len + raw_tok.len() + ws2 + raw2.len(),
+            }));
+        }
+        return Ok(None);
+    }
+
+    // Case 4: Bare trailing currency word (`100 USD`, `5000 원`, `12 EUR/MWh`)
+    if let Some(cur) = currency_word_code(head) {
+        return Ok(Some(MoneyTail {
+            multiplier: 1.0,
+            currency: cur,
+            per,
+            used: trimmed_len + raw_tok.len(),
+        }));
+    }
+
+    Ok(None)
+}
+
+/// Normalize a denominator token like `MW-day` into unit parser syntax `MW*day`.
+fn normalize_denom(d: &str) -> String {
+    d.replace('-', "*")
+}
+
+/// Compute rounding uncertainty interval from raw lexeme (e.g. `"3.2"` -> `[3.15, 3.25]`, `"약 100"` -> `±5%`).
+pub fn rounding_interval(raw: &str, value: f64) -> (Interval, &'static str) {
+    let t = raw.trim();
+    if t.starts_with('~')
+        || t.starts_with("약")
+        || t.to_ascii_lowercase().starts_with("about")
+        || t.to_ascii_lowercase().starts_with("approx")
+    {
+        let delta = value.abs() * 0.05;
+        let iv = Interval::new(value - delta, value + delta).unwrap_or(Interval {
+            lo: value,
+            hi: value,
+        });
+        return (iv, "approx_5pct");
+    }
+    let digits = t
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+        .collect::<String>();
+    let half = if let Some((_, frac)) = digits.split_once('.') {
+        let places = frac.len().min(9) as i32;
+        0.5 * 10f64.powi(-places)
+    } else {
+        0.5
+    };
+    let iv = Interval::new(value - half, value + half).unwrap_or(Interval {
+        lo: value,
+        hi: value,
+    });
+    (iv, "half_last_digit")
+}
+
+pub fn parse_measure(raw: &str) -> Result<crate::model::CellValue, UnitError> {
+    let trimmed = raw.trim();
+    let parse_num = |s: &str| {
+        s.trim()
+            .replace(',', "")
+            .parse::<f64>()
+            .map_err(|_| UnitError::Parse(raw.into()))
+    };
+    if let Some(bracket) = trimmed.strip_prefix('[') {
+        let (range, u) = bracket
+            .split_once(']')
+            .ok_or_else(|| UnitError::Parse(raw.into()))?;
+        let (a, b) = range
+            .split_once(',')
+            .ok_or_else(|| UnitError::Parse(raw.into()))?;
+        let (lo, hi) = (parse_num(a)?, parse_num(b)?);
+        let u = u.trim();
+        Interval::new(lo, hi)?;
+        parse_unit(u)?;
+        return Ok(crate::model::CellValue::Measure {
+            lo,
+            hi,
+            unit: (!u.is_empty()).then(|| u.to_owned()),
+        });
+    }
+
+    // Handle leading currency symbol (e.g. "$815B", "$12/MWh", "-$55.7M")
+    let mut sign = 1.0;
+    let mut rest = trimmed;
+    if let Some(r) = rest.strip_prefix('-') {
+        sign = -1.0;
+        rest = r.trim_start();
+    } else if let Some(r) = rest.strip_prefix('+') {
+        rest = r.trim_start();
+    }
+    let mut pref_cur = None;
+    if let Some(ch) = rest.chars().next()
+        && prefix_currency_code(ch).is_some()
+    {
+        pref_cur = Some(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    let (base_v, n_len) = number_prefix(rest).ok_or_else(|| UnitError::Parse(raw.into()))?;
+    let val = sign * base_v;
+    let after = &rest[n_len..];
+
+    // Check compound Korean currency chains (`3조 2,000억원`, `1억 5,000만원`) first.
+    if pref_cur.is_none()
+        && let Some((total, unit_str, used)) = korean_compound_currency(base_v, after)
+        && after[used..].trim().is_empty()
+    {
+        let scaled = sign * total;
+        Interval::new(scaled, scaled)?;
+        return Ok(crate::model::CellValue::Measure {
+            lo: scaled,
+            hi: scaled,
+            unit: Some(unit_str),
+        });
+    }
+
+    // Check money tail (`$815B`, `$10 mln`, `3.2조원`, `10억 달러`, `$12/MWh`)
+    if let Some(mt) = money_tail(pref_cur, after)? {
+        if after[mt.used..].trim().is_empty() {
+            let scaled = val * mt.multiplier;
+            let unit_str = match mt.per {
+                Some(d) => format!("{}/{}", mt.currency, normalize_denom(d)),
+                None => mt.currency.to_owned(),
+            };
+            Interval::new(scaled, scaled)?;
+            parse_unit(&unit_str)?;
+            return Ok(crate::model::CellValue::Measure {
+                lo: scaled,
+                hi: scaled,
+                unit: Some(unit_str),
+            });
+        }
+        if pref_cur.is_some() {
+            return Err(UnitError::Parse(raw.into()));
+        }
+    }
+
+    // Glued OR whitespace-separated unit (`500ms`, `500 ms`, `5%`, `5 percent`, `16 B`).
+    // Glued suffixes must be known physical/currency/ratio units so arbitrary strings
+    // like `500glorp` or `2024-05-01` are rejected instead of inventing custom units.
+    let glued = !after.is_empty() && !after.starts_with(char::is_whitespace);
+    let u_raw = after.trim();
+    let u_norm = normalize_denom(u_raw);
+    if glued && !prose_unit(&u_norm) {
+        return Err(UnitError::Parse(raw.into()));
+    }
+    Interval::new(val, val)?;
+    parse_unit(&u_norm)?;
+    Ok(crate::model::CellValue::Measure {
+        lo: val,
+        hi: val,
+        unit: (!u_norm.is_empty()).then_some(u_norm),
+    })
+}
+
+/// A finite decimal/scientific prefix. Commas are accepted only in
+/// thousands groups; punctuation at a sentence boundary stays outside.
+pub(crate) fn number_prefix(text: &str) -> Option<(f64, usize)> {
+    let bytes = text.as_bytes();
+    let mut i = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    let start = i;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    let digits = i - start;
+    if (1..=3).contains(&digits) {
+        while bytes.get(i) == Some(&b',')
+            && bytes
+                .get(i + 1..i + 4)
+                .is_some_and(|t| t.iter().all(u8::is_ascii_digit))
+            && !bytes.get(i + 4).is_some_and(u8::is_ascii_digit)
+        {
+            i += 4;
+        }
+    }
+    if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    } else if digits == 0 {
+        return None;
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        let mut j = i + 1;
+        if matches!(bytes.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        let first = j;
+        while bytes.get(j).is_some_and(u8::is_ascii_digit) {
+            j += 1;
+        }
+        if first < j {
+            i = j;
+        }
+    }
+    let value = text[..i].replace(',', "").parse::<f64>().ok()?;
+    value.is_finite().then_some((value, i))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Measure {
+    pub value: f64,
+    pub unit: String,
+}
+
+/// Prefer explicit qualifiers for arbitrary dimensions. Prose extraction is
+/// conservative so a date followed by an ordinary word is not a quantity.
+fn prose_unit(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.split(['/', '*', '·']).all(|word| {
+            let name = word.split('^').next().unwrap_or_default();
+            !name.is_empty()
+                && (atom(name).dim.custom.is_empty()
+                    || matches!(
+                        name,
+                        "$" | "€"
+                            | "₩"
+                            | "¥"
+                            | "£"
+                            | "원"
+                            | "달러"
+                            | "유로"
+                            | "USD"
+                            | "KRW"
+                            | "JPY"
+                            | "GBP"
+                            | "EUR"
+                            | "CNY"
+                            | "CAD"
+                            | "AUD"
+                            | "INR"
+                            | "CHF"
+                            | "TWD"
+                            | "HKD"
+                            | "SGD"
+                            | "B"
+                            | "KB"
+                            | "MB"
+                            | "GB"
+                            | "TB"
+                            | "ppm"
+                            | "bps"
+                            | "bp"
+                            | "%p"
+                            | "pp"
+                            | "퍼센트포인트"
+                            | "dB"
+                            | "tok"
+                            | "TFLOPS"
+                            | "PFLOPS"
+                    ))
+        })
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SpannedMeasure {
+    pub value: f64,
+    pub unit: String,
+    pub raw: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Extract measures with exact byte spans and full currency-multiplier normalization (H3).
+pub fn extract_measures_spanned(text: &str) -> Vec<SpannedMeasure> {
+    let mut out = Vec::new();
+    let mut consumed = 0;
+    for (start, ch) in text.char_indices() {
+        if start < consumed || !(ch.is_ascii_digit() || matches!(ch, '+' | '-' | '.')) {
+            continue;
+        }
+        let prefix = &text[..start];
+        let prev = prefix.chars().next_back();
+        if prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let Some((value, len)) = number_prefix(&text[start..]) else {
+            continue;
+        };
+        let num_end = start + len;
+        let pref_char = prev.filter(|c| prefix_currency_code(*c).is_some());
+        let span_start = pref_char.map_or(start, |c| start - c.len_utf8());
+        let after = &text[num_end..];
+
+        // 1. Handle compound Korean currency chains (`3조 2,000억원`, `1억 5,000만원`, `3조 2,000억 5,000만원`)
+        if pref_char.is_none()
+            && let Some((total, unit_str, used)) = korean_compound_currency(value, after)
+        {
+            let end_byte = num_end + used;
+            consumed = end_byte;
+            out.push(SpannedMeasure {
+                value: total,
+                unit: unit_str,
+                raw: text[span_start..end_byte].to_owned(),
+                start: span_start,
+                end: end_byte,
+            });
+            continue;
+        }
+
+        // 2. Standard currency-multiplier tail (`$815B`, `$12/MWh`, `3.2조원`, `10억 달러`, `500M USD`)
+        if let Ok(Some(mt)) = money_tail(pref_char, after) {
+            let scaled = value * mt.multiplier;
+            let end_byte = num_end + mt.used;
+            let unit_str = match mt.per {
+                Some(d) => format!("{}/{}", mt.currency, normalize_denom(d)),
+                None => mt.currency.to_owned(),
+            };
+            if scaled.is_finite() && parse_unit(&unit_str).is_ok() {
+                consumed = end_byte;
+                out.push(SpannedMeasure {
+                    value: scaled,
+                    unit: unit_str,
+                    raw: text[span_start..end_byte].to_owned(),
+                    start: span_start,
+                    end: end_byte,
+                });
+                continue;
+            }
+        } else if pref_char.is_some() {
+            // Unknown attached currency suffix (e.g. "$10Q") — skip rather than dropping multiplier
+            consumed = num_end;
+            continue;
+        }
+
+        // 3. Non-currency unit (`5%`, `5 percent`, `16 B`, `500 ms`, `134,478.1 MW`, `2.5 %p`)
+        consumed = num_end;
+        let ws = after.len() - after.trim_start().len();
+        let rest = &after[ws..];
+        let end = rest
+            .find(|c: char| !(c.is_alphabetic() || matches!(c, '%' | '/' | '·' | '₩' | '€' | '$')))
+            .unwrap_or(rest.len());
+        let suffix = rest[..end].trim_end_matches('/');
+        if suffix == "프로" && ws > 0 {
+            continue;
+        }
+        if matches!(suffix, "년" | "year" | "years") && (1000.0..=9999.0).contains(&value) {
+            continue;
+        }
+        if matches!(suffix, "조" | "만" | "억") {
+            // Bare Korean multiplier without currency word is not a standalone money unit (H3).
+            continue;
+        }
+        if prose_unit(suffix) && parse_unit(suffix).is_ok() {
+            let end_byte = num_end + ws + suffix.len();
+            consumed = end_byte;
+            let norm_unit = match suffix {
+                "percent" | "퍼센트" | "프로" => "%".to_owned(),
+                "퍼센트포인트" => "%p".to_owned(),
+                _ => suffix.to_owned(),
+            };
+            out.push(SpannedMeasure {
+                value,
+                unit: norm_unit,
+                raw: text[start..end_byte].to_owned(),
+                start,
+                end: end_byte,
+            });
+        }
+    }
+    out
+}
+
+pub fn extract_measures(text: &str) -> Vec<Measure> {
+    extract_measures_spanned(text)
+        .into_iter()
+        .map(|m| Measure {
+            value: m.value,
+            unit: m.unit,
+        })
+        .collect()
+}
+
+/// Structured observations win over a repeated rendering in the sentence.
+pub fn observations(st: &crate::model::Statement) -> Vec<Measure> {
+    let parsed = extract_measures(&st.text);
+    let Some(unit) = st.qualifiers.get("unit").filter(|u| !u.trim().is_empty()) else {
+        return parsed;
+    };
+    let Ok(target) = parse_unit(unit) else {
+        return parsed;
+    };
+    let value = st.qualifiers.get("value").and_then(|v| {
+        let t = v.trim();
+        let (value, n) = number_prefix(t)?;
+        let suffix = t[n..].trim();
+        if suffix.is_empty() {
+            Some(value)
+        } else {
+            convert(
+                Interval::new(value, value).ok()?,
+                &parse_unit(suffix).ok()?,
+                &target,
+            )
+            .ok()
+            .map(|v| v.lo)
+        }
+    });
+    if let Some(value) = value {
+        return vec![Measure {
+            value,
+            unit: unit.clone(),
+        }];
+    }
+    let compatible: Vec<_> = parsed
+        .iter()
+        .filter(|m| parse_unit(&m.unit).is_ok_and(|u| u.dim == target.dim))
+        .cloned()
+        .collect();
+    if !compatible.is_empty() {
+        return compatible;
+    }
+    let nums = crate::entail::numbers(&st.text);
+    let mut numbers = nums
+        .iter()
+        .filter(|v| {
+            ![&st.valid_from, &st.valid_to]
+                .iter()
+                .any(|d| d.as_ref().is_some_and(|date| date.0 == **v))
+        })
+        .filter_map(|v| v.trim_end_matches('%').parse::<f64>().ok())
+        .filter(|n| n.is_finite());
+    if parsed.is_empty()
+        && let Some(value) = numbers.next()
+        && numbers.next().is_none()
+    {
+        return vec![Measure {
+            value,
+            unit: unit.clone(),
+        }];
+    }
+    parsed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dimensions_and_intervals() {
+        let i = Interval::new(-2., 3.).unwrap();
+        let j = Interval::new(4., 7.).unwrap();
+        assert_eq!(i.times(j).unwrap(), Interval { lo: -14., hi: 21. });
+        assert_eq!(j.divided_by(i), Err(UnitError::DivByZeroInterval));
+        assert_eq!(i.minus(j).unwrap().lo, -9.);
+        assert_eq!(i.plus(j).unwrap().hi, 10.);
+        assert_eq!(
+            parse_unit("kg*m/s^2").unwrap().dim,
+            parse_unit("N").unwrap().dim
+        );
+        assert_eq!(
+            parse_unit("kg*m^2/s^2").unwrap().dim,
+            parse_unit("J").unwrap().dim
+        );
+        assert_eq!(
+            convert(j, &parse_unit("kWh").unwrap(), &parse_unit("J").unwrap())
+                .unwrap()
+                .lo,
+            14_400_000.
+        );
+        assert_eq!(
+            convert(j, &parse_unit("USD").unwrap(), &parse_unit("KRW").unwrap()),
+            Err(UnitError::UnitMismatch)
+        );
+        assert_eq!(
+            parse_unit("req/s*min").unwrap().dim,
+            parse_unit("req").unwrap().dim
+        );
+        assert!(basis_warning(Some("consumption"), Some("generation")).is_some());
+    }
+}

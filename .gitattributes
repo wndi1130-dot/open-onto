@@ -1,0 +1,3 @@
+# Ensure embedded HTML workbench assets always check out with LF so CSP SHA-256 hashes match browsers identically across OSes (H6).
+crates/onto-cli/assets/* text eol=lf
+crates/onto-core/tests/fixtures/* text eol=lf

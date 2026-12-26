@@ -1,0 +1,50 @@
+lens_schema = 2
+name = "geopolitics"
+title = "Politics & Geopolitics"
+description = "Separate actor intent from capability, rhetoric from costly actions, refining/processing from mining, and licensing approval bias from real diversion."
+slots = ["option", "criterion", "claim", "observation", "question", "test", "note"]
+prompt_hint = "Separate actors, incentives, capabilities, and legal/physical constraints. Distinguish rhetoric from costly action, mining share from refining/processing share, and approval rates from selection bias. State source affiliation and publication date; never state inferred intent as fact."
+extract_qualifiers = ["actor", "place", "metric", "basis", "unit", "valid_from", "valid_to", "regime.legal_status"]
+blocks = ["summary", "items", "known", "contested", "matrix", "sources"]
+
+[tensor]
+scale_labels = { micro = "Agency / Firm / Chokepoint", meso = "State / Coalition", macro = "Global System / Supply Chain" }
+regime_keys = ["legal_status", "conflict_phase", "export_control_scope"]
+
+[relations]
+surrogate_of = { mining_share = "refining_share", license_approval_rate = "enforcement_effectiveness", total_sales_share = "leading_edge_exposure", product_presence_share = "value_share" }
+
+[[slot]]
+name = "option"
+role = "option"
+title = "Competing Hypotheses"
+fields = ["actor", "constraint"]
+
+[[slot]]
+name = "test"
+role = "test"
+title = "Indicators & Signposts"
+fields = ["observable", "deadline", "threshold"]
+
+[[check]]
+code = "has_rival_test"
+level = "warn"
+
+[[check]]
+code = "selection_risk_noted"
+level = "warn"
+
+[[check]]
+code = "min_clusters"
+level = "warn"
+min = 2
+
+[[check]]
+code = "has_forecast"
+level = "info"
+
+[propose]
+slots = ["option", "question", "test"]
+buckets = ["deterrence", "domestic_politics", "supply_chokepoint", "third_party_leakage", "status_quo"]
+max_candidates = 8
+min_buckets = 3

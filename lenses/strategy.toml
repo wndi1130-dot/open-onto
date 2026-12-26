@@ -1,0 +1,54 @@
+# lenses/strategy.toml — 구조적 분해(SCQA/MECE 공백)·3지평·성장 루프·가설 검증 렌즈
+lens_schema = 2
+name = "strategy"
+title = "Strategy Framing (SCQA, Tree-Gap, Three Horizons, Growth Loops)"
+description = "구조적 분해 공백과 SCQA 프론티어 요약, H1/H2/H3 실물옵션 균형, 순환 성장 루프와 반증 조건을 정렬해요."
+slots = ["option", "criterion", "claim", "question", "test", "note"]
+prompt_hint = "Day-1 가설을 답으로 고정하지 말고 반증 조건과 함께 적고, H1/H2/H3 지평·과거 실패 사례·보호 장벽·유닛 이코노믹스·강화/균형 피드백 루프를 구분해요."
+extract_qualifiers = ["metric", "basis", "unit", "actor", "place", "valid_from", "valid_to"]
+blocks = ["summary", "items", "matrix", "known", "contested", "sources"]
+
+[tensor]
+scale_labels = { micro = "사용자·유닛 이코노믹스", meso = "제품·조직·규제 관문", macro = "시장·심사·제도 환경" }
+regime_keys = ["rule_version", "regulatory_phase"]
+
+[relations]
+net_of = { gross_profit = ["cogs", "hardware_cost"], operating_income = ["opex", "depreciation"] }
+surrogate_of = { tam_potential = "addressable_capture", hardware_passthrough_revenue = "recurring_software_margin", legal_effective_date = "operational_go_live" }
+
+[[slot]]
+name = "option"
+role = "option"
+title = "전략 안·실물옵션"
+fields = ["horizon_tier", "sacrifice", "reversibility"]
+
+[[slot]]
+name = "test"
+role = "test"
+title = "빠른 반증 시험"
+fields = ["metric", "counterfactual_baseline", "deadline"]
+
+[[check]]
+code = "slot_filled"
+slot = "test"
+level = "warn"
+
+[[check]]
+code = "has_counter_search"
+level = "warn"
+
+[[check]]
+code = "has_forecast"
+level = "warn"
+
+[propose]
+slots = ["option", "question", "test"]
+buckets = [
+  "missing_branch",
+  "horizon_3_option",
+  "growth_loop_bottleneck",
+  "inversion",
+  "falsification_probe"
+]
+max_candidates = 8
+min_buckets = 3

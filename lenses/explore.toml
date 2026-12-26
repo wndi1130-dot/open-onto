@@ -1,0 +1,28 @@
+name = "explore"
+title = "Explore (Open Sensemaking)"
+description = "Map unfamiliar territory, surface multiple groupings, preserve anomalies, and generate open questions."
+slots = ["group", "anomaly", "question", "test"]
+prompt_hint = "Extract concrete reported claims, open tensions, and anomalies that do not fit simple labels."
+extract_qualifiers = ["unit", "basis", "place", "valid_from"]
+blocks = ["summary", "items", "matrix", "known", "contested", "sources"]
+
+[[slot]]
+name = "question"
+role = "question"
+title = "question"
+fields = ["metric", "deadline"]
+
+[[check]]
+code = "slot_filled"
+slot = "question"
+level = "warn"
+
+[[check]]
+code = "min_statements"
+level = "warn"
+
+[propose]
+slots = ["question", "test"]
+buckets = ["inversion", "analogy", "scale", "mechanism", "stakeholder"]
+max_candidates = 8
+min_buckets = 3

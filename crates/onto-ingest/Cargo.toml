@@ -1,0 +1,15 @@
+[package]
+name = "onto-ingest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+onto-core = { path = "../onto-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+dom_smoothie.workspace = true
+url.workspace = true

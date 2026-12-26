@@ -1,0 +1,43 @@
+lens_schema = 2
+name = "engineering"
+title = "Systems & Algorithms"
+description = "Separate compute vs memory-bandwidth rooflines, sparse vs dense peak claims, offline throughput vs SLO goodput, and p50 vs fan-out tail latency."
+slots = ["option", "criterion", "claim", "observation", "question", "test", "note"]
+prompt_hint = "Record workload, percentile (p50/p95/p99), batch size, precision (BF16/FP8/FP4), dense vs sparse peak specs, and hardware SKU for every latency or throughput claim. Never mix offline aggregate throughput with interactive SLO goodput or average latency with fan-out tail latency."
+extract_qualifiers = ["metric", "basis", "unit", "percentile", "load", "version", "regime.load_level"]
+blocks = ["summary", "matrix", "items", "known", "contested", "sources"]
+
+[tensor]
+scale_labels = { micro = "Kernel / Memory / Chip", meso = "Node / Service / Cluster", macro = "Fleet / Serving Economics" }
+regime_keys = ["load_level", "failure_mode", "precision_mode"]
+
+[relations]
+surrogate_of = { sparse_tflops = "dense_tflops", offline_throughput = "slo_goodput", mean_latency = "tail_latency", p50_latency = "p99_latency" }
+
+[[slot]]
+name = "test"
+role = "test"
+title = "Load & Failure Verification"
+fields = ["metric", "load", "rollback"]
+
+[[check]]
+code = "has_unit"
+level = "warn"
+
+[[check]]
+code = "lag_declared"
+level = "info"
+
+[[check]]
+code = "stock_flow_consistent"
+level = "warn"
+
+[[check]]
+code = "has_rival_test"
+level = "warn"
+
+[propose]
+slots = ["option", "question", "test"]
+buckets = ["memory_bandwidth", "communication_overhead", "scheduling_tail", "fault_propagation", "simpler_design"]
+max_candidates = 8
+min_buckets = 3
