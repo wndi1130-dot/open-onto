@@ -168,6 +168,7 @@ fn v2_lens_checks_emit_info_when_optional_data_absent_and_fail_when_violated() {
                     cue: None,
                     lineage: None,
                     period_grounded: true,
+                    period_note: None,
                 }),
                 Event::Formula(Formula {
                     target: f_itm,
@@ -577,6 +578,7 @@ fn lens_v2_stock_flow_consistent_pass_and_fail() {
                     cue: None,
                     lineage: None,
                     period_grounded: true,
+                    period_note: None,
                 }),
             ],
         },

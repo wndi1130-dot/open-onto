@@ -410,6 +410,7 @@ fn m3_horizon_ignores_identical_value_sets_and_catches_multiplier_clash() {
                 cue: None,
                 lineage: None,
                 period_grounded: true,
+                period_note: None,
             }),
             Event::Measurement(Measurement {
                 id: MeasurementId("m2".into()),
@@ -431,6 +432,7 @@ fn m3_horizon_ignores_identical_value_sets_and_catches_multiplier_clash() {
                 cue: None,
                 lineage: None,
                 period_grounded: true,
+                period_note: None,
             }),
         ],
     );

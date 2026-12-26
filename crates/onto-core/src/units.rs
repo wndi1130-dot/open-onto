@@ -306,6 +306,47 @@ fn currency_word_code(word: &str) -> Option<&'static str> {
     }
 }
 
+/// `JPY 5.7T` -> `("JPY", "5.7T")`; a sign may follow the code. `before` is the text left of `s`.
+/// Only upper-case ISO codes count, and never the quote currency of a pair (`USD/JPY 157.0`).
+fn strip_code_prefix<'a>(before: &str, s: &'a str) -> Option<(&'static str, &'a str)> {
+    if before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '/' | '_')) {
+        return None;
+    }
+    let iso = |w: &str| {
+        w.bytes()
+            .all(|b| b.is_ascii_uppercase())
+            .then(|| currency_word_code(w))
+            .flatten()
+    };
+    let code = iso(s.get(..3)?)?;
+    // `USD JPY 157.0`, `USD-JPY 157.0`: a rate. `100 USD JPY 5B` lists two amounts.
+    if let Some(head) = before.strip_suffix([' ', '\u{a0}', '-'])
+        && let Some(at) = head.len().checked_sub(3)
+        && head.get(at..).and_then(iso).is_some()
+        && !head[..at].ends_with(|c: char| c.is_alphanumeric())
+        && !head[..at]
+            .trim_end()
+            .ends_with(|c: char| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let rest = &s[3..];
+    let rest = rest.strip_prefix([' ', '\u{a0}']).unwrap_or(rest);
+    let digits = rest.strip_prefix(['+', '-']).unwrap_or(rest);
+    digits
+        .starts_with(|c: char| c.is_ascii_digit())
+        .then_some((code, rest))
+}
+
+/// The ISO code written directly before the number at `number`, with the byte where it starts.
+pub(crate) fn code_before(text: &str, number: usize) -> Option<(usize, &'static str)> {
+    let head = text.get(..number)?;
+    let head = head.strip_suffix([' ', '\u{a0}']).unwrap_or(head);
+    let start = head.len().checked_sub(3)?;
+    let (code, _) = strip_code_prefix(text.get(..start)?, text.get(start..)?)?;
+    Some((start, code))
+}
+
 fn currency_multiplier(tok: &str) -> Option<f64> {
     match tok {
         "K" | "k" | "thousand" | "천" => Some(1e3),
@@ -369,7 +410,14 @@ pub fn money_tail<'a>(
     prefix_currency: Option<char>,
     rest: &'a str,
 ) -> Result<Option<MoneyTail<'a>>, UnitError> {
-    let pref = prefix_currency.and_then(prefix_currency_code);
+    money_tail_in(prefix_currency.and_then(prefix_currency_code), rest)
+}
+
+/// [`money_tail`] for a currency already resolved from a symbol or an ISO code.
+fn money_tail_in<'a>(
+    pref: Option<&'static str>,
+    rest: &'a str,
+) -> Result<Option<MoneyTail<'a>>, UnitError> {
     let trimmed_len = rest.len() - rest.trim_start().len();
     let body = &rest[trimmed_len..];
     // Split denominator (e.g. "$12/MWh", "$333.44/MW-day", "$1.2B/yr")
@@ -599,17 +647,20 @@ pub fn parse_measure(raw: &str) -> Result<crate::model::CellValue, UnitError> {
     }
     let mut pref_cur = None;
     if let Some(ch) = rest.chars().next()
-        && prefix_currency_code(ch).is_some()
+        && let Some(code) = prefix_currency_code(ch)
     {
-        pref_cur = Some(ch);
+        pref_cur = Some(code);
         rest = &rest[ch.len_utf8()..];
+    } else if let Some((code, r)) = strip_code_prefix("", rest) {
+        pref_cur = Some(code);
+        rest = r;
     }
     let (base_v, n_len) = number_prefix(rest).ok_or_else(|| UnitError::Parse(raw.into()))?;
     let val = sign * base_v;
     let after = &rest[n_len..];
 
     // Check compound Korean currency chains (`3조 2,000억원`, `1억 5,000만원`) first.
-    if pref_cur.is_none()
+    if pref_cur.is_none_or(|c| c == "KRW")
         && let Some((total, unit_str, used)) = korean_compound_currency(base_v, after)
         && after[used..].trim().is_empty()
     {
@@ -623,7 +674,7 @@ pub fn parse_measure(raw: &str) -> Result<crate::model::CellValue, UnitError> {
     }
 
     // Check money tail (`$815B`, `$10 mln`, `3.2조원`, `10억 달러`, `$12/MWh`)
-    if let Some(mt) = money_tail(pref_cur, after)? {
+    if let Some(mt) = money_tail_in(pref_cur, after)? {
         if after[mt.used..].trim().is_empty() {
             let scaled = val * mt.multiplier;
             let unit_str = match mt.per {
@@ -714,7 +765,7 @@ pub struct Measure {
 
 /// Prefer explicit qualifiers for arbitrary dimensions. Prose extraction is
 /// conservative so a date followed by an ordinary word is not a quantity.
-fn prose_unit(raw: &str) -> bool {
+pub(crate) fn prose_unit(raw: &str) -> bool {
     !raw.is_empty()
         && raw.split(['/', '*', '·']).all(|word| {
             let name = word.split('^').next().unwrap_or_default();
@@ -761,6 +812,30 @@ fn prose_unit(raw: &str) -> bool {
         })
 }
 
+/// `m^2`, `kg` and `kW` say what a number is counted in. They name no quantity of the vault.
+pub(crate) fn names_unit(raw: &str) -> bool {
+    let mut raw = normalize_denom(raw.trim())
+        .replace('²', "^2")
+        .replace('³', "^3");
+    // `m2` and `m3`, as plain text writes them.
+    if raw.ends_with(['2', '3']) && !raw.contains('^') {
+        raw.insert(raw.len() - 1, '^');
+    }
+    prose_unit(&raw) && parse_unit(&raw).is_ok_and(|u| u.dim != Dim::default())
+}
+
+/// `1 / dim`, or `None` on overflow.
+pub(crate) fn dim_inverse(dim: &Dim) -> Option<Dim> {
+    let mut out = dim.clone();
+    for x in &mut out.si {
+        *x = x.checked_neg()?;
+    }
+    for x in out.custom.values_mut() {
+        *x = x.checked_neg()?;
+    }
+    Some(out)
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SpannedMeasure {
     pub value: f64,
@@ -780,19 +855,47 @@ pub fn extract_measures_spanned(text: &str) -> Vec<SpannedMeasure> {
         }
         let prefix = &text[..start];
         let prev = prefix.chars().next_back();
-        if prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+        // In `100 USD 200 EUR` the code belongs to the amount that has already used it.
+        let coded = code_before(text, start).filter(|(at, _)| *at >= consumed);
+        if coded.is_none() && prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
             continue;
         }
-        let Some((value, len)) = number_prefix(&text[start..]) else {
+        let Some((mut value, len)) = number_prefix(&text[start..]) else {
             continue;
         };
         let num_end = start + len;
-        let pref_char = prev.filter(|c| prefix_currency_code(*c).is_some());
-        let span_start = pref_char.map_or(start, |c| start - c.len_utf8());
         let after = &text[num_end..];
+        // `growth in EUR 5%` names a currency, but the number is a percentage.
+        let coded = coded.filter(|_| !after.trim_start().starts_with('%'));
+        let symbol = prev.and_then(|c| Some((start - c.len_utf8(), prefix_currency_code(c)?)));
+        let (span_start, pref) = match symbol.or(coded) {
+            Some((at, code)) => {
+                // `-JPY 5.7T`, but not the range `3-JPY 5.7T`.
+                let signed = symbol.is_none()
+                    && text[..at]
+                        .strip_suffix('-')
+                        .is_some_and(|h| !h.ends_with(|c: char| c.is_alphanumeric() || c == '-'));
+                if signed {
+                    value = -value;
+                }
+                (at - usize::from(signed), Some(code))
+            }
+            None => (start, None),
+        };
+        // `In 2024 USD 5.0B`: the code opens the next amount instead of closing a year.
+        if pref.is_none()
+            && value.fract() == 0.0
+            && (1900.0..=2100.0).contains(&value)
+            && len == 4
+            && let Some(next) = after.strip_prefix([' ', '\u{a0}'])
+            && strip_code_prefix("", next).is_some()
+        {
+            consumed = num_end;
+            continue;
+        }
 
         // 1. Handle compound Korean currency chains (`3조 2,000억원`, `1억 5,000만원`, `3조 2,000억 5,000만원`)
-        if pref_char.is_none()
+        if pref.is_none_or(|c| c == "KRW")
             && let Some((total, unit_str, used)) = korean_compound_currency(value, after)
         {
             let end_byte = num_end + used;
@@ -808,7 +911,7 @@ pub fn extract_measures_spanned(text: &str) -> Vec<SpannedMeasure> {
         }
 
         // 2. Standard currency-multiplier tail (`$815B`, `$12/MWh`, `3.2조원`, `10억 달러`, `500M USD`)
-        if let Ok(Some(mt)) = money_tail(pref_char, after) {
+        if let Ok(Some(mt)) = money_tail_in(pref, after) {
             let scaled = value * mt.multiplier;
             let end_byte = num_end + mt.used;
             let unit_str = match mt.per {
@@ -826,7 +929,7 @@ pub fn extract_measures_spanned(text: &str) -> Vec<SpannedMeasure> {
                 });
                 continue;
             }
-        } else if pref_char.is_some() {
+        } else if pref.is_some() {
             // Unknown attached currency suffix (e.g. "$10Q") — skip rather than dropping multiplier
             consumed = num_end;
             continue;

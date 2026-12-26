@@ -5,12 +5,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::grounding::{self, Shape};
 use crate::model::{
     BadLine, Basis, Entity, EntityId, EpistemicFrame, Event, Evidence, EvidenceDesign,
     HyperCombinator, HyperLink, HyperLinkId, HyperMember, HyperRole, Incentive, Link, LinkAttr,
-    LinkFamily, LinkId, Measurement, MeasurementId, Modality, PartialDate, Polarity, QuantityKind,
-    RegimeGuard, Source, Span, Stance, State, Statement, StatementId,
+    LinkFamily, LinkId, Measurement, MeasurementId, Modality, PartialDate, PeriodNote, PeriodVia,
+    Polarity, QuantityKind, RegimeGuard, Source, Span, Stance, State, Statement, StatementId,
 };
+use crate::period::{self, Cal};
 
 /// Maximum number of consecutive sentences a single claim may cite.
 const MAX_SPAN_SENTENCES: usize = 5;
@@ -43,7 +45,7 @@ Rules:
 - Short links are also valid: L|Graphiti|part_of|Zep or L|InterestRate|causes-|HousingDemand
 - H (optional) declares a multi-input causal hyperedge when 2+ causes/conditions jointly drive an effect.
 - M (optional) declares a typed quantitative measurement; copy the verbatim numeric literal and unit exactly as written in the sentence (do NOT compute multipliers yourself).
-- In M always write all 9 fields. <period> is the date stated for THIS number (YYYY, YYYY-MM, YYYY-MM-DD, or start..end); write unknown when the cited sentence states none, never guess it. <per_denominator_or_none> is what a ratio or rate is divided by, or the base period (YYYY) of a growth rate. <net_of_or_none> lists items already deducted, separated by ';'. <verbatim_cue_from_same_clause> is a short exact copy of the words next to the number that justify basis, per, or net_of.
+- In M always write all 9 fields. <period> is the date stated for THIS number: YYYY, YYYY-MM, YYYY-MM-DD, 2026-Q2, start..end, or as printed for a fiscal year (FY2025, Q1 FY2026) and for a balance at the end of a year (end-CY2025, end-FY2025). FY2025 is not 2025: never drop FY. For a table, use the date in the header of the number's own column. Write unknown when none is stated, never guess it. <per_denominator_or_none> is what a ratio or rate is divided by, or the base period (YYYY) of a growth rate. <net_of_or_none> lists items already deducted, separated by ';'. <verbatim_cue_from_same_clause> is a short exact copy of the words next to the number that justify basis, per, or net_of.
 - Claimify: if the subject, scope, or referent cannot be disambiguated from this passage, abstain. Never complete missing facts.";
 
 /// Render sentences as `[1] ...\n[2] ...\n` for the extraction prompt.
@@ -197,10 +199,14 @@ fn contains_whole_word(haystack: &str, needle: &str) -> bool {
 /// Check if `lit` occurs verbatim in `quote` with numeric/word boundaries so `5%` cannot match `15%`.
 pub(crate) fn contains_bounded_literal(quote: &str, lit: &str) -> bool {
     let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let q = norm(quote);
-    let l = norm(lit);
+    !bounded_positions(&norm(quote), &norm(lit)).is_empty()
+}
+
+/// Byte offsets where `l` stands in `q` as a whole number or word, spacing taken literally.
+pub(crate) fn bounded_positions(q: &str, l: &str) -> Vec<usize> {
+    let mut out = Vec::new();
     if l.is_empty() {
-        return false;
+        return out;
     }
     let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$');
     // `.` and `,` continue a number only with a digit on their far side; otherwise they end a
@@ -214,20 +220,20 @@ pub(crate) fn contains_bounded_literal(quote: &str, lit: &str) -> bool {
         (None, _) => false,
     };
     let mut start = 0usize;
-    while let Some(pos) = q[start..].find(&l) {
+    while let Some(pos) = q[start..].find(l) {
         let abs = start + pos;
         let end = abs + l.len();
         let left: &mut dyn Iterator<Item = char> = &mut q[..abs].chars().rev();
         let right: &mut dyn Iterator<Item = char> = &mut q[end..].chars();
         if !touches(left.take(2)) && !touches(right.take(2)) {
-            return true;
+            out.push(abs);
         }
         start = abs + 1;
         while start < q.len() && !q.is_char_boundary(start) {
             start += 1;
         }
     }
-    false
+    out
 }
 
 const MONTHS: [&str; 12] = [
@@ -251,14 +257,6 @@ fn has_digit_token(hay: &str, needle: &str) -> bool {
         !hay[..i].ends_with(|c: char| c.is_ascii_digit())
             && !hay[i + needle.len()..].starts_with(|c: char| c.is_ascii_digit())
     })
-}
-
-/// Four-digit calendar years written in `text`, ignoring digits that belong to a longer number.
-fn year_tokens(text: &str) -> BTreeSet<&str> {
-    text.split(|c: char| !(c.is_ascii_digit() || c == ',' || c == '.'))
-        .map(|t| t.trim_matches([',', '.']))
-        .filter(|t| t.len() == 4 && t.parse::<u16>().is_ok_and(|y| (1500..=2500).contains(&y)))
-        .collect()
 }
 
 /// One date (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`) is written in `text`, in ISO form or with a month name.
@@ -300,26 +298,101 @@ fn date_written(text: &str, date: &str) -> bool {
 /// Conservative period check. Every stated boundary must be written in the cited quote, and when
 /// the clause holding the number names its own year(s), the period must agree with one of them.
 /// The second rule catches a period borrowed from a neighbouring clause.
+///
+/// Both rules stay inside one calendar: `FY2025` in the text never vouches for `2025`, and a
+/// fiscal period is matched only against fiscal dates.
 pub fn period_grounded_in(quote: &str, raw_lit: &str, period: &str) -> bool {
-    let bounds: Vec<&str> = period
+    use crate::period::{Cal, Period, date_tokens, mentions_date};
+    let parsed = crate::period::parse(period).map(|p| p.period);
+    let tokens = date_tokens(quote);
+    // Dates of the number's own clause. `None` when it has none; empty when it has only a form
+    // that names no single period, which then agrees with nothing.
+    let own: Option<Vec<Period>> = {
+        let clauses = grounding::own_clauses(quote, raw_lit);
+        let near: Vec<Period> = tokens
+            .iter()
+            .filter(|t| clauses.iter().any(|c| grounding::meets(&t.span, c)))
+            .map(|t| t.period)
+            .collect();
+        let split = clauses
+            .iter()
+            .any(|c| crate::period::names_open_year(&quote[c.clone()]));
+        (split || !near.is_empty()).then_some(near)
+    };
+    if let Some(p) = parsed.filter(|p| p.cal() == Cal::Fiscal) {
+        let ends = match p {
+            Period::Over(a, b) if a != b => vec![Period::Over(a, a), Period::Over(b, b)],
+            _ => vec![p],
+        };
+        let printed = |w: &Period| tokens.iter().any(|t| t.period == *w);
+        return (printed(&p) || ends.iter().all(printed))
+            && own.is_none_or(|o| o.iter().any(|t| *t == p || ends.contains(t)));
+    }
+    let key = parsed.map_or_else(|| period.trim().to_owned(), |p| p.key());
+    let bounds: Vec<&str> = key
         .split("..")
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .collect();
-    if bounds.is_empty() || !bounds.iter().all(|b| date_written(quote, b)) {
+    // Only a dated text can differ between the two calendars.
+    let view = if mentions_date(quote) {
+        crate::period::civil_view(quote)
+    } else {
+        quote.to_owned()
+    };
+    if bounds.is_empty() || !bounds.iter().all(|b| date_written(&view, b)) {
         return false;
     }
-    let mut own_years = BTreeSet::new();
-    for clause in crate::conservation::clauses(quote) {
-        let part = &quote[clause];
-        if contains_bounded_literal(part, raw_lit) {
-            own_years.extend(year_tokens(part));
+    own.is_none_or(|o| {
+        o.iter().any(|t| {
+            t.cal() == Cal::Civil
+                && bounds.iter().any(|b| {
+                    b.get(..4)
+                        .and_then(|y| y.parse().ok())
+                        .is_some_and(|y| t.touches_year(y))
+                })
+        })
+    })
+}
+
+/// Period fields of one 9-field record: the text for `at`/`from`/`to`, the note that keeps what
+/// those cannot hold, and whether the period is written where the record points.
+fn record_period(
+    text: &str,
+    cited: &Evidence,
+    lit: &str,
+    stated: Option<&str>,
+    shape: Shape,
+) -> (Option<String>, Option<PeriodNote>, bool) {
+    let (found, via) = grounding::locate(text, cited, lit, stated, shape);
+    let given = stated.unwrap_or_default();
+    let Some(p) = found else {
+        // Ancient years are plain ISO dates outside the scanner's range; v3.0 read them.
+        let iso = PartialDate(given.to_owned()).to_end_ts().is_some();
+        if iso && period_grounded_in(&cited.quote, lit, given) {
+            return (Some(given.to_owned()), None, true);
         }
-    }
-    own_years.is_empty()
-        || bounds
-            .iter()
-            .any(|b| b.get(..4).is_some_and(|y| own_years.contains(y)))
+        let note = PeriodNote {
+            raw: given.to_owned(),
+            via,
+        };
+        let dates = stated.map(str::to_owned);
+        return (dates, Some(note), via != PeriodVia::Unwritten);
+    };
+    let key = p.period.key();
+    let civil = p.period.cal() == Cal::Civil;
+    let fits = civil && (shape == Shape::Flow || !key.contains(".."));
+    let same = stated
+        .and_then(period::parse)
+        .is_some_and(|s| s.period == p.period);
+    let raw = if same {
+        given.to_owned()
+    } else {
+        format!("{key} {}", p.rest).trim_end().to_owned()
+    };
+    let note =
+        (via != PeriodVia::Quote || !fits || !p.rest.is_empty()).then_some(PeriodNote { raw, via });
+    (civil.then_some(key), note, via != PeriodVia::Unwritten)
 }
 
 fn infer_frame(src: &Source, quote: &str, stmt_id: &StatementId) -> Option<EpistemicFrame> {
@@ -903,40 +976,60 @@ impl<'a> Parser<'a> {
         // fields keep the v2.0 meaning, where field 6 is `per` for ratios and `net_of` otherwise.
         let explicit_layout = fields.len() >= 8;
         let period_opt = (!is_dummy(period_raw) && period_raw != "?").then_some(period_raw);
-        let period_grounded = match (period_opt, self.events.get(stmt_idx)) {
-            (Some(p), Some(Event::Statement(st))) => st
-                .evidence
-                .iter()
-                .any(|e| period_grounded_in(&e.quote, raw_lit, p)),
-            _ => true,
+        let shape = match kind_raw.to_ascii_lowercase().as_str() {
+            "s" | "stock" => Shape::Stock,
+            "f" | "flow" => Shape::Flow,
+            "i" | "intensive" | "ratio" => Shape::Intensive,
+            _ => {
+                self.bad_line(line_no, raw, "M kind must be stock, flow, or intensive");
+                return;
+            }
+        };
+        // A percentage is a ratio whatever the observer called it. `pp` and `bps` are not touched:
+        // they also measure changes.
+        let percent = matches!(unit.as_str(), "%" | "percent" | "퍼센트" | "프로");
+        let shape = if explicit_layout && percent {
+            Shape::Intensive
+        } else {
+            shape
+        };
+        let cited = match self.events.get(stmt_idx) {
+            Some(Event::Statement(st)) => st.evidence.first(),
+            _ => None,
+        };
+        let (dates, period_note, period_grounded) = match cited {
+            Some(e) if explicit_layout => {
+                record_period(self.text, e, trimmed_lit, period_opt, shape)
+            }
+            _ => (
+                period_opt.map(str::to_owned),
+                None,
+                period_opt.is_none_or(|p| {
+                    cited.is_some_and(|e| period_grounded_in(&e.quote, raw_lit, p))
+                }),
+            ),
         };
         let parse_pd = |s: &str| {
             let pd = PartialDate(s.trim().to_owned());
             pd.to_end_ts().map(|_| pd)
         };
-        let kind = match kind_raw.to_ascii_lowercase().as_str() {
-            "s" | "stock" => QuantityKind::Stock {
-                at: period_opt.and_then(parse_pd),
+        let dates = dates.as_deref();
+        let kind = match shape {
+            Shape::Stock => QuantityKind::Stock {
+                at: dates.and_then(parse_pd),
             },
-            "f" | "flow" => {
-                let (from, to) = match period_opt.and_then(|p| p.split_once("..")) {
+            Shape::Flow => {
+                let (from, to) = match dates.and_then(|p| p.split_once("..")) {
                     Some((a, b)) => (parse_pd(a), parse_pd(b)),
-                    None => (period_opt.and_then(parse_pd), period_opt.and_then(parse_pd)),
+                    None => (dates.and_then(parse_pd), dates.and_then(parse_pd)),
                 };
                 QuantityKind::Flow { from, to }
             }
-            "i" | "intensive" | "ratio" => {
-                let per = stated(6).unwrap_or("unit").to_owned();
-                QuantityKind::Intensive {
-                    per,
-                    at: period_opt.and_then(parse_pd),
-                    weight: None,
-                }
-            }
-            _ => {
-                self.bad_line(line_no, raw, "M kind must be stock, flow, or intensive");
-                return;
-            }
+            Shape::Intensive => QuantityKind::Intensive {
+                per: stated(6).unwrap_or("unit").to_owned(),
+                at: dates.and_then(parse_pd),
+                weight: None,
+            },
         };
         let Some(entity) = self.resolve_endpoint(ent_name) else {
             self.bad_line(line_no, raw, "ambiguous M entity");
@@ -984,6 +1077,7 @@ impl<'a> Parser<'a> {
             cue,
             lineage: None,
             period_grounded,
+            period_note,
         }));
     }
 

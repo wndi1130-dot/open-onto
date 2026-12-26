@@ -116,6 +116,7 @@ fn event_min_version_tracks_v1_v2_v3_accurately() {
         cue: None,
         lineage: None,
         period_grounded: true,
+        period_note: None,
     });
     assert_eq!(meas_ev.min_version(), 3);
 
@@ -386,6 +387,7 @@ fn schema_6_incremental_tail_matches_full_rebuild_for_all_v20_events() {
                 cue: None,
                 lineage: None,
                 period_grounded: true,
+                period_note: None,
             }),
             Event::Frame(EpistemicFrame {
                 statement: sid.clone(),
@@ -593,6 +595,7 @@ fn check_event_rejects_invalid_v20_events() {
         cue: None,
         lineage: None,
         period_grounded: true,
+        period_note: None,
     });
     assert!(state::check_event(&bad_m).is_err());
 
@@ -613,6 +616,7 @@ fn check_event_rejects_invalid_v20_events() {
         cue: None,
         lineage: None,
         period_grounded: true,
+        period_note: None,
     });
     assert!(state::check_event(&nan_m).is_err());
 }

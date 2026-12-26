@@ -5,9 +5,10 @@
 //! check that guesses a missing field reports conflicts that are not in the documents.
 use crate::{
     causal,
-    horizon::{Definition, normalized, within},
+    grounding::own_clauses,
+    horizon::{Definition, within},
     model::*,
-    state::canonical_entities,
+    quotient::{Home, Quotient, base_period, states_change},
     units::{self, Dim, Interval},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct Slot {
     pub entity: EntityId,
     pub metric: String,
+    /// Exact period key, or empty for an atemporal reading.
     pub period: String,
     pub basis: String,
     pub net_of: BTreeSet<String>,
@@ -30,49 +32,221 @@ pub(crate) struct Reading<'a> {
     pub m: &'a Measurement,
     /// Rounding interval in canonical units.
     pub value: Interval,
+    /// Denominator as the source writes it; [`Slot::per`] may use an acronym.
+    pub shown_per: String,
+    pub topic: BTreeSet<String>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Index<'a> {
     pub slots: BTreeMap<Slot, Vec<Reading<'a>>>,
+    /// Undated specifications of a metric that also has dated readings, each with a stated basis.
+    /// They are compared with nothing and only show that two bases exist (nameplate, audited).
+    pub nameplates: BTreeMap<Slot, Vec<Reading<'a>>>,
+    pub quotient: Quotient,
     /// Period missing, or stated but not written in the cited quote.
     pub skipped_period: usize,
     /// Unit or bounds that cannot be put in canonical units.
     pub skipped_unit: usize,
     /// One statement gives two disjoint values for one slot ("rose from 5 to 7").
     pub skipped_ambiguous: usize,
+    /// One document gives several values for one key, undated or dated only by the header of a
+    /// column, so a row label is missing from the
+    /// records. This can hide a document that contradicts itself, which is why it is reported.
+    pub skipped_underkeyed: usize,
 }
 
-/// Period as one exact key: `2025`, `2025-03`, or `start..end`.
-fn period_key(m: &Measurement, st: &Statement) -> Option<String> {
-    if !m.period_grounded {
-        return None;
-    }
-    let join = |a: Option<&PartialDate>, b: Option<&PartialDate>| match (a, b) {
-        (Some(a), Some(b)) if a == b => Some(a.0.clone()),
-        (Some(a), Some(b)) => Some(format!("{}..{}", a.0, b.0)),
-        _ => None,
-    };
-    let own = match &m.kind {
-        QuantityKind::Stock { at } | QuantityKind::Intensive { at, .. } => {
-            at.as_ref().map(|d| d.0.clone())
-        }
-        QuantityKind::Flow { from, to } => join(from.as_ref(), to.as_ref()),
-    };
-    if own.is_some() {
-        return own;
-    }
-    let fallback = join(st.valid_from.as_ref(), st.valid_to.as_ref()).or_else(|| {
+/// Period from the statement's own validity dates, for records without a period note.
+fn statement_period(m: &Measurement, st: &Statement) -> Option<String> {
+    let fallback = match (&st.valid_from, &st.valid_to) {
+        (Some(a), Some(b)) if a == b => a.0.clone(),
+        (Some(a), Some(b)) => format!("{}..{}", a.0, b.0),
         // `valid_from = 2025` alone names the year itself.
-        st.valid_from
-            .as_ref()
-            .filter(|d| st.valid_to.is_none() && d.0.len() <= 7)
-            .map(|d| d.0.clone())
-    })?;
+        (Some(d), None) if d.0.len() <= 7 => d.0.clone(),
+        _ => return None,
+    };
     st.evidence
         .iter()
         .any(|e| crate::extract::period_grounded_in(&e.quote, &m.raw, &fallback))
         .then_some(fallback)
+}
+
+/// Whether and how a record may be compared with others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// Exact period key; fiscal keys contain `FY`.
+    Dated(String),
+    /// No date anywhere near, in a metric that no document dates.
+    Atemporal,
+    /// As above, but the metric has dated readings, so this one is outside every check.
+    Nameplate,
+    /// A date is missing or not written where the record points.
+    Skipped,
+    /// A v3.0 record that states no period and carries no note about it.
+    Unstated,
+    Underkeyed,
+}
+
+pub(crate) struct Placed {
+    pub home: Home,
+    pub place: Place,
+}
+
+/// Canonical rounding interval and dimension of a record.
+fn canonical_value(m: &Measurement) -> Result<(Interval, Dim), units::UnitError> {
+    let u = units::parse_unit(&m.unit)?;
+    let iv = if m.lo == m.hi {
+        units::literal_interval(&m.raw, m.lo)?
+    } else {
+        Interval::new(m.lo, m.hi)?
+    };
+    Ok((Interval::new(iv.lo * u.scale, iv.hi * u.scale)?, u.dim))
+}
+
+/// The document a statement comes from, if there is exactly one.
+pub(crate) fn only_source(st: &Statement) -> Option<&SourceId> {
+    let mut ids: BTreeSet<&SourceId> = st
+        .evidence
+        .iter()
+        .filter(|e| e.stance == Stance::Supports)
+        .map(|e| &e.source)
+        .collect();
+    ids.pop_first().filter(|_| ids.is_empty())
+}
+
+/// Does the clause of the number say that something moved ("up 8% year over year")? Then it has a
+/// period even if none is written. `up to 700 W` is a limit, not a move.
+fn moves(m: &Measurement, st: &Statement) -> bool {
+    let says = |t: &str| {
+        let low = t.split_whitespace().collect::<Vec<_>>().join(" ");
+        states_change(&format!(" {low} ").to_lowercase().replace(" up to ", " "))
+    };
+    let quotes = st.evidence.iter().filter(|e| e.stance == Stance::Supports);
+    let texts: Vec<&str> = quotes.map(|e| e.quote.as_str()).collect();
+    let own: Vec<&str> = texts
+        .iter()
+        .flat_map(|q| own_clauses(q, &m.raw).into_iter().map(|c| &q[c]))
+        .collect();
+    if own.is_empty() {
+        texts.into_iter().chain([st.text.as_str()]).any(says)
+    } else {
+        own.into_iter().any(says)
+    }
+}
+
+fn place_of(m: &Measurement, st: &Statement, home: &Home) -> Place {
+    let info = m.period_info();
+    if !m.period_grounded {
+        return Place::Skipped;
+    }
+    match (info.via, info.key) {
+        (Some(PeriodVia::Unwritten | PeriodVia::Undated), _) => Place::Skipped,
+        // A flow or a growth rate always has a period; not finding one is a gap in the record.
+        (Some(PeriodVia::Atemporal), _) => {
+            if home.definition.kind == "flow"
+                || base_period(&home.definition.per).is_some()
+                || moves(m, st)
+            {
+                Place::Skipped
+            } else {
+                Place::Atemporal
+            }
+        }
+        (_, Some(key)) => Place::Dated(key),
+        (Some(_), None) => Place::Skipped,
+        (None, None) => statement_period(m, st).map_or(Place::Unstated, Place::Dated),
+    }
+}
+
+/// Place every active record of the vault. The whole vault is looked at even for one inquiry:
+/// a single dated reading anywhere proves that a metric changes over time.
+pub(crate) fn place<'a>(s: &'a State, q: &Quotient) -> BTreeMap<&'a MeasurementId, Placed> {
+    let mut out = BTreeMap::new();
+    for m in s.measurements.values() {
+        if within(s, &m.statement, None)
+            && let Some(st) = s.statements.get(&m.statement)
+        {
+            let home = q.home(s, m);
+            let place = place_of(m, st, &home);
+            out.insert(&m.id, Placed { home, place });
+        }
+    }
+
+    // One document, one key, two values that cannot both be it. This happens where no date tells
+    // the values apart, and where one column header dates several rows.
+    type Key<'k> = (
+        &'k EntityId,
+        &'k str,
+        Dim,
+        &'k str,
+        &'k str,
+        &'k BTreeSet<String>,
+        &'k str,
+        &'k SourceId,
+    );
+    let mut undated = BTreeMap::<Key<'_>, Vec<(&Measurement, Interval)>>::new();
+    for m in s.measurements.values() {
+        let Some(p) = out.get(&m.id) else { continue };
+        let Some(st) = s.statements.get(&m.statement) else {
+            continue;
+        };
+        let headed = matches!(m.period_info().via, Some(PeriodVia::Column { .. }));
+        let (shared, period) = match &p.place {
+            Place::Dated(key) => (headed, key.as_str()),
+            Place::Unstated => (!crate::horizon::dates_itself(st), ""),
+            // "Up 8%" next to a level is no second row.
+            Place::Skipped => (!moves(m, st), ""),
+            _ => (true, ""),
+        };
+        if m.period_grounded
+            && shared
+            && let Some(source) = only_source(st)
+            && let Ok((value, dim)) = canonical_value(m)
+        {
+            let h = &p.home;
+            undated
+                .entry((
+                    &h.entity,
+                    &h.metric,
+                    dim,
+                    &h.basis,
+                    &h.definition.per,
+                    &h.definition.net_of,
+                    period,
+                    source,
+                ))
+                .or_default()
+                .push((m, value));
+        }
+    }
+    let mut quarantined = BTreeSet::<&MeasurementId>::new();
+    // Only the numbers of that document lost their labels. Other documents still compare.
+    for group in undated.values() {
+        let clash = group.iter().enumerate().any(|(i, (a, va))| {
+            group[i + 1..]
+                .iter()
+                .any(|(b, vb)| a.statement != b.statement && !overlap(*va, *vb))
+        });
+        if clash {
+            quarantined.extend(group.iter().map(|(m, _)| &m.id));
+        }
+    }
+    let quarantined: BTreeSet<MeasurementId> = quarantined.into_iter().cloned().collect();
+    let dated: BTreeSet<(EntityId, String)> = out
+        .values()
+        .filter(|p| matches!(p.place, Place::Dated(_)))
+        .map(|p| (p.home.entity.clone(), p.home.metric.clone()))
+        .collect();
+    for (id, p) in &mut out {
+        if quarantined.contains(*id) {
+            p.place = Place::Underkeyed;
+        } else if p.place == Place::Atemporal
+            && dated.contains(&(p.home.entity.clone(), p.home.metric.clone()))
+        {
+            p.place = Place::Nameplate;
+        }
+    }
+    out
 }
 
 pub(crate) fn overlap(a: Interval, b: Interval) -> bool {
@@ -86,45 +260,66 @@ pub(crate) fn mid(v: Interval) -> f64 {
 
 impl<'a> Index<'a> {
     pub fn build(s: &'a State, scope: Option<&InquiryId>) -> Self {
-        let canonical = canonical_entities(s).0;
-        let mut out = Self::default();
+        let quotient = Quotient::from_state(s);
+        let mut placed = place(s, &quotient);
+        let mut out = Self {
+            quotient,
+            ..Self::default()
+        };
         for m in s.measurements.values() {
             if !within(s, &m.statement, scope) {
                 continue;
             }
-            let Some(st) = s.statements.get(&m.statement) else {
+            let Some(Placed { home, place }) = placed.remove(&m.id) else {
                 continue;
             };
-            let Some(period) = period_key(m, st) else {
-                out.skipped_period += 1;
+            let (period, nameplate) = match place {
+                Place::Dated(key) => (key, false),
+                Place::Atemporal => (String::new(), false),
+                Place::Nameplate => {
+                    out.skipped_period += 1;
+                    if home.basis.is_empty() {
+                        continue;
+                    }
+                    (String::new(), true)
+                }
+                Place::Underkeyed => {
+                    out.skipped_underkeyed += 1;
+                    continue;
+                }
+                Place::Skipped | Place::Unstated => {
+                    out.skipped_period += 1;
+                    continue;
+                }
+            };
+            let Ok((value, dim)) = canonical_value(m) else {
+                out.skipped_unit += usize::from(!nameplate);
                 continue;
             };
-            let value = units::parse_unit(&m.unit).and_then(|u| {
-                let iv = if m.lo == m.hi {
-                    units::literal_interval(&m.raw, m.lo)?
-                } else {
-                    Interval::new(m.lo, m.hi)?
-                };
-                Ok((Interval::new(iv.lo * u.scale, iv.hi * u.scale)?, u.dim))
-            });
-            let Ok((value, dim)) = value else {
-                out.skipped_unit += 1;
-                continue;
+            let Definition { kind, net_of, per } = home.definition;
+            let slots = if nameplate {
+                &mut out.nameplates
+            } else {
+                &mut out.slots
             };
-            let Definition { kind, net_of, per } = Definition::of(m);
-            out.slots
+            slots
                 .entry(Slot {
-                    entity: canonical.get(&m.entity).unwrap_or(&m.entity).clone(),
-                    metric: normalized(&m.metric),
+                    entity: home.entity,
+                    metric: home.metric,
                     period,
-                    basis: m.basis.as_deref().map(normalized).unwrap_or_default(),
+                    basis: home.basis,
                     net_of,
                     kind,
                     per,
                     dim,
                 })
                 .or_default()
-                .push(Reading { m, value });
+                .push(Reading {
+                    m,
+                    value,
+                    shown_per: home.shown_per,
+                    topic: home.topic,
+                });
         }
         for readings in out.slots.values_mut() {
             // Per statement: the intersection of its readings, empty when it states a change.
@@ -197,7 +392,12 @@ pub(crate) fn label(s: &State, slot: &Slot) -> String {
         let items: Vec<&str> = slot.net_of.iter().map(String::as_str).collect();
         out.push_str(&format!(" net of {}", items.join(" and ")));
     }
-    out.push_str(&format!(" ({}", slot.period));
+    let period = if slot.period.is_empty() {
+        "undated"
+    } else {
+        &slot.period
+    };
+    out.push_str(&format!(" ({period}"));
     if !slot.basis.is_empty() {
         out.push_str(&format!(", {}", slot.basis));
     }
@@ -209,9 +409,9 @@ pub(crate) fn label(s: &State, slot: &Slot) -> String {
 pub(crate) fn partitions(
     s: &State,
     scope: Option<&InquiryId>,
+    q: &Quotient,
 ) -> BTreeMap<EntityId, BTreeSet<EntityId>> {
-    let canonical = canonical_entities(s).0;
-    let root = |id: &EntityId| canonical.get(id).unwrap_or(id).clone();
+    let root = |id: &EntityId| q.entity(id).clone();
     let mut out = BTreeMap::<EntityId, BTreeSet<EntityId>>::new();
     for l in s.links.values() {
         if l.family != LinkFamily::PartOf || !within(s, &l.statement, scope) {

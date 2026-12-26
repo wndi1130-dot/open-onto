@@ -192,6 +192,9 @@ enum Cmd {
     Conserve {
         #[arg(long)]
         inquiry: Option<String>,
+        /// Only conflicts and findings, without counts or notes. Use this in prompts.
+        #[arg(long)]
+        brief: bool,
     },
     /// Planted one-token changes that measure whether a model reads or repeats. Never writes the ledger.
     Twins {

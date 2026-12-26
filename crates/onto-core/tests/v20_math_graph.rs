@@ -1148,6 +1148,7 @@ fn scale_audit_vault_catches_flow_window_intensive_sum_and_scale_bridge_missing(
                 cue: None,
                 lineage: None,
                 period_grounded: true,
+                period_note: None,
             }),
             Event::Measurement(Measurement {
                 id: MeasurementId("mfy".into()),
@@ -1169,6 +1170,7 @@ fn scale_audit_vault_catches_flow_window_intensive_sum_and_scale_bridge_missing(
                 cue: None,
                 lineage: None,
                 period_grounded: true,
+                period_note: None,
             }),
             Event::Measurement(Measurement {
                 id: MeasurementId("mint".into()),
@@ -1191,6 +1193,7 @@ fn scale_audit_vault_catches_flow_window_intensive_sum_and_scale_bridge_missing(
                 cue: None,
                 lineage: None,
                 period_grounded: true,
+                period_note: None,
             }),
             Event::Link(Link {
                 id: LinkId("l_sc".into()),

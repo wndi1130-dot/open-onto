@@ -12,8 +12,9 @@ use crate::{
     causal,
     horizon::{normalized, within},
     model::*,
+    period::{self, Cal, Period},
     quantity::{self, Index, Slot, label, mid, overlap},
-    text,
+    quotient, text,
     units::{self, Dim, Interval, UnitError},
 };
 use serde::{Deserialize, Serialize};
@@ -901,9 +902,80 @@ struct RelationGraph {
     slots: Vec<Option<Slot>>,
     edges: Vec<GaugeEdge>,
     facts: Vec<EdgeFact>,
+    dims: Dimensions,
     skipped_nonpositive: usize,
     skipped_dimension: usize,
     skipped_ambiguous: usize,
+}
+
+/// Does this slot relate two quantities? `1,450 kg/m^2` recorded with `per = m^2` repeats its unit,
+/// and a stock or a flow is an amount whatever stands in that field.
+fn divides(slot: &Slot, readings: &[quantity::Reading<'_>]) -> bool {
+    slot.kind == "intensive"
+        && !slot.per.is_empty()
+        && !readings
+            .iter()
+            .filter_map(|r| r.m.denominator())
+            .any(units::names_unit)
+}
+
+/// Dimensions of all vertices relative to each other: a union-find whose links carry
+/// `dim(vertex) / dim(parent)`. Amounts that nobody stated have no dimension of their own, but two
+/// ratios over one such amount still fix each other, so no cycle can mix mass and force.
+struct Dimensions {
+    parent: Vec<(usize, Dim)>,
+    size: Vec<usize>,
+}
+
+impl Default for Dimensions {
+    fn default() -> Self {
+        Self {
+            parent: vec![(0, Dim::default())],
+            size: vec![1],
+        }
+    }
+}
+
+impl Dimensions {
+    fn add(&mut self) {
+        self.parent.push((self.parent.len(), Dim::default()));
+        self.size.push(1);
+    }
+
+    /// Root of `v` and `dim(v) / dim(root)`. Union by size keeps this walk short.
+    fn root(&self, mut v: usize) -> Option<(usize, Dim)> {
+        let mut dim = Dim::default();
+        while self.parent[v].0 != v {
+            let (up, link) = &self.parent[v];
+            dim = units::dim_product(&dim, link)?;
+            v = *up;
+        }
+        Some((v, dim))
+    }
+
+    /// Record `dim(to) = ratio * dim(from)`. `false`, and no change, when that contradicts what is
+    /// known or cannot be expressed.
+    fn relate(&mut self, from: usize, to: usize, ratio: &Dim) -> bool {
+        self.try_relate(from, to, ratio).unwrap_or(false)
+    }
+
+    fn try_relate(&mut self, from: usize, to: usize, ratio: &Dim) -> Option<bool> {
+        let ((a, from), (b, to)) = (self.root(from)?, self.root(to)?);
+        let want = units::dim_product(ratio, &from)?;
+        if a == b {
+            return Some(want == to);
+        }
+        // dim(b) / dim(a)
+        let link = units::dim_product(&want, &units::dim_inverse(&to)?)?;
+        let (child, root, link) = if self.size[b] <= self.size[a] {
+            (b, a, link)
+        } else {
+            (a, b, units::dim_inverse(&link)?)
+        };
+        self.parent[child] = (root, link);
+        self.size[root] += self.size[child];
+        Some(true)
+    }
 }
 
 struct EdgeFact {
@@ -915,13 +987,20 @@ struct EdgeFact {
     value: Interval,
 }
 
-type AmountKey = (EntityId, String, String, String, BTreeSet<String>);
+/// Entity, metric, period, basis, deductions and lane (see [`lanes`]).
+type AmountKey = (EntityId, String, String, String, BTreeSet<String>, String);
 
 impl RelationGraph {
     fn vertex(&mut self, s: &State, slot: Slot) -> usize {
         self.labels.push(label(s, &slot));
+        let v = self.labels.len() - 1;
+        self.dims.add();
+        if !slot.kind.is_empty() {
+            // Vertex 0 is the number 1, so this fixes the dimension of a stated amount.
+            self.dims.relate(0, v, &slot.dim);
+        }
         self.slots.push(Some(slot));
-        self.labels.len() - 1
+        v
     }
     fn link(&mut self, from: usize, to: usize, fact: EdgeFact) {
         if fact.value.lo <= 0.0 {
@@ -944,133 +1023,123 @@ impl RelationGraph {
             slots: vec![None],
             edges: Vec::new(),
             facts: Vec::new(),
+            dims: Dimensions::default(),
             skipped_nonpositive: 0,
             skipped_dimension: 0,
             skipped_ambiguous: 0,
         };
-        // One edge per statement and slot; a statement repeating itself is not a second witness.
-        let per_statement = |slot: &Slot| {
-            let mut out = BTreeMap::<&StatementId, Vec<quantity::Reading<'_>>>::new();
-            for r in index.slots.get(slot).into_iter().flatten() {
-                out.entry(&r.m.statement).or_default().push(r.clone());
-            }
-            out.into_iter()
-                .filter_map(|(st, rs)| {
-                    let (value, _) = quantity::agreed(&rs)?;
-                    let first = rs.first()?.m;
-                    Some((st.clone(), first.id.clone(), first.raw.clone(), value))
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut amounts = BTreeMap::<AmountKey, Vec<usize>>::new();
-        for slot in index.slots.keys().filter(|k| k.per.is_empty()) {
-            let v = g.vertex(s, slot.clone());
-            // A ratio without a denominator stays on its own vertex and can check nothing.
-            if slot.kind != "intensive" {
-                amounts.entry(amount_key(slot)).or_default().push(v);
-            }
-            for (statement, measurement, raw, value) in per_statement(slot) {
-                g.link(
-                    0,
-                    v,
-                    EdgeFact {
-                        kind: RelationKind::Value,
-                        statement,
-                        measurement,
-                        raw,
-                        value,
-                    },
-                );
-            }
-        }
-        for slot in index.slots.keys().filter(|k| !k.per.is_empty()) {
-            let base_period = growth_base(slot);
-            let amount = |metric: &str, period: &str, net_of: BTreeSet<String>| Slot {
-                metric: metric.to_owned(),
-                period: period.to_owned(),
-                net_of,
-                kind: "",
-                per: String::new(),
-                dim: Dim::default(),
-                ..slot.clone()
-            };
-            let to = amount(&slot.metric, &slot.period, slot.net_of.clone());
-            let from = match &base_period {
-                Some(p) => amount(&slot.metric, p, slot.net_of.clone()),
-                None => amount(&slot.per, &slot.period, BTreeSet::new()),
-            };
-            let readings = per_statement(slot);
-            if amount_key(&from) == amount_key(&to) {
-                g.skipped_ambiguous += readings.len();
-                continue;
-            }
-            let mut ends = Vec::new();
-            for end in [from, to] {
-                let key = amount_key(&end);
-                let known = amounts.get(&key).cloned().unwrap_or_default();
-                match known.as_slice() {
-                    [] => {
-                        let v = g.vertex(s, end);
-                        amounts.insert(key, vec![v]);
-                        ends.push(v);
-                    }
-                    [v] => ends.push(*v),
-                    // The same name exists as a stock and as a flow: binding would be a guess.
-                    _ => {}
+        let mut amounts = Amounts::default();
+        let (ratios, plain): (Vec<_>, Vec<_>) =
+            index.slots.iter().partition(|(k, r)| divides(k, r));
+        for (slot, _) in plain {
+            for (lane, stated) in lanes(s, index, slot) {
+                let v = g.vertex(s, slot.clone());
+                // A ratio without a denominator stays on its own vertex and can check nothing.
+                if slot.kind != "intensive" && slot.per.is_empty() {
+                    amounts
+                        .stated
+                        .entry(amount_key(slot, &lane))
+                        .or_default()
+                        .push(v);
+                }
+                for r in stated {
+                    g.link(0, v, r.fact(RelationKind::Value));
                 }
             }
-            let [from, to] = ends[..] else {
-                g.skipped_ambiguous += readings.len();
-                continue;
-            };
-            let dim_of = |v: usize| {
-                g.slots[v]
-                    .as_ref()
-                    .filter(|k| !k.kind.is_empty())
-                    .map(|k| k.dim.clone())
-            };
-            if let (Some(den), Some(num)) = (dim_of(from), dim_of(to))
-                && units::dim_product(&slot.dim, &den) != Some(num)
-            {
-                g.skipped_dimension += readings.len();
-                continue;
-            }
-            for (statement, measurement, raw, value) in readings {
-                let (kind, value) = if base_period.is_none() {
-                    (RelationKind::Ratio, value)
-                } else if value.hi.abs() < 1.0 && value.lo.abs() < 1.0 {
-                    // "up 12%" multiplies the base by 1.12.
-                    let factor = Interval {
-                        lo: 1.0 + value.lo,
-                        hi: 1.0 + value.hi,
-                    };
-                    (RelationKind::Growth, factor)
-                } else {
-                    // "150% of last year" and "up 150%" read the same here, so take neither.
-                    g.skipped_ambiguous += 1;
-                    continue;
-                };
-                g.link(
-                    from,
-                    to,
-                    EdgeFact {
-                        kind,
-                        statement,
-                        measurement,
-                        raw,
-                        value,
-                    },
-                );
+        }
+        for (slot, _) in ratios {
+            for (lane, stated) in lanes(s, index, slot) {
+                g.relate(s, slot, &lane, stated, &mut amounts);
             }
         }
         g
     }
 
+    /// Add the edges of one ratio or growth rate.
+    fn relate(
+        &mut self,
+        s: &State,
+        slot: &Slot,
+        lane: &str,
+        stated: Vec<Stated>,
+        amounts: &mut Amounts,
+    ) {
+        let base = Base::of(slot);
+        let amount = |metric: &str, period: &str, net_of: BTreeSet<String>| Slot {
+            metric: metric.to_owned(),
+            period: period.to_owned(),
+            net_of,
+            kind: "",
+            per: String::new(),
+            dim: Dim::default(),
+            ..slot.clone()
+        };
+        let to = amount(&slot.metric, &slot.period, slot.net_of.clone());
+        let from = match &base {
+            Base::Growth(p) => amount(&slot.metric, p, slot.net_of.clone()),
+            Base::Amount => amount(&slot.per, &slot.period, BTreeSet::new()),
+            // "12% vs 2025" on a 2025 record: the base is a date, never a quantity of that name.
+            Base::Unusable => {
+                self.skipped_ambiguous += stated.len();
+                return;
+            }
+        };
+        if amount_key(&from, lane) == amount_key(&to, lane) {
+            self.skipped_ambiguous += stated.len();
+            return;
+        }
+        let ratio = base == Base::Amount;
+        let mut ends = Vec::new();
+        for (end, denominator) in [(from, true), (to, false)] {
+            let found = amounts.bind(&self.slots, &end, lane, ratio, ratio && denominator);
+            let v = match found {
+                Bound::To(v) => v,
+                Bound::Ambiguous => {
+                    self.skipped_ambiguous += stated.len();
+                    return;
+                }
+                Bound::Nothing => {
+                    let key = amount_key(&end, lane);
+                    let v = self.vertex(s, end);
+                    amounts.implied.insert(key, v);
+                    v
+                }
+            };
+            ends.push(v);
+        }
+        let [from, to] = ends[..] else {
+            return;
+        };
+        if !self.dims.relate(from, to, &slot.dim) {
+            self.skipped_dimension += stated.len();
+            return;
+        }
+        for mut r in stated {
+            if ratio {
+                self.link(from, to, r.fact(RelationKind::Ratio));
+            } else if r.value.hi.abs() < 1.0 && r.value.lo.abs() < 1.0 {
+                // "up 12%" multiplies the base by 1.12.
+                r.value = Interval {
+                    lo: 1.0 + r.value.lo,
+                    hi: 1.0 + r.value.hi,
+                };
+                self.link(from, to, r.fact(RelationKind::Growth));
+            } else {
+                // "150% of last year" and "up 150%" read the same here, so take neither.
+                self.skipped_ambiguous += 1;
+            }
+        }
+    }
+
+    /// Ratios and growth rates between dated quantities. An undated specification states no
+    /// quantity that a source could be asked for, so it forces no hole.
     fn relations(&self) -> impl Iterator<Item = (&GaugeEdge, &EdgeFact)> {
-        self.edges
-            .iter()
-            .zip(&self.facts)
-            .filter(|(_, f)| f.kind != RelationKind::Value)
+        self.edges.iter().zip(&self.facts).filter(|(e, f)| {
+            f.kind != RelationKind::Value
+                && self.slots[e.to]
+                    .as_ref()
+                    .is_some_and(|k| !k.period.is_empty())
+        })
     }
 
     /// Agreed absolute value of each vertex, with the statements that give it.
@@ -1105,30 +1174,178 @@ impl RelationGraph {
     }
 }
 
-fn amount_key(slot: &Slot) -> AmountKey {
+fn amount_key(slot: &Slot, lane: &str) -> AmountKey {
     (
         slot.entity.clone(),
         slot.metric.clone(),
         slot.period.clone(),
         slot.basis.clone(),
         slot.net_of.clone(),
+        lane.to_owned(),
     )
 }
 
-/// `per = 2024` on a 2025 record means growth over 2024 rather than a denominator.
-fn growth_base(slot: &Slot) -> Option<String> {
-    let base = slot.per.replace(' ', "-");
-    let year: u16 = base.get(..4)?.parse().ok()?;
-    if !(1500..=2500).contains(&year) {
-        return None;
+/// What one statement says about one slot.
+struct Stated {
+    statement: StatementId,
+    measurement: MeasurementId,
+    raw: String,
+    value: Interval,
+}
+
+impl Stated {
+    fn fact(self, kind: RelationKind) -> EdgeFact {
+        EdgeFact {
+            kind,
+            statement: self.statement,
+            measurement: self.measurement,
+            raw: self.raw,
+            value: self.value,
+        }
     }
-    let start = PartialDate(base.clone()).to_start_ts()?;
-    let now = slot
-        .period
-        .split_once("..")
-        .map_or(slot.period.as_str(), |p| p.0);
-    let now = PartialDate(now.to_owned()).to_start_ts()?;
-    (slot.dim == Dim::default() && start < now).then_some(base)
+}
+
+/// One entry per statement, because a statement repeating itself is not a second witness. All
+/// dated numbers share the lane `""`. Without a date nothing shows that two documents mean the
+/// same quantity, so each document is a lane of its own and no cycle can leave it.
+fn lanes(s: &State, index: &Index<'_>, slot: &Slot) -> BTreeMap<String, Vec<Stated>> {
+    let mut by_statement = BTreeMap::<&StatementId, Vec<quantity::Reading<'_>>>::new();
+    for r in index.slots.get(slot).into_iter().flatten() {
+        by_statement
+            .entry(&r.m.statement)
+            .or_default()
+            .push(r.clone());
+    }
+    let mut out = BTreeMap::<String, Vec<Stated>>::new();
+    for (statement, readings) in by_statement {
+        let (Some((value, _)), Some(first)) = (quantity::agreed(&readings), readings.first())
+        else {
+            continue;
+        };
+        let lane = if slot.period.is_empty() {
+            s.statements
+                .get(statement)
+                .and_then(quantity::only_source)
+                .map_or_else(
+                    || format!("statement {}", statement.as_str()),
+                    |d| d.0.clone(),
+                )
+        } else {
+            String::new()
+        };
+        out.entry(lane).or_default().push(Stated {
+            statement: statement.clone(),
+            measurement: first.m.id.clone(),
+            raw: first.m.raw.clone(),
+            value,
+        });
+    }
+    out
+}
+
+/// What the denominator of a relative number names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Base {
+    /// A quantity: `per = GDP`.
+    Amount,
+    /// An earlier period of the same calendar: `per = FY2023` on an FY2024 record is growth.
+    Growth(String),
+    /// A period that cannot be the base of this number.
+    Unusable,
+}
+
+impl Base {
+    fn of(slot: &Slot) -> Self {
+        let Some(base) = quotient::base_period(&slot.per) else {
+            return Self::Amount;
+        };
+        match period::parse(&slot.period) {
+            Some(now)
+                if slot.dim == Dim::default()
+                    && now.period.cal() == base.cal()
+                    && base.begins() < now.period.begins() =>
+            {
+                Self::Growth(base.key())
+            }
+            _ => Self::Unusable,
+        }
+    }
+}
+
+enum Bound {
+    To(usize),
+    Ambiguous,
+    Nothing,
+}
+
+/// Vertices that a ratio may bind to.
+#[derive(Default)]
+struct Amounts {
+    stated: BTreeMap<AmountKey, Vec<usize>>,
+    /// Amounts that only relations mention.
+    implied: BTreeMap<AmountKey, usize>,
+}
+
+impl Amounts {
+    /// Exact basis and period first. A ratio at an instant may then take the flow whose window
+    /// closes at that instant (debt at end-2025 over the GDP of 2025), and a denominator may be
+    /// stated without the basis of the ratio ("net debt as % of GDP" names no net GDP).
+    fn bind(
+        &self,
+        slots: &[Option<Slot>],
+        end: &Slot,
+        lane: &str,
+        closing: bool,
+        plain: bool,
+    ) -> Bound {
+        let bare = Slot {
+            basis: String::new(),
+            ..end.clone()
+        };
+        for want in [Some(end), plain.then_some(&bare)].into_iter().flatten() {
+            let exact = self.stated.get(&amount_key(want, lane));
+            let found = match exact {
+                Some(v) => v.clone(),
+                None if closing => self.closing_flows(slots, want, lane),
+                None => Vec::new(),
+            };
+            match found[..] {
+                [] => {}
+                [v] => return Bound::To(v),
+                // A stock and a flow of one name, or a year and its last quarter.
+                _ => return Bound::Ambiguous,
+            }
+        }
+        self.implied
+            .get(&amount_key(end, lane))
+            .map_or(Bound::Nothing, |v| Bound::To(*v))
+    }
+
+    fn closing_flows(&self, slots: &[Option<Slot>], want: &Slot, lane: &str) -> Vec<usize> {
+        let at = period::parse(&want.period).map(|p| p.period);
+        let Some(at) = at.filter(Period::is_instant) else {
+            return Vec::new();
+        };
+        let first = Slot {
+            period: String::new(),
+            basis: String::new(),
+            net_of: BTreeSet::new(),
+            ..want.clone()
+        };
+        self.stated
+            .range(amount_key(&first, "")..)
+            .take_while(|(k, _)| k.0 == want.entity && k.1 == want.metric)
+            .filter(|(k, _)| k.3 == want.basis && k.4 == want.net_of && k.5 == lane)
+            .filter(|(k, _)| {
+                period::parse(&k.2)
+                    .and_then(|p| p.period.closing())
+                    .is_some_and(|end| end.key() == at.key())
+            })
+            .flat_map(|(_, v)| v)
+            .copied()
+            .filter(|v| slots[*v].as_ref().is_some_and(|k| k.kind == "flow"))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1158,6 +1375,9 @@ pub struct GaugeReport {
     pub skipped_ambiguous: usize,
     pub skipped_unbound_period: usize,
     pub skipped_unit: usize,
+    /// Records of undated tables that lost a row label. One document contradicting itself in such
+    /// a table is not reported as a conflict, so this must be shown.
+    pub skipped_underkeyed: usize,
     /// Edge-disjoint contradictions, each a simple cycle.
     pub conflicts: Vec<GaugeConflict>,
     pub conflicts_truncated: bool,
@@ -1198,6 +1418,7 @@ fn gauge_report(index: &Index<'_>, g: &RelationGraph) -> GaugeReport {
         skipped_ambiguous: g.skipped_ambiguous + index.skipped_ambiguous,
         skipped_unbound_period: index.skipped_period,
         skipped_unit: index.skipped_unit,
+        skipped_underkeyed: index.skipped_underkeyed,
         conflicts: Vec::new(),
         conflicts_truncated: false,
         error: None,
@@ -1713,12 +1934,16 @@ fn subgroup_checks(
     let mut out = Subgroups::default();
     let mut rates = BTreeMap::<&EntityId, Vec<&Slot>>::new();
     for k in index.slots.keys() {
-        if k.kind == "intensive" && averages(&k.metric) && growth_base(k).is_none() {
+        if k.kind == "intensive"
+            && averages(&k.metric)
+            && !k.period.is_empty()
+            && Base::of(k) == Base::Amount
+        {
             rates.entry(&k.entity).or_default().push(k);
         }
     }
-    for (whole, parts) in quantity::partitions(s, scope) {
-        let mut history = BTreeMap::<Slot, Vec<(i64, &Slot)>>::new();
+    for (whole, parts) in quantity::partitions(s, scope, &index.quotient) {
+        let mut history = BTreeMap::<Slot, Vec<((i32, u8, u8), &Slot)>>::new();
         for &slot in rates.get(&whole).into_iter().flatten() {
             let Some((r, r_ids)) = index.agreed(slot) else {
                 continue;
@@ -1731,14 +1956,20 @@ fn subgroup_checks(
                 .iter()
                 .filter_map(|p| index.agreed(&at(p)).map(|(v, ids)| (p, v, ids)))
                 .collect();
-            if let Some(t) = PartialDate(slot.period.clone()).to_start_ts() {
+            if let Some(p) = period::parse(&slot.period)
+                && !slot.period.contains("..")
+            {
+                let calendar = match p.period.cal() {
+                    Cal::Civil => "",
+                    Cal::Fiscal => "FY",
+                };
                 history
                     .entry(Slot {
-                        period: String::new(),
+                        period: calendar.into(),
                         ..slot.clone()
                     })
                     .or_default()
-                    .push((t.0, slot));
+                    .push((p.period.begins(), slot));
             }
             if reported.len() >= 2 {
                 out.hull += 1;
@@ -1956,7 +2187,7 @@ fn share_of(
     slot: &Slot,
     part: &EntityId,
 ) -> Option<(Interval, Vec<StatementId>)> {
-    let whole_name = normalized(causal::name(s, &slot.entity));
+    let whole_name = index.quotient.key(causal::name(s, &slot.entity));
     let in_range = |v: &Interval| v.lo >= 0.0 && v.hi < 1.0;
     let stated = index
         .of_entity(part)
@@ -2109,30 +2340,66 @@ pub fn ledger_witnesses(
             push("net_of", items.join("; "), cue);
         }
         if let Some(p) = stated_period(m) {
-            // Months are often spelled out, so the year is the token to look for.
-            let year = p.get(..4).unwrap_or(&p).to_owned();
-            let cue = if grade(a, &p) >= grade(a, &year) {
-                p.clone()
-            } else {
-                year
-            };
+            let cue = period_cue(a, m, &p);
             push("period", p, cue);
         }
     }
     out
 }
 
+/// Period of a record as text. A flow with one known end is described by that end.
 fn stated_period(m: &Measurement) -> Option<String> {
-    match &m.kind {
-        QuantityKind::Stock { at } | QuantityKind::Intensive { at, .. } => {
-            at.as_ref().map(|d| d.0.clone())
+    m.period_info().key.or_else(|| match &m.kind {
+        QuantityKind::Flow { from, to } => from.as_ref().or(to.as_ref()).map(|d| d.0.clone()),
+        _ => None,
+    })
+}
+
+/// The best-placed way of writing the period of `m`: its key, a date of the clause that names it,
+/// its four-digit year, or the header the record was grounded in.
+fn period_cue(a: &CensusAnchor, m: &Measurement, key: &str) -> String {
+    let info = m.period_info();
+    let mut cues = vec![key.to_owned()];
+    if let Some(p) = info.period {
+        let year = format!("{:04}", p.year());
+        let clause = a.clause_text();
+        let (own, other): (Vec<_>, Vec<_>) = period::date_tokens(clause)
+            .into_iter()
+            .partition(|t| t.period.cal() == p.cal());
+        // "fiscal 2025" contains the characters 2025 but does not name the calendar year.
+        let foreign = other
+            .iter()
+            .any(|t| bounded(&fold(&clause[t.span.clone()]), &year));
+        let own: Vec<String> = own
+            .into_iter()
+            .filter(|t| t.period == p || t.period.touches_year(p.year()))
+            .map(|t| clause[t.span].to_owned())
+            .collect();
+        if foreign && own.is_empty() {
+            let calendar = match p.cal() {
+                Cal::Civil => "CY",
+                Cal::Fiscal => "FY",
+            };
+            cues = vec![format!("{calendar}{year}")];
+        } else {
+            cues.push(year);
         }
-        QuantityKind::Flow { from, to } => match (from, to) {
-            (Some(a), Some(b)) if a != b => Some(format!("{}..{}", a.0, b.0)),
-            (Some(d), _) | (None, Some(d)) => Some(d.0.clone()),
-            _ => None,
-        },
+        cues.extend(own);
+        if let Some(PeriodVia::Column { start, end } | PeriodVia::Heading { start, end }) = info.via
+        {
+            let header = a.doc.text.get(start as usize..end as usize);
+            cues.extend(header.map(str::to_owned));
+        }
+    } else if let Some(year) = key.get(..4) {
+        cues.push(year.to_owned());
     }
+    let mut best = cues.swap_remove(0);
+    for cue in cues {
+        if grade(a, &cue) > grade(a, &best) {
+            best = cue;
+        }
+    }
+    best
 }
 
 fn best_cue(a: &CensusAnchor, value: &str, row_cue: &str) -> String {

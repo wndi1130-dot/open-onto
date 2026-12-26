@@ -313,7 +313,7 @@ fn audit_mix_shift(
             .then(|| quantity::agreed(found).map(|(v, _)| mid(v)))?
     };
     let mut ran = 0;
-    for (whole, parts) in quantity::partitions(s, scope) {
+    for (whole, parts) in quantity::partitions(s, scope, &index.quotient) {
         // Rate definitions reported by any part, with the periods they are reported for.
         let mut periods = BTreeMap::<Slot, BTreeSet<(i64, String)>>::new();
         for part in &parts {

@@ -4,6 +4,9 @@ use crate::{
     discover::{EpistemicTag, Finding},
     lens,
     model::*,
+    period::{self, Cal},
+    quantity::{self, Place, Placed},
+    quotient::{Quotient, name_key},
     score,
     state::inactive,
 };
@@ -100,24 +103,101 @@ pub(crate) fn normalized(s: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-fn period(st: &Statement) -> (i64, i64) {
+/// When an observation holds: a civil range, or a class that no civil range may meet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct When {
+    range: (i64, i64),
+    /// Empty for civil dates, the exact key for fiscal periods, `atemporal` for specifications.
+    class: String,
+}
+
+impl When {
+    fn class(class: String) -> Self {
+        Self {
+            range: (i64::MIN, i64::MAX),
+            class,
+        }
+    }
+    fn meets(&self, other: &Self) -> bool {
+        self.class == other.class && self.range.0 <= other.range.1 && self.range.1 >= other.range.0
+    }
+}
+
+/// Dates outside the text: validity dates and date qualifiers.
+fn stated_dates(st: &Statement) -> (Option<PartialDate>, Option<PartialDate>) {
     let qualifier = |key: &str| st.qualifiers.get(key).cloned().map(PartialDate);
-    let mut start = st
-        .valid_from
-        .clone()
-        .or_else(|| qualifier("valid_from"))
-        .or_else(|| qualifier("year"));
-    let mut end = st.valid_to.clone().or_else(|| qualifier("valid_to"));
+    (
+        st.valid_from
+            .clone()
+            .or_else(|| qualifier("valid_from"))
+            .or_else(|| qualifier("year")),
+        st.valid_to.clone().or_else(|| qualifier("valid_to")),
+    )
+}
+
+pub(crate) fn dates_itself(st: &Statement) -> bool {
+    let (start, end) = stated_dates(st);
+    start.is_some() || end.is_some()
+}
+
+/// A stated date as this module can compare it: a civil date, or the class of anything else that
+/// dates the statement (`FY2025`, `FY2024/25`).
+fn civil(d: Option<PartialDate>, classes: &mut BTreeSet<String>) -> Option<PartialDate> {
+    let d = d?;
+    if d.to_start_ts().is_some() {
+        return Some(d);
+    }
+    match period::parse(&d.0).map(|p| p.period) {
+        Some(p) if p.cal() == Cal::Civil => Some(PartialDate(p.key())),
+        Some(p) => {
+            classes.insert(p.key());
+            None
+        }
+        None => {
+            if period::mentions_date(&d.0) {
+                classes.insert(normalized(&d.0));
+            }
+            None
+        }
+    }
+}
+
+fn period(st: &Statement) -> When {
+    let (start, end) = stated_dates(st);
+    let mut classes = BTreeSet::new();
+    let mut start = civil(start, &mut classes);
+    let mut end = civil(end, &mut classes)
+        .map(|d| PartialDate(d.0.rsplit("..").next().unwrap_or(&d.0).to_owned()));
+    if !classes.is_empty() {
+        return When::class(classes.into_iter().collect::<Vec<_>>().join(" "));
+    }
+    // `CY2025-Q1` is a window with both of its ends in one field.
+    if let Some((from, to)) = start.as_ref().and_then(|d| d.0.split_once("..")) {
+        let (from, to) = (PartialDate(from.into()), PartialDate(to.into()));
+        end = end.or(Some(to));
+        start = Some(from);
+    }
     if start.is_none() && end.is_none() {
-        // An unambiguous year in prose is useful when no date qualifier survived.
-        let years: BTreeSet<_> = st
-            .text
-            .split(|c: char| !c.is_ascii_digit() && c != ',' && c != '.')
-            .map(|x| x.trim_matches([',', '.']))
-            .filter(|x| x.len() == 4 && x.parse::<u16>().is_ok_and(|y| (1500..=2500).contains(&y)))
+        // An unambiguous year in prose is useful when no date qualifier survived. `FY2025` names
+        // a fiscal year, which starts in another month at every company.
+        let dates = period::date_tokens(&st.text);
+        let fiscal: BTreeSet<String> = dates
+            .iter()
+            .filter(|t| t.period.cal() == Cal::Fiscal)
+            .map(|t| t.period.key())
+            .collect();
+        if !fiscal.is_empty() {
+            return When::class(fiscal.into_iter().collect::<Vec<_>>().join(" "));
+        }
+        let years: BTreeSet<i32> = dates
+            .iter()
+            .flat_map(|t| {
+                let last = t.period.closing().unwrap_or(t.period);
+                [t.period.year(), last.year()]
+            })
             .collect();
         if years.len() == 1 {
-            start = years.first().map(|x| PartialDate((*x).into()));
+            start = years.first().map(|y| PartialDate(format!("{y:04}")));
         }
     }
     if end.is_none()
@@ -127,12 +207,15 @@ fn period(st: &Statement) -> (i64, i64) {
     {
         end = start.clone();
     }
-    (
-        start
-            .and_then(|d| d.to_start_ts())
-            .map_or(i64::MIN, |t| t.0),
-        end.and_then(|d| d.to_end_ts()).map_or(i64::MAX, |t| t.0),
-    )
+    When {
+        range: (
+            start
+                .and_then(|d| d.to_start_ts())
+                .map_or(i64::MIN, |t| t.0),
+            end.and_then(|d| d.to_end_ts()).map_or(i64::MAX, |t| t.0),
+        ),
+        class: String::new(),
+    }
 }
 
 /// What makes two readings of one metric comparable besides unit and basis: stock/flow/ratio,
@@ -191,6 +274,8 @@ struct MeasureKey {
     dim: crate::units::Dim,
     basis: String,
     definition: Definition,
+    /// See [`When::class`]. Fiscal, civil and undated numbers of one metric never meet.
+    period_class: String,
 }
 struct Observation<'a> {
     st: &'a Statement,
@@ -229,30 +314,50 @@ fn obs_bounds(raw: Option<&str>, value: f64, scale: f64) -> (f64, f64) {
     (v, v)
 }
 
-fn measurement_period(kind: &QuantityKind, st: &Statement) -> (i64, i64) {
-    let bounds = |s: Option<&PartialDate>, e: Option<&PartialDate>| -> Option<(i64, i64)> {
-        if s.is_none() && e.is_none() {
-            return None;
-        }
-        let end_eff = e.or(s);
-        Some((
-            s.and_then(PartialDate::to_start_ts)
+fn measurement_period(kind: &QuantityKind, st: &Statement) -> When {
+    let (from, to) = match kind {
+        QuantityKind::Stock { at } | QuantityKind::Intensive { at, .. } => (at, at),
+        QuantityKind::Flow { from, to } => (from, to),
+    };
+    if from.is_none() && to.is_none() {
+        return period(st);
+    }
+    When {
+        range: (
+            from.as_ref()
+                .and_then(PartialDate::to_start_ts)
                 .map_or(i64::MIN, |t| t.0),
-            end_eff
+            to.as_ref()
+                .or(from.as_ref())
                 .and_then(PartialDate::to_end_ts)
                 .map_or(i64::MAX, |t| t.0),
-        ))
-    };
-    match kind {
-        QuantityKind::Stock { at } => {
-            bounds(at.as_ref(), at.as_ref()).unwrap_or_else(|| period(st))
-        }
-        QuantityKind::Flow { from, to } => {
-            bounds(from.as_ref(), to.as_ref()).unwrap_or_else(|| period(st))
-        }
-        QuantityKind::Intensive { at, .. } => {
-            bounds(at.as_ref(), at.as_ref()).unwrap_or_else(|| period(st))
-        }
+        ),
+        class: String::new(),
+    }
+}
+
+/// When a typed record holds, or `None` when it may not be compared at all.
+fn record_when(m: &Measurement, st: &Statement, place: &Place) -> Option<When> {
+    match place {
+        Place::Dated(key) => Some(match period::parse(key) {
+            Some(p) if p.period.cal() == Cal::Fiscal => When::class(key.clone()),
+            _ if m.period_note.is_some() => {
+                let (from, to) = key.split_once("..").unwrap_or((key, key));
+                let at = |d: &str| PartialDate(d.to_owned());
+                When {
+                    range: (
+                        at(from).to_start_ts().map_or(i64::MIN, |t| t.0),
+                        at(to).to_end_ts().map_or(i64::MAX, |t| t.0),
+                    ),
+                    class: String::new(),
+                }
+            }
+            _ => measurement_period(&m.kind, st),
+        }),
+        Place::Atemporal => Some(When::class("atemporal".into())),
+        // A v3.0 record without any date, read as v3.0 read it.
+        Place::Unstated => Some(measurement_period(&m.kind, st)),
+        Place::Nameplate | Place::Skipped | Place::Underkeyed => None,
     }
 }
 
@@ -292,30 +397,44 @@ pub(crate) fn within(s: &State, id: &StatementId, scope: Option<&InquiryId>) -> 
 }
 
 pub fn numeric_conflicts(s: &State, scope: Option<&InquiryId>) -> Vec<NumericConflict> {
+    numeric_conflicts_in(s, scope, &Quotient::from_state(s))
+}
+
+pub(crate) fn numeric_conflicts_in(
+    s: &State,
+    scope: Option<&InquiryId>,
+    q: &Quotient,
+) -> Vec<NumericConflict> {
     use crate::units;
-    let canonical = crate::state::canonical_entities(s).0;
     let roots = causal::canonical_sources(s);
+    let placed = quantity::place(s, q);
     let mut grouped = BTreeMap::<MeasureKey, Vec<Observation<'_>>>::new();
     // Typed records carry the definition of a number. A sentence that repeats the same number
     // must land in the same bucket, so index them by statement and by comparable quantity.
-    let mut typed_by_statement = BTreeMap::<&StatementId, Vec<&Measurement>>::new();
+    let mut typed_by_statement = BTreeMap::<&StatementId, Vec<(&Measurement, &Placed)>>::new();
     type Comparable = (EntityId, String, units::Dim, String);
     let mut typed_kinds = BTreeMap::<Comparable, BTreeSet<Definition>>::new();
     for m in s.measurements.values() {
         if !within(s, &m.statement, scope) {
             continue;
         }
-        typed_by_statement.entry(&m.statement).or_default().push(m);
+        let Some(p) = placed.get(&m.id) else {
+            continue;
+        };
+        typed_by_statement
+            .entry(&m.statement)
+            .or_default()
+            .push((m, p));
         if let Ok(u) = units::parse_unit(&m.unit) {
             typed_kinds
                 .entry((
-                    canonical.get(&m.entity).unwrap_or(&m.entity).clone(),
-                    normalized(&m.metric),
+                    p.home.entity.clone(),
+                    p.home.metric.clone(),
                     u.dim,
-                    m.basis.as_deref().map(normalized).unwrap_or_default(),
+                    p.home.basis.clone(),
                 ))
                 .or_default()
-                .insert(Definition::of(m));
+                .insert(p.home.definition.clone());
         }
     }
     let mut associations = BTreeMap::<&StatementId, BTreeSet<(&EntityId, &str)>>::new();
@@ -352,7 +471,7 @@ pub fn numeric_conflicts(s: &State, scope: Option<&InquiryId>) -> Vec<NumericCon
         if obs.is_empty() {
             continue;
         }
-        let period = period(st);
+        let when = period(st);
         let attr = st
             .qualifiers
             .get("metric")
@@ -361,7 +480,7 @@ pub fn numeric_conflicts(s: &State, scope: Option<&InquiryId>) -> Vec<NumericCon
         let basis = st
             .qualifiers
             .get("basis")
-            .map(|b| normalized(b))
+            .map(|b| name_key(b))
             .unwrap_or_default();
         let product = (obs.len() == 1)
             .then(|| product_input(st, &obs[0]))
@@ -379,7 +498,7 @@ pub fn numeric_conflicts(s: &State, scope: Option<&InquiryId>) -> Vec<NumericCon
                 .filter(|e| {
                     !e.name.is_empty() && text.contains(&format!(" {} ", normalized(&e.name)))
                 })
-                .map(|e| canonical.get(&e.id).unwrap_or(&e.id))
+                .map(|e| q.entity(&e.id))
                 .collect();
             if found.len() == 1
                 && let Some(&id) = found.first()
@@ -389,8 +508,8 @@ pub fn numeric_conflicts(s: &State, scope: Option<&InquiryId>) -> Vec<NumericCon
         }
         let mut seen = BTreeSet::new();
         for (entity, label) in subjects {
-            let entity = canonical.get(entity).unwrap_or(entity);
-            let metric = normalized(attr.map_or(label, String::as_str));
+            let entity = q.entity(entity);
+            let metric = q.key(attr.map_or(label, String::as_str));
             if !seen.insert((entity, metric.clone())) {
                 continue;
             }
@@ -411,44 +530,70 @@ pub fn numeric_conflicts(s: &State, scope: Option<&InquiryId>) -> Vec<NumericCon
                     })
                     .map(|sp| sp.raw.as_str());
                 let (lo, hi) = obs_bounds(raw_match, m.value, u.scale);
+                let names_it =
+                    |t: &Measurement| q.entity(&t.entity) == entity && q.key(&t.metric) == metric;
                 let own = typed_by_statement.get(id).and_then(|list| {
-                    list.iter().find(|t| {
-                        units::parse_unit(&t.unit).is_ok_and(|tu| {
-                            let close = |x: f64| {
-                                (x * tu.scale - value).abs() <= 1e-9 * value.abs().max(1.0)
-                            };
-                            tu.dim == u.dim && (close(t.lo) || close(t.hi))
+                    list.iter()
+                        .filter(|(t, _)| {
+                            units::parse_unit(&t.unit).is_ok_and(|tu| {
+                                let close = |x: f64| {
+                                    (x * tu.scale - value).abs() <= 1e-9 * value.abs().max(1.0)
+                                };
+                                tu.dim == u.dim && (close(t.lo) || close(t.hi))
+                            })
                         })
-                    })
+                        .min_by_key(|(t, _)| !names_it(t))
                 });
-                let definition = own.map_or_else(
-                    || {
-                        // No typed record for this number: borrow `kind` only when every typed
-                        // record of the same quantity with equal net_of and per agrees on it.
-                        let mut d = Definition::from_qualifiers(st);
-                        let comparable =
-                            (entity.clone(), metric.clone(), u.dim.clone(), basis.clone());
-                        let kinds: BTreeSet<&'static str> = typed_kinds
-                            .get(&comparable)
-                            .into_iter()
-                            .flatten()
-                            .filter(|t| t.net_of == d.net_of && t.per == d.per)
-                            .map(|t| t.kind)
-                            .collect();
-                        if kinds.len() == 1 {
-                            d.kind = kinds.first().copied().unwrap_or_default();
-                        }
-                        d
-                    },
-                    |t| Definition::of(t),
-                );
-                let key = MeasureKey {
+                let mut key = MeasureKey {
                     entity: entity.clone(),
                     metric: metric.clone(),
                     dim: u.dim,
                     basis: basis.clone(),
-                    definition,
+                    definition: Definition::default(),
+                    period_class: when.class.clone(),
                 };
+                let mut range = when.range;
+                if let Some((t, p)) = own {
+                    key.definition = p.home.definition.clone();
+                    if names_it(t) {
+                        // The sentence and its record state one number of one quantity.
+                        key.entity = p.home.entity.clone();
+                        key.metric = p.home.metric.clone();
+                        if !p.home.basis.is_empty() {
+                            key.basis = p.home.basis.clone();
+                        }
+                    }
+                    if t.period_note.is_some() {
+                        // What the record may not be compared with, its sentence may not either.
+                        let Some(own) = record_when(t, st, &p.place) else {
+                            continue;
+                        };
+                        (range, key.period_class) = (own.range, own.class);
+                    } else if p.place == Place::Underkeyed {
+                        continue;
+                    }
+                } else {
+                    // No typed record for this number: borrow `kind` only when every typed
+                    // record of the same quantity with equal net_of and per agrees on it.
+                    let mut d = Definition::from_qualifiers(st);
+                    let comparable = (
+                        entity.clone(),
+                        metric.clone(),
+                        key.dim.clone(),
+                        basis.clone(),
+                    );
+                    let kinds: BTreeSet<&'static str> = typed_kinds
+                        .get(&comparable)
+                        .into_iter()
+                        .flatten()
+                        .filter(|t| t.net_of == d.net_of && t.per == d.per)
+                        .map(|t| t.kind)
+                        .collect();
+                    if kinds.len() == 1 {
+                        d.kind = kinds.first().copied().unwrap_or_default();
+                    }
+                    key.definition = d;
+                }
                 let display = format!(
                     "{} {} = {} {}",
                     causal::name(s, entity),
@@ -458,7 +603,7 @@ pub fn numeric_conflicts(s: &State, scope: Option<&InquiryId>) -> Vec<NumericCon
                 );
                 grouped.entry(key).or_default().push(Observation {
                     st,
-                    period,
+                    period: range,
                     lo,
                     hi,
                     display,
@@ -472,7 +617,10 @@ pub fn numeric_conflicts(s: &State, scope: Option<&InquiryId>) -> Vec<NumericCon
         if !m.period_grounded || !within(s, &m.statement, scope) {
             continue;
         }
-        let Some(st) = s.statements.get(&m.statement) else {
+        let (Some(st), Some(p)) = (s.statements.get(&m.statement), placed.get(&m.id)) else {
+            continue;
+        };
+        let Some(when) = record_when(m, st, &p.place) else {
             continue;
         };
         let Ok(u) = units::parse_unit(&m.unit) else {
@@ -482,17 +630,17 @@ pub fn numeric_conflicts(s: &State, scope: Option<&InquiryId>) -> Vec<NumericCon
         if !mid.is_finite() {
             continue;
         }
-        let entity = canonical.get(&m.entity).unwrap_or(&m.entity);
         let key = MeasureKey {
-            entity: entity.clone(),
-            metric: normalized(&m.metric),
+            entity: p.home.entity.clone(),
+            metric: p.home.metric.clone(),
             dim: u.dim,
-            basis: m.basis.as_deref().map(normalized).unwrap_or_default(),
-            definition: Definition::of(m),
+            basis: p.home.basis.clone(),
+            definition: p.home.definition.clone(),
+            period_class: when.class,
         };
         let display = format!(
             "{} {} = {} ({})",
-            causal::name(s, entity),
+            causal::name(s, &key.entity),
             key.metric,
             m.raw,
             m.unit
@@ -506,7 +654,7 @@ pub fn numeric_conflicts(s: &State, scope: Option<&InquiryId>) -> Vec<NumericCon
         };
         grouped.entry(key).or_default().push(Observation {
             st,
-            period: measurement_period(&m.kind, st),
+            period: when.range,
             lo,
             hi,
             display,
@@ -695,10 +843,9 @@ fn scope_contrasts(s: &State, scope: Option<&InquiryId>) -> Vec<Finding> {
         let key = (&ent.id, unit.dim, metric);
         let reading = format!("{} {} ({basis})", m.value, m.unit);
         if let Some((old, old_basis, old_period, previous)) =
-            groups.insert(key, (id, basis, present, reading.clone()))
+            groups.insert(key, (id, basis, present.clone(), reading.clone()))
             && normalized(old_basis) != normalized(basis)
-            && present.0 <= old_period.1
-            && present.1 >= old_period.0
+            && present.meets(&old_period)
         {
             out.push(
                 Finding::new(

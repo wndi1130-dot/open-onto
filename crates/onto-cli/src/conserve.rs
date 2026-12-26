@@ -90,17 +90,13 @@ fn summary(r: &ConservationReport) -> String {
             t.not_observable_fields.join(", ")
         ));
     }
-    out.extend(
-        g.conflicts
-            .iter()
-            .map(|c| format!("! conflict: {}", c.arithmetic)),
-    );
-    out.extend(h.findings.iter().map(|f| {
-        format!(
-            "! {:?}: {} — {} Ask: {}",
-            f.code, f.arithmetic, f.meaning, f.probe
-        )
-    }));
+    if g.skipped_underkeyed > 0 {
+        out.push(format!(
+            "NOT CHECKED: {} numbers of undated tables lack a row label. A document that contradicts itself there is not reported",
+            g.skipped_underkeyed
+        ));
+    }
+    out.extend(alarms(r));
     out.extend(
         h.holes
             .iter()
@@ -108,6 +104,36 @@ fn summary(r: &ConservationReport) -> String {
     );
     out.extend(r.limits.iter().map(|l| format!("note: {l}")));
     out.join("\n")
+}
+
+/// One line for each conflict and each finding.
+fn alarms(r: &ConservationReport) -> Vec<String> {
+    let conflicts = r
+        .gauge
+        .conflicts
+        .iter()
+        .map(|c| format!("! conflict: {}", c.arithmetic));
+    let findings = r.holes.findings.iter().map(|f| {
+        format!(
+            "! {:?}: {} — {} Ask: {}",
+            f.code, f.arithmetic, f.meaning, f.probe
+        )
+    });
+    conflicts.chain(findings).collect()
+}
+
+/// Only what a writer has to deal with. Totals of silent fields in a prompt make drafts longer,
+/// not better, so there are none here; an empty result still says whether anything was checked.
+fn brief(r: &ConservationReport) -> String {
+    let alarms = alarms(r);
+    if !alarms.is_empty() {
+        return alarms.join("\n");
+    }
+    format!(
+        "No conflicts or findings. Ratios: {}. Forced values: {}.",
+        r.gauge.status.as_str(),
+        r.holes.status.as_str()
+    )
 }
 
 fn read(path: &Path) -> Result<String, String> {
@@ -282,12 +308,23 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
                 ..output(r, human)?
             })
         }
-        Cmd::Conserve { inquiry } => {
+        Cmd::Conserve {
+            inquiry,
+            brief: short,
+        } => {
             let store = Store::open_existing(dir).map_err(|e| e.to_string())?;
             let s = store.load_state().map_err(|e| e.to_string())?;
             let scope = known_scope(&s, inquiry.as_deref())?;
             let r = report(&store, &s, scope.as_ref())?;
             commands::timings(&store);
+            if short {
+                let value = json!({
+                    "conflicts": r.gauge.conflicts,
+                    "findings": r.holes.findings,
+                    "status": {"gauge": r.gauge.status, "holes": r.holes.status},
+                });
+                return output(value, brief(&r));
+            }
             let human = summary(&r);
             output(r, human)
         }

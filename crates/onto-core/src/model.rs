@@ -491,6 +491,47 @@ pub struct Measurement {
     /// Records written before v3.0 were never checked and read back as `true`.
     #[serde(default = "grounded_default", skip_serializing_if = "is_true")]
     pub period_grounded: bool,
+    /// v3.1: how the period was found, when `at`/`from`/`to` alone cannot say it. Written only for
+    /// the 9-field layout; absent means v3.0 behaviour. Older binaries ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period_note: Option<PeriodNote>,
+}
+
+/// Where the period of a record was found in the source text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeriodVia {
+    /// Written in the cited quote.
+    Quote,
+    /// Written in the header of the number's own table column. Byte range in the source text.
+    Column { start: u32, end: u32 },
+    /// Written in the nearest section heading. Byte range in the source text.
+    Heading { start: u32, end: u32 },
+    /// Stated by the observer, found nowhere.
+    Unwritten,
+    /// Not stated, although a date stands next to the number.
+    Undated,
+    /// Not stated, and no date stands anywhere near.
+    Atemporal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeriodNote {
+    /// Text as given. It is parsed on reading, so a better parser needs no new extraction.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub raw: String,
+    pub via: PeriodVia,
+}
+
+/// The one reading of a record's period. See [`Measurement::period_info`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeriodInfo {
+    /// Exact comparison key: `2025`, `2025-03`, `start..end`, `FY2025`, `end-FY2025`.
+    pub key: Option<String>,
+    pub period: Option<crate::period::Period>,
+    /// Qualifier written with the period (`f`, `baseline`). It belongs to the basis.
+    pub rest: String,
+    pub via: Option<PeriodVia>,
 }
 
 fn grounded_default() -> bool {
@@ -501,6 +542,43 @@ fn is_true(v: &bool) -> bool {
 }
 
 impl Measurement {
+    /// Period of this record, whichever field holds it. `quantity`, `horizon` and `conservation`
+    /// all read it here; whether it may be used is still up to `period_grounded` and `via`.
+    pub fn period_info(&self) -> PeriodInfo {
+        let via = self.period_note.as_ref().map(|n| n.via);
+        let noted = self
+            .period_note
+            .as_ref()
+            .and_then(|n| crate::period::parse(&n.raw));
+        if let Some(p) = noted {
+            return PeriodInfo {
+                key: Some(p.period.key()),
+                period: Some(p.period),
+                rest: p.rest,
+                via,
+            };
+        }
+        let key = match &self.kind {
+            QuantityKind::Stock { at } | QuantityKind::Intensive { at, .. } => {
+                at.as_ref().map(|d| d.0.clone())
+            }
+            QuantityKind::Flow { from, to } => match (from, to) {
+                (Some(a), Some(b)) if a == b => Some(a.0.clone()),
+                (Some(a), Some(b)) => Some(format!("{}..{}", a.0, b.0)),
+                _ => None,
+            },
+        };
+        PeriodInfo {
+            period: key
+                .as_deref()
+                .and_then(crate::period::parse)
+                .map(|p| p.period),
+            key,
+            rest: String::new(),
+            via,
+        }
+    }
+
     /// Stated denominator, or `None` when it is missing. The v2.0 filler `"unit"` counts as missing.
     pub fn denominator(&self) -> Option<&str> {
         let stated = |s: &str| {

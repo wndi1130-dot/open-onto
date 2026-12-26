@@ -107,6 +107,7 @@ fn measure(id: &str, who: &str, metric: &str, kind: QuantityKind, raw: &str) -> 
         cue: None,
         lineage: None,
         period_grounded: true,
+        period_note: None,
     }
 }
 

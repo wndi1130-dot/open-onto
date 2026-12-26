@@ -1224,6 +1224,7 @@ pub fn build_demo_state() -> (State, InquiryId) {
             cue: None,
             lineage: None,
             period_grounded: true,
+            period_note: None,
         },
     );
     s.measurements.insert(
@@ -1247,6 +1248,7 @@ pub fn build_demo_state() -> (State, InquiryId) {
             cue: None,
             lineage: None,
             period_grounded: true,
+            period_note: None,
         },
     );
     s.measurements.insert(
@@ -1271,6 +1273,7 @@ pub fn build_demo_state() -> (State, InquiryId) {
             cue: None,
             lineage: None,
             period_grounded: true,
+            period_note: None,
         },
     );
     // Formula committing double deduction (`operating_income - depreciation`) -> caught by `scale::audit_vault`!

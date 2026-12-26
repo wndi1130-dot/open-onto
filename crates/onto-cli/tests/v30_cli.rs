@@ -170,6 +170,45 @@ fn conserve_reports_all_accounts_and_reads_only() {
 }
 
 #[test]
+fn cli_conserve_brief_has_no_counts() {
+    let v = Vault::new();
+    let before = v.ledger();
+    let out = v.run(&["conserve", "--brief"]);
+    assert!(out.status.success());
+    let shown = stdout(&out);
+    assert_eq!(shown.lines().count(), 1, "{shown}");
+    assert!(shown.starts_with("! conflict: "), "{shown}");
+    for noise in [
+        "silent",
+        "held",
+        "note:",
+        "NOT OBSERVABLE",
+        "omissions",
+        "numbers =",
+        "legs =",
+        "? ",
+    ] {
+        assert!(!shown.contains(noise), "{noise:?} in\n{shown}");
+    }
+
+    let r = v.json(&["conserve", "--brief", "--inquiry", "q"]);
+    let keys: Vec<&String> = r.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["conflicts", "findings", "status"]);
+    assert_eq!(r["conflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        r["conflicts"],
+        v.json(&["conserve", "--inquiry", "q"])["gauge"]["conflicts"]
+    );
+
+    // Silence is not a clean bill of health, and it holds no number either.
+    let empty = stdout(&Vault::empty().run(&["conserve", "--brief"]));
+    assert!(empty.contains("No conflicts or findings"), "{empty}");
+    assert!(empty.contains("NOT CHECKED"), "{empty}");
+    assert!(!empty.contains(|c: char| c.is_ascii_digit()), "{empty}");
+    assert_eq!(v.ledger(), before);
+}
+
+#[test]
 fn twins_leave_the_ledger_byte_identical_and_need_no_vault() {
     let v = Vault::new();
     let before = v.ledger();
@@ -504,7 +543,7 @@ fn extraction_records_who_read_which_span() {
 #[test]
 fn version_is_three() {
     let out = Command::new(BIN).arg("--version").output().unwrap();
-    assert_eq!(stdout(&out).trim(), "onto 3.0.0");
+    assert_eq!(stdout(&out).trim(), "onto 3.1.0");
 }
 
 #[test]

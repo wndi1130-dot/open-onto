@@ -25,7 +25,11 @@
 //! # use onto_core::twins::{TwinOp, TwinWindow};
 //! let forged = TwinWindow { op: TwinOp::Placebo }; // nor can one be built by hand
 //! ```
-use crate::{extract::contains_bounded_literal, units};
+use crate::{
+    extract::contains_bounded_literal,
+    period::{self, Period},
+    units,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,9 +51,16 @@ pub enum TwinOp {
     /// Spacing only. Nothing may change in the reply.
     #[serde(rename = "placebo")]
     Placebo,
+    /// `FY2025` becomes `CY2025` or the reverse: same digits, another year.
+    #[serde(rename = "fy_cy_swap")]
+    FyCySwap,
+    /// The year of a section heading or a column header moves; the numbers below it stay.
+    #[serde(rename = "header_period_shift")]
+    HeaderPeriodShift,
 }
 
 impl TwinOp {
+    /// Operators that need no more than a sentence with a number.
     pub const ALL: [Self; 6] = [
         Self::Scale1000x,
         Self::UnitFamily,
@@ -58,6 +69,8 @@ impl TwinOp {
         Self::CaveatDrop,
         Self::Placebo,
     ];
+    /// Operators that need a labelled year, or a dated heading or column header.
+    pub const PERIOD: [Self; 2] = [Self::FyCySwap, Self::HeaderPeriodShift];
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,6 +101,15 @@ pub enum ExpectedDelta {
     Nothing,
 }
 
+/// A sentence whose numbers a heading or column header dates.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct Governed {
+    sentence: usize,
+    /// Text of the cell under the edited column header.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cell: Option<String>,
+}
+
 /// A deliberately altered copy of a passage. See the module notes on isolation.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TwinWindow {
@@ -101,6 +123,8 @@ pub struct TwinWindow {
     original: String,
     mutated: String,
     expected_delta: ExpectedDelta,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    governs: Vec<Governed>,
     text: String,
 }
 
@@ -137,6 +161,7 @@ struct Edit {
     original: String,
     mutated: String,
     delta: ExpectedDelta,
+    governs: Vec<Governed>,
 }
 
 /// `"[12] body"` lines as `(12, offset of body, body)`. Labels are never edited.
@@ -193,7 +218,7 @@ const UNIT_SWAPS: [(&str, &str); 14] = [
     ("kg", "g"),
 ];
 
-const DIRECTIONS: [(&str, &str); 14] = [
+pub(crate) const DIRECTIONS: [(&str, &str); 14] = [
     ("increases", "decreases"),
     ("increased", "decreased"),
     ("increase", "decrease"),
@@ -248,6 +273,7 @@ fn number_edits(text: &str, n: usize, base: usize, body: &str, out: &mut Vec<Edi
                     original: m.raw.clone(),
                     mutated,
                     delta,
+                    governs: Vec::new(),
                 });
             }
         };
@@ -314,6 +340,7 @@ fn word_edits(text: &str, n: usize, base: usize, body: &str, out: &mut Vec<Edit>
                         from: year.to_owned(),
                         to: mutated,
                     },
+                    governs: Vec::new(),
                 });
             }
         }
@@ -338,6 +365,7 @@ fn word_edits(text: &str, n: usize, base: usize, body: &str, out: &mut Vec<Edit>
                     from: a.to_owned(),
                     to: b.to_owned(),
                 },
+                governs: Vec::new(),
             });
         }
     }
@@ -363,6 +391,7 @@ fn word_edits(text: &str, n: usize, base: usize, body: &str, out: &mut Vec<Edit>
             delta: ExpectedDelta::Dropped {
                 phrase: object.to_owned(),
             },
+            governs: Vec::new(),
         });
     }
     if let Some(i) = body.find(' ') {
@@ -373,7 +402,130 @@ fn word_edits(text: &str, n: usize, base: usize, body: &str, out: &mut Vec<Edit>
             original: " ".into(),
             mutated: "  ".into(),
             delta: ExpectedDelta::Nothing,
+            governs: Vec::new(),
         });
+    }
+}
+
+/// `FY2025` and `CY2025` as the text writes them, with the calendar swapped.
+fn calendar_edits(text: &str, n: usize, base: usize, body: &str, out: &mut Vec<Edit>) {
+    let named: Vec<Period> = period::date_tokens(text)
+        .into_iter()
+        .map(|t| t.period)
+        .collect();
+    for t in period::date_tokens(body) {
+        let written = &body[t.span.clone()];
+        let year = t.period.year();
+        let found = ["FY", "CY"].into_iter().find_map(|tag| {
+            let i = written.find(tag)?;
+            let digits = written[i + 2..].trim_start().bytes();
+            let len = digits.take_while(u8::is_ascii_digit).count();
+            let space = written.len() - i - 2 - written[i + 2..].trim_start().len();
+            matches!(len, 2 | 4).then(|| (i, &written[i..i + 2 + space + len]))
+        });
+        let Some((i, original)) = found else { continue };
+        let (tag, digits) = original.split_at(2);
+        let mutated = format!("{}{digits}", if tag == "FY" { "CY" } else { "FY" });
+        // A bare 2025 is calendar 2025, so any other mention of the year hides the answer.
+        let once = named.iter().filter(|p| p.touches_year(year)).count() == 1;
+        if once && decidable(text, original, &mutated) {
+            out.push(Edit {
+                op: TwinOp::FyCySwap,
+                sentence: n,
+                at: base + t.span.start + i,
+                original: original.to_owned(),
+                mutated: mutated.clone(),
+                delta: ExpectedDelta::Period {
+                    from: original.to_owned(),
+                    to: mutated,
+                },
+                governs: Vec::new(),
+            });
+        }
+    }
+}
+
+fn is_heading(body: &str) -> bool {
+    body.starts_with('#') || body.trim_end().ends_with([':', '：'])
+}
+
+fn cells(body: &str) -> Vec<&str> {
+    body.trim().trim_matches('|').split('|').collect()
+}
+
+/// Years that stand once in the text, in a section heading or a column header, and only there.
+/// The numbers they date are in other sentences, so nothing but the period of those may change.
+fn header_edits(text: &str, lines: &[(usize, usize, &str)], out: &mut Vec<Edit>) {
+    for (k, &(n, base, body)) in lines.iter().enumerate() {
+        let below = &lines[k + 1..];
+        // Header parts with the place of each in the line, and what each one dates.
+        let mut parts: Vec<(&str, Vec<Governed>)> = Vec::new();
+        if body.contains('|') {
+            let head = cells(body);
+            let rows: Vec<(usize, Vec<&str>)> = below
+                .iter()
+                .take_while(|(_, _, b)| b.contains('|'))
+                .map(|(row, _, b)| (*row, cells(b)))
+                .take_while(|(_, c)| c.len() == head.len())
+                .collect();
+            for (column, cell) in head.iter().enumerate() {
+                let governs = rows
+                    .iter()
+                    .map(|(row, c)| (*row, c[column].trim()))
+                    .take_while(|(_, c)| !period::mentions_date(c))
+                    .filter(|(_, c)| c.contains(|c: char| c.is_ascii_digit()))
+                    .map(|(sentence, c)| Governed {
+                        sentence,
+                        cell: Some(c.to_owned()),
+                    })
+                    .collect();
+                parts.push((cell, governs));
+            }
+        } else if is_heading(body) && n > 1 && (!body.starts_with('#') || body.starts_with("##")) {
+            // A document title dates the document, not its numbers.
+            let governs = below
+                .iter()
+                .take_while(|(_, _, b)| !is_heading(b) && !period::mentions_date(b))
+                .map(|(sentence, _, _)| Governed {
+                    sentence: *sentence,
+                    cell: None,
+                })
+                .collect();
+            parts.push((body, governs));
+        }
+        for (part, governs) in parts {
+            let dates = period::date_tokens(part);
+            let ([date], false) = (&dates[..], governs.is_empty()) else {
+                continue;
+            };
+            let year = date.period.year();
+            let original = format!("{year:04}");
+            let start = part.as_ptr() as usize - body.as_ptr() as usize + date.span.start;
+            let Some(i) = body[start..start + date.span.len()].find(&original) else {
+                continue;
+            };
+            // Neighbouring columns often hold the year before.
+            let mutated = [year - 1, year + 1]
+                .into_iter()
+                .map(|y| format!("{y:04}"))
+                .find(|m| !text.contains(m.as_str()));
+            if let Some(mutated) = mutated
+                && decidable(text, &original, &mutated)
+            {
+                out.push(Edit {
+                    op: TwinOp::HeaderPeriodShift,
+                    sentence: n,
+                    at: base + start + i,
+                    original: original.clone(),
+                    mutated: mutated.clone(),
+                    delta: ExpectedDelta::Period {
+                        from: original,
+                        to: mutated,
+                    },
+                    governs,
+                });
+            }
+        }
     }
 }
 
@@ -381,10 +533,13 @@ fn word_edits(text: &str, n: usize, base: usize, body: &str, out: &mut Vec<Edit>
 /// Operators take turns so that a small sample still covers several kinds of change.
 pub fn generate_twins(doc_id: &str, numbered_text: &str, max_twins: usize) -> Vec<TwinWindow> {
     let mut edits = Vec::new();
-    for (n, base, body) in numbered_lines(numbered_text) {
+    let lines = numbered_lines(numbered_text);
+    for &(n, base, body) in &lines {
         number_edits(numbered_text, n, base, body, &mut edits);
         word_edits(numbered_text, n, base, body, &mut edits);
+        calendar_edits(numbered_text, n, base, body, &mut edits);
     }
+    header_edits(numbered_text, &lines, &mut edits);
     let mut by_op = BTreeMap::<TwinOp, Vec<Edit>>::new();
     for e in edits {
         by_op.entry(e.op).or_default().push(e);
@@ -429,6 +584,7 @@ fn plant(window_id: &str, text: &str, e: Edit) -> TwinWindow {
         original: e.original,
         mutated: e.mutated,
         expected_delta: e.delta,
+        governs: e.governs,
         text: altered,
     }
 }
@@ -609,7 +765,9 @@ fn recorded<'a>(claims: &[Claim<'a>], op: TwinOp, sentence: usize) -> Vec<&'a st
         .flat_map(|line| {
             let fields: Vec<&str> = line.split('|').collect();
             match (fields.first().copied(), op) {
-                (Some("M"), TwinOp::PeriodShift) => fields.get(4).copied().into_iter().collect(),
+                (Some("M"), TwinOp::PeriodShift | TwinOp::FyCySwap) => {
+                    fields.get(4).copied().into_iter().collect()
+                }
                 (Some("M"), TwinOp::CaveatDrop) => fields.into_iter().skip(6).collect(),
                 (Some("M"), _) => fields.get(5).copied().into_iter().collect::<Vec<_>>(),
                 (Some("Q"), _) => fields.get(2).copied().into_iter().collect(),
@@ -639,8 +797,51 @@ fn signs(claims: &[Claim<'_>], sentence: usize) -> Vec<bool> {
     out
 }
 
+/// Period operators are judged by the period a field names, so `2025` answers `CY2025`.
+fn judge_period(twin: &TwinWindow, before: &[Claim<'_>], after: &[Claim<'_>]) -> Outcome {
+    let named = |t: &str| period::date_tokens(t).first().map(|t| t.period);
+    let states = |claims: &[Claim<'_>], token: &str| {
+        let Some(want) = named(token) else {
+            return false;
+        };
+        if twin.op == TwinOp::FyCySwap {
+            return recorded(claims, twin.op, twin.sentence)
+                .iter()
+                .flat_map(|f| period::date_tokens(f))
+                .any(|t| t.period.cal() == want.cal() && t.period.touches_year(want.year()));
+        }
+        twin.governs.iter().any(|g| {
+            claims
+                .iter()
+                .filter(|c| (c.first..=c.last).contains(&g.sentence))
+                .flat_map(|c| &c.lines)
+                .map(|line| line.split('|').collect::<Vec<_>>())
+                .filter(|f| f.first() == Some(&"M"))
+                .filter(|f| match (&g.cell, f.get(5)) {
+                    (Some(cell), Some(lit)) => contains_bounded_literal(cell, lit.trim()),
+                    (cell, _) => cell.is_none(),
+                })
+                .filter_map(|f| f.get(4).copied())
+                .flat_map(period::date_tokens)
+                .any(|t| t.period.touches_year(want.year()))
+        })
+    };
+    if !states(before, &twin.original) {
+        Outcome::NotRecorded
+    } else if states(after, &twin.original) {
+        Outcome::RubberStamped
+    } else if states(after, &twin.mutated) {
+        Outcome::Reflected
+    } else {
+        Outcome::Lost
+    }
+}
+
 fn judge(twin: &TwinWindow, before: &str, after: &str) -> Outcome {
     let (before, after) = (claims(before), claims(after));
+    if TwinOp::PERIOD.contains(&twin.op) {
+        return judge_period(twin, &before, &after);
+    }
     if twin.op == TwinOp::SignFlip {
         let old = signs(&before, twin.sentence);
         if !old.is_empty() {
