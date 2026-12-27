@@ -22,7 +22,7 @@ pub(crate) enum Shape {
 
 /// Longest walk upwards for a table header or a section heading.
 const MAX_LINES_UP: usize = 400;
-/// A heading further away than this many non-blank lines grounds nothing.
+/// Each contiguous table counts as one block. Prose still pays one per non-blank line.
 const HEADING_REACH: usize = 4;
 
 // ───────────────────────── Lines and cells ─────────────────────────
@@ -113,6 +113,79 @@ fn cells(line: &str) -> (Ruling, Vec<Range<usize>>) {
 
 fn is_table_row(line: &str) -> bool {
     cells(line).1.len() >= 2
+}
+
+pub(crate) fn table_cells(line: &str) -> Option<Vec<&str>> {
+    let (ruling, fields) = cells(line);
+    if fields.len() < 2 || drawn(line) {
+        return None;
+    }
+    let parts: Vec<_> = fields.iter().map(|r| &line[r.clone()]).collect();
+    if ruling == Ruling::Gap
+        && (!parts.iter().all(|c| cell_like(c, 4))
+            || !parts
+                .iter()
+                .skip(1)
+                .any(|c| units::parse_measure(c).is_ok()))
+    {
+        return None;
+    }
+    Some(parts)
+}
+
+/// The only header cells a measurement may borrow text from are its own.
+pub(crate) fn context<'a>(text: &'a str, cited: &Evidence, lit: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let span = cited.span.start as usize..cited.span.end as usize;
+    let Some(body) = text.get(span.clone()) else {
+        return out;
+    };
+    let pos = bounded_positions(body, lit);
+    let [offset] = pos.as_slice() else {
+        return out;
+    };
+    let at = span.start + offset;
+    let row = line_at(text, at);
+    let line = &text[row.clone()];
+    let place = Place::of(line, at - row.start, lit);
+    let mut contiguous = true;
+    for (distance, r) in lines_above(text, row.start).enumerate() {
+        let above = &text[r.clone()];
+        if is_heading(text, &r) {
+            if distance < HEADING_REACH && !is_title(text, &r) {
+                out.push(above);
+            }
+            break;
+        }
+        contiguous &= !above.trim().is_empty();
+        if contiguous
+            && let Some(place) = &place
+            && let Some(cell) = place.header_cell(above)
+            && units::extract_measures_spanned(above).is_empty()
+            && cell_like(&above[cell.clone()], 4)
+        {
+            out.push(&above[cell]);
+            break;
+        }
+        if !contiguous && distance >= HEADING_REACH {
+            break;
+        }
+    }
+    out
+}
+
+pub(crate) fn currency<'a>(
+    text: &str,
+    cited: &Evidence,
+    lit: &str,
+    metric: &'a str,
+) -> Option<&'a str> {
+    let (_, code) = metric.trim_end().strip_suffix(')')?.rsplit_once('(')?;
+    if !matches!(code, "USD" | "EUR" | "GBP" | "JPY" | "CNY" | "KRW") {
+        return None;
+    }
+    let present = |s: &str| !bounded_positions(s, code).is_empty();
+    (present(&cited.quote) || context(text, cited, lit).into_iter().any(present)).then_some(code)
 }
 
 /// One number on its table row.
@@ -527,9 +600,14 @@ fn section(text: &str, quote: &Range<usize>, tabular: bool) -> Section {
         dated: vague || !between.is_empty(),
     };
     let mut passed = 0;
+    let mut previous_row = None;
     for line in lines_above(text, own.start) {
         let body = &text[line.clone()];
-        if body.trim().is_empty() || drawn(body) {
+        if body.trim().is_empty() {
+            previous_row = None;
+            continue;
+        }
+        if drawn(body) {
             continue;
         }
         let (found, other) = dates_in(text, line.clone());
@@ -546,13 +624,90 @@ fn section(text: &str, quote: &Range<usize>, tabular: bool) -> Section {
             }
             break;
         }
-        passed += 1;
+        let row = table_cells(body).map(|c| (cells(body).0, c.len()));
+        if row.is_none() || previous_row != row {
+            passed += 1;
+        }
+        previous_row = row;
         if passed < HEADING_REACH {
             between.extend(found);
             vague |= other;
         }
     }
     out
+}
+
+/// Locate exactly one reporting field in the preamble. Title dates, issue dates,
+/// competing fields, relative labels and an intervening date all veto borrowing.
+pub(crate) fn reporting_field(text: &str) -> Option<(Range<usize>, Period)> {
+    let mut field = None;
+    let mut offset = 0;
+    let mut title = true;
+    for line in text.split_inclusive('\n').take(16) {
+        let start = offset;
+        offset += line.len();
+        let body = line.trim();
+        if body.is_empty() || drawn(body) {
+            continue;
+        }
+        let Some((key, value)) = body.split_once([':', '：']) else {
+            if title
+                && !body.ends_with(['.', '!', '?'])
+                && !is_table_row(body)
+                && body.split_whitespace().count() <= 12
+                && !period::mentions_date(body)
+            {
+                title = false;
+                continue;
+            }
+            break;
+        };
+        title = false;
+        if key.contains(['|', '.']) || key.split_whitespace().count() > 4 {
+            break;
+        }
+        let key = key.trim().to_ascii_lowercase();
+        let val = value.trim();
+        if matches!(
+            key.as_str(),
+            "period"
+                | "reporting period"
+                | "reporting year"
+                | "accounting period"
+                | "fiscal year"
+                | "delivery year"
+        ) {
+            let p = period::parse_stated(val)?;
+            if field.is_some()
+                || !p.rest.is_empty()
+                || p.period.cal() == Cal::Opaque
+                || key == "fiscal year" && p.period.cal() != Cal::Fiscal
+                || key == "delivery year" && p.period.cal() != Cal::Delivery
+            {
+                return None;
+            }
+            let at = start + line.find(val)?;
+            field = Some((at..at + val.len(), p.period));
+        } else if period::mentions_date(body) || relative_time(body) {
+            return None;
+        }
+    }
+    field
+}
+
+fn document_date(text: &str, span: &Range<usize>, tabular: bool) -> Option<Found> {
+    let (range, period) = reporting_field(text)?;
+    let between = text.get(range.end..span.start)?;
+    let tail = &text[paragraph(text, span, tabular)[1].clone()];
+    if !between.contains('\n')
+        || period::mentions_date(between)
+        || relative_time(between)
+        || period::mentions_date(tail)
+        || relative_time(tail)
+    {
+        return None;
+    }
+    Some((range, period))
 }
 
 // ───────────────────────── Resolution ─────────────────────────
@@ -656,6 +811,7 @@ pub(crate) fn locate(
     let Some(raw) = stated else {
         if !dated_quote
             && let Some((r, p)) = column.only()
+            && p.cal() != Cal::Opaque
             && !(shape == Shape::Flow && p.is_instant())
         {
             let (start, end) = at(&r);
@@ -676,9 +832,20 @@ pub(crate) fn locate(
         };
         return (None, via);
     };
-    let Some(parsed) = period::parse(raw) else {
+    let Some(parsed) = period::parse_stated(raw) else {
         return (None, PeriodVia::Unwritten);
     };
+    if matches!(parsed.period, Period::OpaqueLabel(_)) {
+        let via = if parsed.rest.is_empty()
+            && !bounded_positions(quote, raw).is_empty()
+            && period_grounded_in(quote, lit, raw)
+        {
+            PeriodVia::Quote
+        } else {
+            PeriodVia::Unwritten
+        };
+        return (Some(parsed), via);
+    }
     let settled = |seen: &BTreeSet<Period>| Parsed {
         period: as_printed(parsed.period, shape, seen),
         rest: parsed.rest.clone(),
@@ -697,7 +864,7 @@ pub(crate) fn locate(
             dates_for(quote, lit)
         });
         let refused = headed && !column.periods().contains(&p.period);
-        if !refused && period_grounded_in(quote, lit, &p.period.key()) {
+        if !refused && crate::extract::period_matches(quote, lit, raw, Some(p.period)) {
             return (Some(p), PeriodVia::Quote);
         }
     } else if column.dated() {
@@ -708,12 +875,19 @@ pub(crate) fn locate(
             let (start, end) = at(r);
             return (Some(p), PeriodVia::Column { start, end });
         }
-    } else if !relative_time(quote)
-        && let Some((r, p)) = section(text, &span, column.tabular).heading
-        && p == parsed.period
-    {
-        let (start, end) = at(&r);
-        return (Some(parsed), PeriodVia::Heading { start, end });
+    } else if !relative_time(quote) && !column.under_dates {
+        let near = section(text, &span, column.tabular);
+        if let Some((r, p)) = near.heading {
+            if p == parsed.period {
+                let (start, end) = at(&r);
+                return (Some(parsed), PeriodVia::Heading { start, end });
+            }
+        } else if let Some((r, p)) = document_date(text, &span, column.tabular)
+            && p == parsed.period
+        {
+            let (start, end) = at(&r);
+            return (Some(parsed), PeriodVia::DocHeader { start, end });
+        }
     }
     (Some(parsed), PeriodVia::Unwritten)
 }

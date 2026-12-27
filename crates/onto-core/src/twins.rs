@@ -57,6 +57,9 @@ pub enum TwinOp {
     /// The year of a section heading or a column header moves; the numbers below it stay.
     #[serde(rename = "header_period_shift")]
     HeaderPeriodShift,
+    /// Only the reporting period in the pre-body metadata changes.
+    #[serde(rename = "doc_header_shift")]
+    DocHeaderShift,
 }
 
 impl TwinOp {
@@ -70,7 +73,11 @@ impl TwinOp {
         Self::Placebo,
     ];
     /// Operators that need a labelled year, or a dated heading or column header.
-    pub const PERIOD: [Self; 2] = [Self::FyCySwap, Self::HeaderPeriodShift];
+    pub const PERIOD: [Self; 3] = [
+        Self::FyCySwap,
+        Self::HeaderPeriodShift,
+        Self::DocHeaderShift,
+    ];
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -529,6 +536,47 @@ fn header_edits(text: &str, lines: &[(usize, usize, &str)], out: &mut Vec<Edit>)
     }
 }
 
+fn document_edit(text: &str, lines: &[(usize, usize, &str)]) -> Option<Edit> {
+    let plain = lines.iter().map(|x| x.2).collect::<Vec<_>>().join("\n");
+    let (range, period) = crate::grounding::reporting_field(&plain)?;
+    let line = plain[..range.start].bytes().filter(|&b| b == b'\n').count();
+    let col = plain[..range.start].rsplit('\n').next()?.len();
+    let (sentence, base, _) = *lines.get(line)?;
+    let original = plain[range].to_owned();
+    let year = period.year();
+    let mutated = [year - 1, year + 1].into_iter().find_map(|y| {
+        let mut changed = original.replacen(&format!("{year:04}"), &format!("{y:04}"), 1);
+        if let Period::SplitYear { end_year, .. } = period {
+            let before = changed.strip_suffix(&format!("{:02}", end_year % 100))?;
+            changed = format!("{before}{:02}", (y + 1) % 100);
+        }
+        let shifted = period::parse_stated(&changed)?.period;
+        (shifted != period && shifted.cal() == period.cal() && decidable(text, &original, &changed))
+            .then_some(changed)
+    })?;
+    let governs: Vec<_> = lines[line + 1..]
+        .iter()
+        .take_while(|(_, _, body)| !period::mentions_date(body))
+        .filter(|(_, _, body)| body.contains(|c: char| c.is_ascii_digit()))
+        .map(|(sentence, _, _)| Governed {
+            sentence: *sentence,
+            cell: None,
+        })
+        .collect();
+    (!governs.is_empty()).then(|| Edit {
+        op: TwinOp::DocHeaderShift,
+        sentence,
+        at: base + col,
+        delta: ExpectedDelta::Period {
+            from: original.clone(),
+            to: mutated.clone(),
+        },
+        original,
+        mutated,
+        governs,
+    })
+}
+
 /// Deterministic twins of one numbered passage, at most `max_twins`, each with exactly one edit.
 /// Operators take turns so that a small sample still covers several kinds of change.
 pub fn generate_twins(doc_id: &str, numbered_text: &str, max_twins: usize) -> Vec<TwinWindow> {
@@ -540,6 +588,7 @@ pub fn generate_twins(doc_id: &str, numbered_text: &str, max_twins: usize) -> Ve
         calendar_edits(numbered_text, n, base, body, &mut edits);
     }
     header_edits(numbered_text, &lines, &mut edits);
+    edits.extend(document_edit(numbered_text, &lines));
     let mut by_op = BTreeMap::<TwinOp, Vec<Edit>>::new();
     for e in edits {
         by_op.entry(e.op).or_default().push(e);
@@ -799,7 +848,7 @@ fn signs(claims: &[Claim<'_>], sentence: usize) -> Vec<bool> {
 
 /// Period operators are judged by the period a field names, so `2025` answers `CY2025`.
 fn judge_period(twin: &TwinWindow, before: &[Claim<'_>], after: &[Claim<'_>]) -> Outcome {
-    let named = |t: &str| period::date_tokens(t).first().map(|t| t.period);
+    let named = |t: &str| period::parse_stated(t).map(|p| p.period);
     let states = |claims: &[Claim<'_>], token: &str| {
         let Some(want) = named(token) else {
             return false;
@@ -822,8 +871,15 @@ fn judge_period(twin: &TwinWindow, before: &[Claim<'_>], after: &[Claim<'_>]) ->
                     (cell, _) => cell.is_none(),
                 })
                 .filter_map(|f| f.get(4).copied())
-                .flat_map(period::date_tokens)
-                .any(|t| t.period.touches_year(want.year()))
+                .any(|field| {
+                    if twin.op == TwinOp::DocHeaderShift {
+                        named(field) == Some(want)
+                    } else {
+                        period::date_tokens(field)
+                            .iter()
+                            .any(|t| t.period.touches_year(want.year()))
+                    }
+                })
         })
     };
     if !states(before, &twin.original) {

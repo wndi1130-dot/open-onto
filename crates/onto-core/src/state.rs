@@ -19,6 +19,11 @@ pub fn apply(state: &mut State, batch: &Batch) -> Result<(), ApplyError> {
     }
     for ev in &batch.events {
         check_event(ev)?;
+        if batch.v < 5 && ev.requires_v5_encoding() {
+            return Err(ApplyError::Invalid(
+                "new record needs ledger version 5".into(),
+            ));
+        }
     }
     // Checked in full before the first event lands, so a bad block changes nothing.
     let observed = crate::observe::bind(state, batch)?;
@@ -29,10 +34,12 @@ pub fn apply(state: &mut State, batch: &Batch) -> Result<(), ApplyError> {
     // Context-sensitive records are validated against a trial state so a
     // later invalid resolution cannot leave a partially applied batch.
     if batch.events.len() > 1
-        && batch
-            .events
-            .iter()
-            .any(|e| matches!(e, Event::Expect(_) | Event::Resolve(_) | Event::Episode(_)))
+        && batch.events.iter().any(|e| {
+            matches!(
+                e,
+                Event::Expect(_) | Event::Resolve(_) | Event::Episode(_) | Event::Law(_)
+            )
+        })
     {
         let mut trial = state.clone();
         for ev in facts {
@@ -45,6 +52,35 @@ pub fn apply(state: &mut State, batch: &Batch) -> Result<(), ApplyError> {
         }
     }
     state.observations.extend(observed);
+    let account = batch.events.iter().find_map(|e| match e {
+        Event::Observations(b) => b.ingest,
+        _ => None,
+    });
+    if let Some(stats) = account {
+        let sources = batch
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Statement(st) => Some(st.evidence.iter().map(|ev| ev.source.clone())),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        state.ingest.push((sources, stats));
+    } else {
+        for e in &batch.events {
+            if let Event::LlmRun(run) = e
+                && run.kind == RunKind::Extract
+                && let Some(raw) = run.detail.get("ingest")
+                && let Ok(stats) = serde_json::from_str::<IngestStats>(raw)
+                && stats.balanced()
+            {
+                state
+                    .ingest
+                    .push((run.source.iter().cloned().collect(), stats));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -170,6 +206,7 @@ pub fn check_event(ev: &Event) -> Result<(), ApplyError> {
             }
             Ok(())
         }
+        Event::Law(l) if !l.valid() => invalid("invalid printed equation"),
         Event::Measurement(m) => {
             if m.id.0.trim().is_empty()
                 || m.metric.trim().is_empty()
@@ -218,6 +255,9 @@ pub(crate) fn apply_event(
         }
         Event::Statement(st) => {
             let id = st.id.clone();
+            if let Some(laws) = state.laws.get_mut(&id) {
+                laws.retain(|law| law.licensed_by(st));
+            }
             for e in &st.evidence {
                 state
                     .evidence_recorded_at
@@ -473,6 +513,21 @@ pub(crate) fn apply_event(
         }
         Event::Measurement(m) => {
             state.measurements.insert(m.id.clone(), m.clone());
+        }
+        Event::Law(law) => {
+            if !state
+                .statements
+                .get(&law.statement)
+                .is_some_and(|st| law.licensed_by(st))
+            {
+                return Err(ApplyError::Invalid(
+                    "equation labels not in the cited statement".into(),
+                ));
+            }
+            let laws = state.laws.entry(law.statement.clone()).or_default();
+            if !laws.contains(law) {
+                laws.push(law.clone());
+            }
         }
         Event::Frame(f) => {
             state.frames.insert(f.statement.clone(), f.clone());
@@ -1020,6 +1075,19 @@ pub fn admit(
                 return Admission::Queue(QueueReason::AgentProposed, Event::HyperLink(h));
             }
             Admission::Accept(Event::HyperLink(h))
+        }
+        Event::Law(law) => {
+            if !state
+                .statements
+                .get(&law.statement)
+                .is_some_and(|st| law.licensed_by(st))
+            {
+                return Admission::Reject(RejectCode::NotEvidence);
+            }
+            if matches!(actor, Actor::Agent { .. } | Actor::Engine) {
+                return Admission::Queue(QueueReason::AgentProposed, Event::Law(law));
+            }
+            Admission::Accept(Event::Law(law))
         }
         Event::Measurement(m) => {
             if !state.statements.contains_key(&m.statement)

@@ -12,6 +12,7 @@ pub const MAX_PARTS: usize = 64;
 /// The statement an extracted fact belongs to. A link attribute belongs to its link's statement.
 fn owner<'a>(ev: &'a Event, links: &BTreeMap<&LinkId, &'a StatementId>) -> Option<&'a StatementId> {
     match ev {
+        Event::Law(l) => Some(&l.statement),
         Event::Measurement(m) => Some(&m.statement),
         Event::HyperLink(h) => Some(&h.statement),
         Event::Frame(f) => Some(&f.statement),
@@ -40,6 +41,9 @@ fn cited(st: &Statement) -> Option<&Evidence> {
 
 /// Shape rules that need no batch.
 pub(crate) fn check_shape(b: &ObservationBlock) -> Result<(), &'static str> {
+    if b.ingest.is_some_and(|stats| !stats.balanced()) {
+        return Err("unbalanced measurement ingest account");
+    }
     if b.observer_id.trim().is_empty() || b.model_family.trim().is_empty() {
         return Err("observation block needs an observer and a model family");
     }
@@ -94,6 +98,7 @@ pub fn assemble(
             ));
     }
     let block = ObservationBlock {
+        ingest: None,
         observer_id: model.to_owned(),
         model_family: model_family(model),
         spans: spans
@@ -154,6 +159,16 @@ pub(crate) fn bind(
         return Err(invalid("observer is not the model that wrote the batch"));
     }
     check_shape(block).map_err(invalid)?;
+    if block.ingest.is_some_and(|stats| {
+        stats.stored_m
+            != batch
+                .events
+                .iter()
+                .filter(|e| matches!(e, Event::Measurement(_)))
+                .count()
+    }) {
+        return Err(invalid("stored measurement count differs from the batch"));
+    }
     let links = links(&batch.events);
     let event = |i: u32| {
         batch

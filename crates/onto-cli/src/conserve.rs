@@ -1,11 +1,14 @@
-//! `conserve`, `twins`, `pack` and `discharge`. None of them writes to the ledger, and `twins`
+//! Conservation commands and the vantage view never write to the ledger. Twins
 //! and `discharge` do not even open one.
 use super::*;
 use onto_core::{
+    align,
     conservation::{self, ConservationReport, Coverage},
-    extract, pack, scale,
+    expect, extract, frontier, pack, scale,
     store::sha256_hex,
     twins::{OriginalReply, OriginalWindow, TwinManifest, TwinReply, evaluate_twins},
+    vantage::{self, VantageRequest},
+    worlds::Threshold,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -20,8 +23,16 @@ pub fn source_texts(
     s: &State,
     scope: Option<&InquiryId>,
 ) -> Result<BTreeMap<SourceId, String>, String> {
-    let mut out = BTreeMap::new();
-    for id in conservation::census_sources(s, scope).into_keys() {
+    let mut out = BTreeMap::<SourceId, String>::new();
+    for (id, document) in conservation::census_sources(s, scope) {
+        // Mirrors use the same content-addressed file. The first source
+        // has already verified those exact bytes for this snapshot.
+        if id.as_str() != document
+            && let Some(body) = out.get(&SourceId(document))
+        {
+            out.insert(id, body.clone());
+            continue;
+        }
         let Some(src) = s.sources.get(&id) else {
             continue;
         };
@@ -112,14 +123,26 @@ fn alarms(r: &ConservationReport) -> Vec<String> {
         .gauge
         .conflicts
         .iter()
+        .filter(|c| c.assumption_cost == 0)
         .map(|c| format!("! conflict: {}", c.arithmetic));
-    let findings = r.holes.findings.iter().map(|f| {
-        format!(
-            "! {:?}: {} — {} Ask: {}",
-            f.code, f.arithmetic, f.meaning, f.probe
-        )
-    });
-    conflicts.chain(findings).collect()
+    let balances = r
+        .balances
+        .findings
+        .iter()
+        .filter(|f| f.assumption_cost == 0)
+        .map(|f| format!("! {}. {}", f.title, f.arithmetic));
+    let findings = r
+        .holes
+        .findings
+        .iter()
+        .filter(|f| f.code != conservation::NecessityCode::DirectionReversal)
+        .map(|f| {
+            format!(
+                "! {:?}: {} — {} Ask: {}",
+                f.code, f.arithmetic, f.meaning, f.probe
+            )
+        });
+    conflicts.chain(balances).chain(findings).collect()
 }
 
 /// Only what a writer has to deal with. Totals of silent fields in a prompt make drafts longer,
@@ -208,12 +231,15 @@ fn packet(
     query: &str,
     inquiry: Option<&str>,
     budget: usize,
+    expand: bool,
+    complement: Option<&Path>,
 ) -> Result<pack::Packet, String> {
     let s = store.load_state().map_err(|e| e.to_string())?;
     let scope = known_scope(&s, inquiry)?;
     let hits = store
         .search_ranked(query, MAX_PASSAGES, false, true)
         .map_err(|e| e.to_string())?;
+    let mut retrieved_sources = std::collections::BTreeSet::new();
     let ranked: Vec<(String, String, String)> = hits
         .into_iter()
         .filter_map(|h| {
@@ -223,7 +249,12 @@ fn packet(
                 return (scope.is_none()
                     && h.kind == "sentence"
                     && h.origin.is_some_and(|o| o.can_be_evidence()))
-                .then_some((h.kind, h.id, h.snippet));
+                .then(|| {
+                    if let Some(source) = h.source_id {
+                        retrieved_sources.insert(source);
+                    }
+                    (h.kind, h.id, h.snippet)
+                });
             }
             let id = StatementId(h.id);
             let member = scope.as_ref().is_none_or(|q| {
@@ -235,19 +266,42 @@ fn packet(
             (member && !state::inactive(&s, &id)).then_some((h.kind, id.0, text))
         })
         .collect();
-    let bundles = pack::vault_bundles(&s, scope.as_ref())?;
-    Ok(pack::compile_packet(query, ranked, &bundles, budget))
+    let texts = source_texts(store, &s, scope.as_ref())?;
+    let draft = complement.map(read).transpose()?;
+    frontier::compile_packet(
+        &s,
+        scope.as_ref(),
+        &texts,
+        frontier::Request {
+            query,
+            ranked: &ranked,
+            retrieved_sources: &retrieved_sources,
+            budget,
+            complement: draft.as_deref(),
+        },
+        expand,
+    )
+}
+
+// The large reports already implement Serialize. Materializing a second
+// JSON object tree copies every string and sorts every record's keys.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum Payload {
+    Json(Value),
+    Conservation(Box<ConservationReport>),
+    Vantage(Box<vantage::VantageReport>),
 }
 
 struct Output {
-    value: Value,
+    value: Payload,
     human: String,
     code: i32,
 }
 
 fn output(value: impl serde::Serialize, human: String) -> Result<Output, String> {
     Ok(Output {
-        value: serde_json::to_value(value).map_err(|e| e.to_string())?,
+        value: Payload::Json(serde_json::to_value(value).map_err(|e| e.to_string())?),
         human,
         code: EXIT_OK,
     })
@@ -259,6 +313,123 @@ fn pretty(v: &impl serde::Serialize) -> Result<String, String> {
 
 fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
     match cmd {
+        Cmd::Align {
+            inquiry,
+            audit_keys,
+            apply,
+            alpha,
+            ..
+        } => {
+            if !(0.0..=1.0).contains(&alpha) {
+                return Err("alpha must be between zero and one".into());
+            }
+            let store = Store::open_existing(dir).map_err(|e| e.to_string())?;
+            let s = store.load_state().map_err(|e| e.to_string())?;
+            let scope = known_scope(&s, inquiry.as_deref())?;
+            let texts = source_texts(&store, &s, scope.as_ref())?;
+            if let Some(path) = apply {
+                #[derive(Deserialize)]
+                #[serde(untagged, deny_unknown_fields)]
+                enum Replies {
+                    List(Vec<align::BridgeResponse>),
+                    Wrapped {
+                        responses: Vec<align::BridgeResponse>,
+                    },
+                }
+                let replies: Replies =
+                    serde_json::from_str(read(&path)?.trim_start_matches('\u{feff}'))
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                let (Replies::List(responses) | Replies::Wrapped { responses }) = replies;
+                let result = align::apply_responses(&s, scope.as_ref(), &texts, &responses, alpha)?;
+                commands::timings(&store);
+                let human = pretty(&result)?;
+                output(result, human)
+            } else {
+                let prompts = align::propose(&s, scope.as_ref(), &texts)?;
+                commands::timings(&store);
+                // Keep audit labels outside the blind inputs, even in JSON.
+                let questions: Vec<_> = prompts
+                    .iter()
+                    .map(|p| {
+                        json!({
+                            "input":p.blind_input(),"masked_input_sha256":p.masked_input_sha256,
+                        })
+                    })
+                    .collect();
+                // M2: Default blind manifest emits ONLY blind tasks (never decoy_ids).
+                // Separate audit keys require explicit `--audit-keys`.
+                let manifest = if audit_keys {
+                    let keys: BTreeMap<_, _> =
+                        prompts.iter().map(|p| (&p.task_id, &p.decoy_ids)).collect();
+                    json!({"tasks": questions, "decoy_ids": keys})
+                } else {
+                    json!({"tasks": questions})
+                };
+                let human = pretty(&manifest)?;
+                output(manifest, human)
+            }
+        }
+        Cmd::Expect {
+            spec: None,
+            inquiry,
+            thresholds,
+            ..
+        } => {
+            let thresholds = thresholds
+                .iter()
+                .map(|t| Threshold::parse(t))
+                .collect::<Result<Vec<_>, _>>()?;
+            let store = Store::open_existing(dir).map_err(|e| e.to_string())?;
+            let s = store.load_state().map_err(|e| e.to_string())?;
+            let scope = known_scope(&s, inquiry.as_deref())?;
+            let texts = source_texts(&store, &s, scope.as_ref())?;
+            let report = expect::compute(&s, scope.as_ref(), &texts, &thresholds)?;
+            commands::timings(&store);
+            let mut lines: Vec<_> = report
+                .ledger
+                .iter()
+                .map(|e| format!("{:?} — {}. {}", e.outcome, e.about, e.detail))
+                .collect();
+            for e in &report.structural_silences {
+                if let Some(r) = &e.receipt {
+                    lines.push(format!(
+                        "Searched {} sources for {}. Raw match {}.",
+                        r.searched_sources,
+                        r.query_terms.join(" / "),
+                        r.found_in_raw_text
+                    ));
+                }
+            }
+            for shift in &report.provenance_shifts {
+                lines.push(format!(
+                    "{} / {} — {} ({}) → {} ({})",
+                    shift.entity,
+                    shift.metric,
+                    shift.from_note,
+                    shift.from_period,
+                    shift.to_note,
+                    shift.to_period
+                ));
+            }
+            for skew in &report.speaker_skew {
+                lines.push(format!(
+                    "{} — {} higher, {} lower. Skew flag {}.",
+                    skew.speaker, skew.higher_count, skew.lower_count, skew.statistically_skewed
+                ));
+            }
+            for target in report
+                .ranked_targets
+                .iter()
+                .filter(|t| t.decision_relevant)
+                .take(5)
+            {
+                lines.push(format!(
+                    "{} ({} laws)",
+                    target.prompt_hint, target.laws_unlocked
+                ));
+            }
+            output(report, lines.join("\n"))
+        }
         Cmd::Twins {
             action: TwinsAction::Generate { path, max },
         } => {
@@ -282,7 +453,7 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
             let packet: pack::Packet =
                 serde_json::from_str(read(&pack)?.trim_start_matches('\u{feff}'))
                     .map_err(|e| format!("{}: {e}", pack.display()))?;
-            let r = pack::check_discharge(&read(&draft)?, &packet.bundles.chosen)?;
+            let r = pack::check_discharge(&read(&draft)?, &packet)?;
             let mut human = format!(
                 "{}: {} compiled = {} discharged + {} undischarged",
                 r.status.as_str(),
@@ -318,23 +489,105 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
             let r = report(&store, &s, scope.as_ref())?;
             commands::timings(&store);
             if short {
-                let value = json!({
-                    "conflicts": r.gauge.conflicts,
-                    "findings": r.holes.findings,
+                let balances: Vec<_> = r
+                    .balances
+                    .findings
+                    .iter()
+                    .filter(|f| f.assumption_cost == 0)
+                    .collect();
+                let mut value = json!({
+                    "conflicts": r.gauge.conflicts.iter().filter(|c|c.assumption_cost==0).collect::<Vec<_>>(),
+                    "findings": r.holes.findings.iter().filter(|f|f.code!=conservation::NecessityCode::DirectionReversal).collect::<Vec<_>>(),
                     "status": {"gauge": r.gauge.status, "holes": r.holes.status},
                 });
+                if !balances.is_empty()
+                    && let Some(map) = value.as_object_mut()
+                {
+                    map.insert("balances".into(), json!(balances));
+                }
                 return output(value, brief(&r));
             }
             let human = summary(&r);
-            output(r, human)
+            Ok(Output {
+                value: Payload::Conservation(Box::new(r)),
+                human,
+                code: EXIT_OK,
+            })
+        }
+        Cmd::Vantage {
+            query,
+            inquiry,
+            thresholds,
+            complement,
+            budget,
+        } => {
+            let thresholds = thresholds
+                .iter()
+                .map(|t| Threshold::parse(t))
+                .collect::<Result<Vec<_>, _>>()?;
+            let draft = complement.as_deref().map(read).transpose()?;
+            let store = Store::open_existing(dir).map_err(|e| e.to_string())?;
+            let s = store.load_state().map_err(|e| e.to_string())?;
+            let scope = known_scope(&s, inquiry.as_deref())?;
+            let texts = source_texts(&store, &s, scope.as_ref())?;
+            let report = vantage::compute(
+                &s,
+                &texts,
+                VantageRequest {
+                    query: (!query.trim().is_empty()).then_some(query.as_str()),
+                    scope: scope.as_ref(),
+                    thresholds: &thresholds,
+                    complement: draft.as_deref(),
+                    budget_tokens: budget,
+                },
+            )?;
+            commands::timings(&store);
+            let human = report.markdown();
+            Ok(Output {
+                value: Payload::Vantage(Box::new(report)),
+                human,
+                code: EXIT_OK,
+            })
+        }
+        Cmd::Frontier {
+            query,
+            budget,
+            inquiry,
+            complement,
+        } => {
+            let store = Store::open_existing(dir).map_err(|e| e.to_string())?;
+            let p = packet(
+                &store,
+                &query,
+                inquiry.as_deref(),
+                budget,
+                true,
+                complement.as_deref(),
+            )?;
+            commands::timings(&store);
+            let human = frontier::markdown(&p.expansion);
+            output(
+                json!({"query":query,"budget":budget,"tokens_used":frontier::tokens(&p.expansion),
+                "cards":p.expansion}),
+                human,
+            )
         }
         Cmd::Pack {
             query,
             budget,
             inquiry,
+            expand,
+            complement,
         } => {
             let store = Store::open_existing(dir).map_err(|e| e.to_string())?;
-            let p = packet(&store, &query, inquiry.as_deref(), budget)?;
+            let p = packet(
+                &store,
+                &query,
+                inquiry.as_deref(),
+                budget,
+                expand,
+                complement.as_deref(),
+            )?;
             commands::timings(&store);
             let human = p.markdown();
             output(p, human)
@@ -344,10 +597,15 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
 }
 
 pub fn run(dir: &Path, json: bool, cmd: Cmd) -> i32 {
+    let vantage = matches!(cmd, Cmd::Vantage { .. });
     match execute(dir, cmd) {
         Ok(o) => {
             if !print_json(&o.value, json) {
-                println!("{}", o.human.trim_end());
+                if vantage {
+                    print!("{}", o.human);
+                } else {
+                    println!("{}", o.human.trim_end());
+                }
             }
             o.code
         }

@@ -402,7 +402,7 @@ impl Store {
         if batches.iter().flat_map(|b| &b.events).any(|e| {
             matches!(
                 e,
-                Event::Expect(_) | Event::Resolve(_) | Event::Observations(_)
+                Event::Expect(_) | Event::Resolve(_) | Event::Observations(_) | Event::Law(_)
             )
         }) {
             // Check against the ledger under its writer lock, including other
@@ -531,7 +531,16 @@ pub(crate) fn decode_batch(line: &[u8]) -> Result<Batch, StoreError> {
         Ok(b) if b.v <= LEDGER_VERSION => Ok(b),
         Ok(b) => Err(ApplyError::UnsupportedVersion(b.v).into()),
         Err(e) => match serde_json::from_slice::<Head>(line) {
-            Ok(h) if h.v > LEDGER_VERSION => Err(ApplyError::UnsupportedVersion(h.v).into()),
+            // A complete future tag, even without a newline, must never be salvaged as
+            // a torn tail. A v5 extension we cannot decode is an unsupported dialect.
+            Ok(h)
+                if h.v > LEDGER_VERSION
+                    || (h.v == LEDGER_VERSION
+                        && e.is_data()
+                        && e.to_string().contains("unknown variant")) =>
+            {
+                Err(ApplyError::UnsupportedVersion(h.v).into())
+            }
             _ => Err(e.into()),
         },
     }

@@ -14,7 +14,9 @@ use crate::{
     model::*,
     period::{self, Cal, Period},
     quantity::{self, Index, Slot, label, mid, overlap},
-    quotient, text,
+    quotient,
+    rat::{BoxQ, Rat, Stop},
+    text,
     units::{self, Dim, Interval, UnitError},
 };
 use serde::{Deserialize, Serialize};
@@ -122,10 +124,19 @@ fn split_clauses(text: &str, sentence: Range<usize>) -> Vec<Range<usize>> {
 
 /// Lowercase with single spaces, so a cue matches across line wraps and capitals.
 fn fold(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    let mut folded = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !folded.is_empty() {
+            folded.push(' ');
+        }
+        folded.push_str(word);
+    }
+    if folded.is_ascii() {
+        folded.make_ascii_lowercase();
+        folded
+    } else {
+        folded.to_lowercase()
+    }
 }
 
 /// `needle` occurs in `hay` without cutting an ASCII word or number in half. Hangul particles
@@ -483,7 +494,11 @@ pub struct DecoyStats {
 pub fn decoy_calibrate(anchors: &[CensusAnchor], witnesses: &[Witness]) -> Vec<DecoyStats> {
     let mut docs = BTreeMap::<&str, Vec<usize>>::new();
     let mut sentences = BTreeMap::<(&str, usize), Vec<usize>>::new();
+    // All three tests use the same threshold, so neither Remote nor
+    // Absent needs a full-document search. Fold a clause once per anchor.
+    let mut local = Vec::with_capacity(anchors.len());
     for (i, a) in anchors.iter().enumerate() {
+        local.push((fold(&a.raw), fold(a.clause_text())));
         docs.entry(&a.doc_id).or_default().push(i);
         sentences
             .entry((&a.doc_id, a.sentence_id))
@@ -514,17 +529,22 @@ pub fn decoy_calibrate(anchors: &[CensusAnchor], witnesses: &[Witness]) -> Vec<D
             estimated_false_share: None,
         });
         row.proposed += 1;
-        row.accepted += usize::from(grade(a, &w.cue) >= WitnessGrade::Local);
+        let cue = fold(&w.cue);
+        let accepts = |i: usize| {
+            let (raw, clause) = &local[i];
+            usize::from(!raw.contains(&cue) && bounded(clause, &cue))
+        };
+        row.accepted += accepts(w.anchor);
         let doc = docs.get(a.doc_id.as_str());
         let half = doc.map_or(0, |d| d.len() / 2);
         if let Some(j) = shifted(doc, w.anchor, half) {
             row.tried_doc += 1;
-            row.passed_doc += usize::from(grade(&anchors[j], &w.cue) >= WitnessGrade::Local);
+            row.passed_doc += accepts(j);
         }
         let sentence = sentences.get(&(a.doc_id.as_str(), a.sentence_id));
         if let Some(j) = shifted(sentence, w.anchor, 1) {
             row.tried_sent += 1;
-            row.passed_sent += usize::from(grade(&anchors[j], &w.cue) >= WitnessGrade::Local);
+            row.passed_sent += accepts(j);
         }
     }
     out.into_values()
@@ -832,9 +852,9 @@ pub fn gauge_conflict(n: usize, edges: &[GaugeEdge]) -> Result<Option<Vec<usize>
     Err("gauge constraints did not settle".into())
 }
 
-fn predecessor_cycle(
+fn predecessor_cycle<W>(
     pred: &[Option<usize>],
-    arcs: &[(usize, usize, f64, usize)],
+    arcs: &[(usize, usize, W, usize)],
 ) -> Option<Vec<usize>> {
     let mut mark = vec![0usize; pred.len()];
     for start in 0..pred.len() {
@@ -979,6 +999,10 @@ impl Dimensions {
 }
 
 struct EdgeFact {
+    denominator_premise: Option<String>,
+    exact: Option<BoxQ>,
+    coarse: Option<BoxQ>,
+    doc_header: bool,
     kind: RelationKind,
     statement: StatementId,
     measurement: MeasurementId,
@@ -988,7 +1012,16 @@ struct EdgeFact {
 }
 
 /// Entity, metric, period, basis, deductions and lane (see [`lanes`]).
-type AmountKey = (EntityId, String, String, String, BTreeSet<String>, String);
+type AmountKey = (
+    EntityId,
+    String,
+    String,
+    String,
+    BTreeSet<String>,
+    String,
+    String,
+    String,
+);
 
 impl RelationGraph {
     fn vertex(&mut self, s: &State, slot: Slot) -> usize {
@@ -1010,8 +1043,8 @@ impl RelationGraph {
         self.edges.push(GaugeEdge {
             from,
             to,
-            lo: fact.value.lo.ln(),
-            hi: fact.value.hi.ln(),
+            lo: fact.value.lo,
+            hi: fact.value.hi,
             statement: self.facts.len(),
         });
         self.facts.push(fact);
@@ -1049,7 +1082,7 @@ impl RelationGraph {
         }
         for (slot, _) in ratios {
             for (lane, stated) in lanes(s, index, slot) {
-                g.relate(s, slot, &lane, stated, &mut amounts);
+                g.relate(s, index, slot, &lane, stated, &mut amounts);
             }
         }
         g
@@ -1059,6 +1092,7 @@ impl RelationGraph {
     fn relate(
         &mut self,
         s: &State,
+        index: &Index<'_>,
         slot: &Slot,
         lane: &str,
         stated: Vec<Stated>,
@@ -1091,7 +1125,14 @@ impl RelationGraph {
         let ratio = base == Base::Amount;
         let mut ends = Vec::new();
         for (end, denominator) in [(from, true), (to, false)] {
-            let found = amounts.bind(&self.slots, &end, lane, ratio, ratio && denominator);
+            let mut found = amounts.bind(&self.slots, &end, lane, ratio, ratio && denominator);
+            if ratio
+                && !denominator
+                && matches!(found, Bound::Nothing)
+                && let [from] = ends.as_slice()
+            {
+                found = amounts.numerator(s, &self.slots, *from, slot, lane, &stated);
+            }
             let v = match found {
                 Bound::To(v) => v,
                 Bound::Ambiguous => {
@@ -1114,8 +1155,35 @@ impl RelationGraph {
             self.skipped_dimension += stated.len();
             return;
         }
+        // Undated ratios cannot leave their document. A named denominator
+        // can be printed on its unique amount line rather than repeated on
+        // the following ratio line. Never substitute a free-text name hit
+        // in another document, an implied leg or an ambiguous amount.
+        let printed_amount = !lane.is_empty()
+            && ratio
+            && self.slots[from]
+                .as_ref()
+                .filter(|k| matches!(k.kind, "stock" | "flow") && k.metric == slot.per)
+                .and_then(|k| index.slots.get(k))
+                .is_some_and(|rows| {
+                    let mut local = rows.iter().filter_map(|r| {
+                        let st = s.statements.get(&r.m.statement)?;
+                        (quantity::only_source(st)?.as_str() == lane).then_some((r.m, st))
+                    });
+                    let Some((m, st)) = local.next() else {
+                        return false;
+                    };
+                    local.next().is_none()
+                        && st.evidence.iter().any(|e| {
+                            e.stance == Stance::Supports
+                                && crate::facet::printed(&m.metric, [e.quote.as_str()])
+                        })
+                });
         for mut r in stated {
             if ratio {
+                if printed_amount {
+                    r.denominator_premise = None;
+                }
                 self.link(from, to, r.fact(RelationKind::Ratio));
             } else if r.value.hi.abs() < 1.0 && r.value.lo.abs() < 1.0 {
                 // "up 12%" multiplies the base by 1.12.
@@ -1155,22 +1223,28 @@ impl RelationGraph {
     }
 
     /// What the rest of a cycle implies for the factor of `closing`.
-    fn implied(&self, cycle: &[usize], closing: usize) -> Option<Interval> {
+    fn implied(&self, cycle: &[usize], closing: usize, coarse: bool) -> Option<BoxQ> {
         let end = &self.edges[closing];
         let mut left: Vec<usize> = cycle.iter().copied().filter(|e| *e != closing).collect();
-        let (mut at, mut lo, mut hi) = (end.from, 0.0, 0.0);
+        let mut at = end.from;
+        let mut product = BoxQ::point(Rat::ONE);
         while !left.is_empty() {
             let i = left
                 .iter()
-                .position(|e| self.edges[*e].from == at || self.edges[*e].to == at)?;
-            let e = &self.edges[left.swap_remove(i)];
+                .position(|&j| self.edges[j].from == at || self.edges[j].to == at)?;
+            let j = left.swap_remove(i);
+            let e = &self.edges[j];
+            let f = &self.facts[j];
+            let v = if coarse { f.coarse? } else { f.exact? };
             if e.from == at {
-                (lo, hi, at) = (lo + e.lo, hi + e.hi, e.to);
+                product = product.mul(v).ok()?;
+                at = e.to;
             } else {
-                (lo, hi, at) = (lo - e.hi, hi - e.lo, e.from);
+                product = product.div(v).ok()?;
+                at = e.from;
             }
         }
-        (at == end.to).then(|| Interval::new(f64::exp(lo), f64::exp(hi)).ok())?
+        (at == end.to).then_some(product)
     }
 }
 
@@ -1182,11 +1256,17 @@ fn amount_key(slot: &Slot, lane: &str) -> AmountKey {
         slot.basis.clone(),
         slot.net_of.clone(),
         lane.to_owned(),
+        slot.arm.clone(),
+        slot.cohort.clone(),
     )
 }
 
 /// What one statement says about one slot.
 struct Stated {
+    denominator_premise: Option<String>,
+    exact: Option<BoxQ>,
+    coarse: Option<BoxQ>,
+    doc_header: bool,
     statement: StatementId,
     measurement: MeasurementId,
     raw: String,
@@ -1195,7 +1275,22 @@ struct Stated {
 
 impl Stated {
     fn fact(self, kind: RelationKind) -> EdgeFact {
+        let factor = |v: BoxQ| {
+            if kind == RelationKind::Growth {
+                v.add(BoxQ::point(Rat::ONE)).ok()
+            } else {
+                Some(v)
+            }
+        };
         EdgeFact {
+            exact: self.exact.and_then(factor),
+            coarse: self.coarse.and_then(factor),
+            doc_header: self.doc_header,
+            denominator_premise: if kind == RelationKind::Ratio {
+                self.denominator_premise
+            } else {
+                None
+            },
             kind,
             statement: self.statement,
             measurement: self.measurement,
@@ -1234,6 +1329,22 @@ fn lanes(s: &State, index: &Index<'_>, slot: &Slot) -> BTreeMap<String, Vec<Stat
             String::new()
         };
         out.entry(lane).or_default().push(Stated {
+            // One interval with its actual source leaf. A repeated measurement
+            // cannot silently tighten the proof while citing only the first.
+            exact: first.exact,
+            coarse: first.coarse,
+            doc_header: crate::facet::header(first.m),
+            denominator_premise: first
+                .m
+                .denominator()
+                .filter(|_| {
+                    slot.dim == Dim::default()
+                        && !index.quotient.denominator_printed(first.m)
+                        && s.statements
+                            .get(statement)
+                            .is_some_and(|st| !st.evidence.is_empty())
+                })
+                .map(|p| format!("The unprinted denominator '{p}' applies to {}", first.m.raw)),
             statement: statement.clone(),
             measurement: first.m.id.clone(),
             raw: first.m.raw.clone(),
@@ -1259,9 +1370,11 @@ impl Base {
         let Some(base) = quotient::base_period(&slot.per) else {
             return Self::Amount;
         };
-        match period::parse(&slot.period) {
+        match period::parse_key(&slot.period) {
             Some(now)
                 if slot.dim == Dim::default()
+                    && base.is_calendar()
+                    && now.period.is_calendar()
                     && now.period.cal() == base.cal()
                     && base.begins() < now.period.begins() =>
             {
@@ -1321,8 +1434,107 @@ impl Amounts {
             .map_or(Bound::Nothing, |v| Bound::To(*v))
     }
 
+    /// A denominator licenses a search for a *named* numerator only. A
+    /// matching dimension can eliminate a candidate but can never create one.
+    fn numerator(
+        &self,
+        s: &State,
+        slots: &[Option<Slot>],
+        den: usize,
+        ratio: &Slot,
+        lane: &str,
+        readings: &[Stated],
+    ) -> Bound {
+        let Some(base) = slots.get(den).and_then(Option::as_ref) else {
+            return Bound::Nothing;
+        };
+        if ratio.period.is_empty()
+            || base.period != ratio.period
+            || base.metric != ratio.per
+            || !matches!(base.kind, "stock" | "flow")
+        {
+            return Bound::Nothing;
+        }
+        let Some(dim) = units::dim_product(&base.dim, &ratio.dim) else {
+            return Bound::Nothing;
+        };
+        let mut names = BTreeSet::new();
+        let mut clauses = Vec::new();
+        for r in readings {
+            let Some(m) = s.measurements.get(&r.measurement) else {
+                return Bound::Nothing;
+            };
+            let Some(per) = m.denominator() else {
+                return Bound::Nothing;
+            };
+            let Some(st) = s.statements.get(&m.statement) else {
+                return Bound::Nothing;
+            };
+            let per = format!(" {} ", quotient::name_key(per));
+            let own: Vec<_> = st
+                .evidence
+                .iter()
+                .filter(|e| e.stance == Stance::Supports)
+                .flat_map(|e| {
+                    crate::grounding::own_clauses(&e.quote, &m.raw)
+                        .into_iter()
+                        .map(|r| format!(" {} ", quotient::name_key(&e.quote[r])))
+                })
+                .filter(|q| q.contains(&per))
+                .collect();
+            let [clause] = own.as_slice() else {
+                return Bound::Nothing;
+            };
+            clauses.push(clause.clone());
+        }
+        if clauses.is_empty() {
+            return Bound::Nothing;
+        }
+        // "unit X per Y" licenses X or total X. A second hit blocks the rule.
+        if let Some(stem) = ratio.metric.strip_prefix("unit ")
+            && clauses
+                .iter()
+                .all(|q| q.contains(&format!(" {} ", ratio.metric)))
+        {
+            names.insert(stem.to_owned());
+            names.insert(format!("total {stem}"));
+        }
+        // Other numerators must themselves be named by the number's clause.
+        for q in &clauses {
+            let words: Vec<_> = q.split_whitespace().collect();
+            for width in 1..=words.len().min(8) {
+                for w in words.windows(width) {
+                    let name = w.join(" ");
+                    if clauses.iter().all(|q| q.contains(&format!(" {name} "))) {
+                        names.insert(name);
+                    }
+                }
+            }
+        }
+        let mut hit = None;
+        for metric in names {
+            if metric == ratio.per || metric == ratio.metric {
+                continue;
+            }
+            let mut key = amount_key(ratio, lane);
+            key.1 = metric;
+            for &v in self.stated.get(&key).into_iter().flatten() {
+                let Some(candidate) = slots.get(v).and_then(Option::as_ref) else {
+                    continue;
+                };
+                if !matches!(candidate.kind, "stock" | "flow") || candidate.dim != dim {
+                    continue;
+                }
+                if hit.replace(v).is_some() {
+                    return Bound::Ambiguous;
+                }
+            }
+        }
+        hit.map_or(Bound::Nothing, Bound::To)
+    }
+
     fn closing_flows(&self, slots: &[Option<Slot>], want: &Slot, lane: &str) -> Vec<usize> {
-        let at = period::parse(&want.period).map(|p| p.period);
+        let at = period::parse_key(&want.period).map(|p| p.period);
         let Some(at) = at.filter(Period::is_instant) else {
             return Vec::new();
         };
@@ -1335,9 +1547,15 @@ impl Amounts {
         self.stated
             .range(amount_key(&first, "")..)
             .take_while(|(k, _)| k.0 == want.entity && k.1 == want.metric)
-            .filter(|(k, _)| k.3 == want.basis && k.4 == want.net_of && k.5 == lane)
             .filter(|(k, _)| {
-                period::parse(&k.2)
+                k.3 == want.basis
+                    && k.4 == want.net_of
+                    && k.5 == lane
+                    && k.6 == want.arm
+                    && k.7 == want.cohort
+            })
+            .filter(|(k, _)| {
+                period::parse_key(&k.2)
                     .and_then(|p| p.period.closing())
                     .is_some_and(|end| end.key() == at.key())
             })
@@ -1350,6 +1568,16 @@ impl Amounts {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GaugeConflict {
+    /// Original directed factors for independent positive-ratio replay.
+    #[serde(skip)]
+    pub(crate) factors: Vec<(usize, usize, BoxQ)>,
+    /// Exact proof endpoints are kept even when the short decimal view rounds.
+    pub stated_exact: BoxQ,
+    pub implied_exact: BoxQ,
+    pub assumption_cost: u8,
+    pub assumptions: Vec<String>,
+    pub rounding_dependent: bool,
+    pub doc_header_only: bool,
     pub statements: Vec<StatementId>,
     pub measurements: Vec<MeasurementId>,
     pub quantities: Vec<String>,
@@ -1360,6 +1588,8 @@ pub struct GaugeConflict {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GaugeReport {
+    pub skipped_exact: usize,
+    pub multi_assumption_suppressed: usize,
     /// `NOT CHECKED` when no cycle exists: a forest of relations is consistent by construction.
     pub status: Coverage,
     pub vertices: usize,
@@ -1405,6 +1635,8 @@ fn gauge_report(index: &Index<'_>, g: &RelationGraph) -> GaugeReport {
     };
     let (abs_only, full) = (betti1(n, pairs(false)), betti1(n, pairs(true)));
     let mut report = GaugeReport {
+        skipped_exact: 0,
+        multi_assumption_suppressed: 0,
         status: Coverage::from_count(full),
         vertices: n - 1,
         edges: g.edges.len(),
@@ -1423,9 +1655,17 @@ fn gauge_report(index: &Index<'_>, g: &RelationGraph) -> GaugeReport {
         conflicts_truncated: false,
         error: None,
     };
-    let mut live = g.edges.clone();
+    let mut live: Vec<_> = g
+        .edges
+        .iter()
+        .filter(|e| g.facts[e.statement].exact.is_some_and(|v| v.lo.n > 0))
+        .collect();
+    report.skipped_exact = g.edges.len() - live.len();
+    if report.skipped_exact != 0 {
+        report.status = Coverage::NotChecked;
+    }
     loop {
-        match gauge_conflict(n, &live) {
+        match exact_cycle(n, &live, &g.facts) {
             Ok(None) => break,
             Ok(Some(_)) if report.conflicts.len() == MAX_CONFLICTS => {
                 report.conflicts_truncated = true;
@@ -1433,11 +1673,20 @@ fn gauge_report(index: &Index<'_>, g: &RelationGraph) -> GaugeReport {
             }
             Ok(Some(cycle)) => {
                 live.retain(|e| !cycle.contains(&e.statement));
-                report.conflicts.push(describe(g, &cycle));
+                if let Some(hit) = describe(g, &cycle) {
+                    if hit.assumption_cost > 1 {
+                        report.multi_assumption_suppressed += 1;
+                    } else {
+                        report.conflicts.push(hit);
+                    }
+                } else {
+                    report.skipped_exact += 1;
+                    report.status = Coverage::NotChecked;
+                }
             }
             Err(e) => {
                 report.status = Coverage::NotChecked;
-                report.error = Some(e);
+                report.error = Some(format!("exact cycle: {e:?}"));
                 break;
             }
         }
@@ -1445,7 +1694,45 @@ fn gauge_report(index: &Index<'_>, g: &RelationGraph) -> GaugeReport {
     report
 }
 
-fn describe(g: &RelationGraph, cycle: &[usize]) -> GaugeConflict {
+/// Multiplicative Bellman–Ford. Keep the public log-edge utility for old clients,
+/// but never take a logarithm or compare an epsilon in the evidence graph.
+fn exact_cycle(
+    n: usize,
+    live: &[&GaugeEdge],
+    facts: &[EdgeFact],
+) -> Result<Option<Vec<usize>>, Stop> {
+    let mut arcs = Vec::with_capacity(live.len() * 2);
+    for e in live {
+        let v = facts[e.statement].exact.ok_or(Stop::Missing)?;
+        arcs.push((e.from, e.to, v.hi, e.statement));
+        arcs.push((e.to, e.from, Rat::ONE.div(v.lo)?, e.statement));
+    }
+    let mut dist = vec![Rat::ONE; n];
+    let mut pred = vec![None; n];
+    for _ in 0..=n {
+        let mut changed = false;
+        for (k, &(u, v, h, _)) in arcs.iter().enumerate() {
+            let next = dist[u].mul(h)?;
+            if next.cmp_checked(dist[v])?.is_lt() {
+                dist[v] = next;
+                pred[v] = Some(k);
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(None);
+        }
+        if let Some(cycle) = predecessor_cycle(&pred, &arcs) {
+            if !crate::certify::strict_cycle(cycle.iter().map(|&k| arcs[k].2))? {
+                return Err(Stop::Invalid);
+            }
+            return Ok(Some(cycle.into_iter().map(|k| arcs[k].3).collect()));
+        }
+    }
+    Err(Stop::Limit)
+}
+
+fn describe(g: &RelationGraph, cycle: &[usize]) -> Option<GaugeConflict> {
     // A stated ratio is the easiest side to check by hand, so close the cycle on it.
     let closing = cycle
         .iter()
@@ -1454,8 +1741,26 @@ fn describe(g: &RelationGraph, cycle: &[usize]) -> GaugeConflict {
         .or_else(|| cycle.last().copied())
         .unwrap_or_default();
     let (edge, fact) = (&g.edges[closing], &g.facts[closing]);
-    let stated = fact.value;
-    let implied = g.implied(cycle, closing).unwrap_or(stated);
+    let stated = fact.exact?;
+    let implied = g.implied(cycle, closing, false)?;
+    if stated.meet(implied).ok()?.is_some() {
+        return None;
+    }
+    let coarse = g.implied(cycle, closing, true)?;
+    let rounding_dependent = fact.coarse?.meet(coarse).ok()?.is_some();
+    let doc_header_only = cycle.iter().all(|&i| g.facts[i].doc_header);
+    let mut assumptions: BTreeSet<_> = cycle
+        .iter()
+        .filter_map(|&i| g.facts[i].denominator_premise.clone())
+        .collect();
+    if doc_header_only {
+        assumptions.insert(crate::facet::DOC_ASSUMPTION.into());
+    }
+    if rounding_dependent {
+        assumptions.insert(crate::facet::ROUNDING_ASSUMPTION.into());
+    }
+    let (stated_exact, implied_exact) = (stated, implied);
+    let (stated, implied) = (stated.display_interval(), implied.display_interval());
     let mut statements: Vec<StatementId> = cycle
         .iter()
         .map(|e| g.facts[*e].statement.clone())
@@ -1479,7 +1784,17 @@ fn describe(g: &RelationGraph, cycle: &[usize]) -> GaugeConflict {
         .filter(|e| **e != closing)
         .map(|e| format!("{} = {}", g.labels[g.edges[*e].to], g.facts[*e].raw))
         .collect();
-    GaugeConflict {
+    Some(GaugeConflict {
+        factors: cycle
+            .iter()
+            .map(|&i| Some((g.edges[i].from, g.edges[i].to, g.facts[i].exact?)))
+            .collect::<Option<_>>()?,
+        stated_exact,
+        implied_exact,
+        assumption_cost: u8::try_from(assumptions.len()).unwrap_or(u8::MAX),
+        assumptions: assumptions.into_iter().collect(),
+        rounding_dependent,
+        doc_header_only,
         arithmetic: format!(
             "{what}: stated {} gives [{:.6}, {:.6}], but {} imply [{:.6}, {:.6}]",
             fact.raw,
@@ -1497,7 +1812,7 @@ fn describe(g: &RelationGraph, cycle: &[usize]) -> GaugeConflict {
         quantities: quantities.into_iter().map(str::to_owned).collect(),
         stated,
         implied,
-    }
+    })
 }
 
 // ───────────────────────── N1 to N3: necessary holes ─────────────────────────
@@ -1725,7 +2040,20 @@ impl Legs {
 /// Report only what the recorded numbers force to exist. Mere absence never fires.
 pub fn necessary_holes(s: &State, scope: Option<&InquiryId>) -> Result<HolesReport, String> {
     let index = Index::build(s, scope);
-    holes_report(s, scope, &index, &RelationGraph::build(s, &index))
+    // This standalone API also serves manually entered, pre-observer data.
+    holes_report(s, scope, &index, &RelationGraph::build(s, &index), true)
+}
+
+pub(crate) fn reports(
+    s: &State,
+    scope: Option<&InquiryId>,
+    index: &Index<'_>,
+) -> Result<(GaugeReport, HolesReport), String> {
+    let graph = RelationGraph::build(s, index);
+    Ok((
+        gauge_report(index, &graph),
+        holes_report(s, scope, index, &graph, false)?,
+    ))
 }
 
 fn holes_report(
@@ -1733,11 +2061,12 @@ fn holes_report(
     scope: Option<&InquiryId>,
     index: &Index<'_>,
     g: &RelationGraph,
+    manual: bool,
 ) -> Result<HolesReport, String> {
     let mut legs = Legs::default();
     let mut holes = ratio_holes(index, g, &mut legs);
     bridge_holes(s, index, &mut legs, &mut holes);
-    let parts = subgroup_checks(s, scope, index, &mut legs, &mut holes);
+    let parts = subgroup_checks(s, scope, index, &mut legs, &mut holes, manual);
     holes.sort_by(|a, b| {
         let width = |h: &NecessaryHole| {
             (h.feasible.hi - h.feasible.lo) / mid(h.feasible).abs().max(f64::MIN_POSITIVE)
@@ -1873,10 +2202,7 @@ fn bridge_holes(s: &State, index: &Index<'_>, legs: &mut Legs, holes: &mut Vec<N
         };
         legs.add(total, filled, implied.is_some());
         if let Some((name, value)) = implied {
-            let dim = index
-                .of_entity(&b.entity)
-                .find(|(k, _)| k.metric == b.metric && k.kind == "stock")
-                .map_or_else(|| "1".into(), |(k, _)| unit_name(&k.dim));
+            let dim = unit_name(&b.series.dim);
             let eq = if has_net {
                 "close = open + net"
             } else {
@@ -1930,6 +2256,7 @@ fn subgroup_checks(
     index: &Index<'_>,
     legs: &mut Legs,
     holes: &mut Vec<NecessaryHole>,
+    manual: bool,
 ) -> Subgroups {
     let mut out = Subgroups::default();
     let mut rates = BTreeMap::<&EntityId, Vec<&Slot>>::new();
@@ -1956,12 +2283,14 @@ fn subgroup_checks(
                 .iter()
                 .filter_map(|p| index.agreed(&at(p)).map(|(v, ids)| (p, v, ids)))
                 .collect();
-            if let Some(p) = period::parse(&slot.period)
+            if let Some(p) = period::parse_key(&slot.period)
+                && p.period.is_calendar()
                 && !slot.period.contains("..")
             {
                 let calendar = match p.period.cal() {
                     Cal::Civil => "",
                     Cal::Fiscal => "FY",
+                    Cal::Delivery | Cal::Opaque => continue,
                 };
                 history
                     .entry(Slot {
@@ -1970,6 +2299,24 @@ fn subgroup_checks(
                     })
                     .or_default()
                     .push((p.period.begins(), slot));
+            }
+            // A human-authored legacy record can state its population in the
+            // typed field itself. Source-backed rows must actually print it.
+            let poolable = |k: &Slot| {
+                index.slots.get(k).is_some_and(|rows| rows.iter().all(|r| {
+                    let Some(st) = s.statements.get(&r.m.statement) else { return false };
+                    if st.evidence.is_empty() && s.statement_actors.get(&r.m.statement) == Some(&Actor::Human) {
+                        return !k.per.trim().is_empty() && r.m.denominator().is_some()
+                            || manual && r.m.unit == "%"
+                                && matches!(&r.m.kind, QuantityKind::Intensive { per, .. } if per == "unit");
+                    }
+                    !k.per.trim().is_empty() && (index.quotient.denominator_printed(r.m)
+                        || !r.shown_per.trim().is_empty() && st.evidence.iter().any(|e|
+                            e.stance == Stance::Supports && crate::facet::printed(&r.shown_per, [e.quote.as_str()])))
+                }))
+            };
+            if !poolable(slot) || reported.iter().any(|(p, _, _)| !poolable(&at(p))) {
+                continue;
             }
             if reported.len() >= 2 {
                 out.hull += 1;
@@ -2339,8 +2686,12 @@ pub fn ledger_witnesses(
                 .unwrap_or_default();
             push("net_of", items.join("; "), cue);
         }
-        if let Some(p) = stated_period(m) {
-            let cue = period_cue(a, m, &p);
+        let mut info = m.period_info();
+        if let Some(p) = info.key.take().or_else(|| match &m.kind {
+            QuantityKind::Flow { from, to } => from.as_ref().or(to.as_ref()).map(|d| d.0.clone()),
+            _ => None,
+        }) {
+            let cue = period_cue(a, &info, &p);
             push("period", p, cue);
         }
     }
@@ -2348,17 +2699,9 @@ pub fn ledger_witnesses(
 }
 
 /// Period of a record as text. A flow with one known end is described by that end.
-fn stated_period(m: &Measurement) -> Option<String> {
-    m.period_info().key.or_else(|| match &m.kind {
-        QuantityKind::Flow { from, to } => from.as_ref().or(to.as_ref()).map(|d| d.0.clone()),
-        _ => None,
-    })
-}
-
 /// The best-placed way of writing the period of `m`: its key, a date of the clause that names it,
 /// its four-digit year, or the header the record was grounded in.
-fn period_cue(a: &CensusAnchor, m: &Measurement, key: &str) -> String {
-    let info = m.period_info();
+fn period_cue(a: &CensusAnchor, info: &PeriodInfo, key: &str) -> String {
     let mut cues = vec![key.to_owned()];
     if let Some(p) = info.period {
         let year = format!("{:04}", p.year());
@@ -2379,13 +2722,19 @@ fn period_cue(a: &CensusAnchor, m: &Measurement, key: &str) -> String {
             let calendar = match p.cal() {
                 Cal::Civil => "CY",
                 Cal::Fiscal => "FY",
+                Cal::Delivery => "DY",
+                Cal::Opaque => return key.to_owned(),
             };
             cues = vec![format!("{calendar}{year}")];
         } else {
             cues.push(year);
         }
         cues.extend(own);
-        if let Some(PeriodVia::Column { start, end } | PeriodVia::Heading { start, end }) = info.via
+        if let Some(
+            PeriodVia::Column { start, end }
+            | PeriodVia::Heading { start, end }
+            | PeriodVia::DocHeader { start, end },
+        ) = info.via
         {
             let header = a.doc.text.get(start as usize..end as usize);
             cues.extend(header.map(str::to_owned));
@@ -2394,18 +2743,30 @@ fn period_cue(a: &CensusAnchor, m: &Measurement, key: &str) -> String {
         cues.push(year.to_owned());
     }
     let mut best = cues.swap_remove(0);
+    let mut best_grade = grade(a, &best);
     for cue in cues {
-        if grade(a, &cue) > grade(a, &best) {
+        if best_grade >= WitnessGrade::Local {
+            break;
+        }
+        if cue == best {
+            continue;
+        }
+        let current = grade(a, &cue);
+        if current > best_grade {
             best = cue;
+            best_grade = current;
         }
     }
     best
 }
 
 fn best_cue(a: &CensusAnchor, value: &str, row_cue: &str) -> String {
+    if row_cue.is_empty() || value == row_cue {
+        return value.to_owned();
+    }
     let words =
         |t: &str| -> BTreeSet<String> { normalized(t).split(' ').map(str::to_owned).collect() };
-    let related = !row_cue.is_empty() && !words(value).is_disjoint(&words(row_cue));
+    let related = !words(value).is_disjoint(&words(row_cue));
     if related && grade(a, row_cue) > grade(a, value) {
         row_cue.to_owned()
     } else {
@@ -2478,11 +2839,68 @@ pub struct TextAccount {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ConservationReport {
+    pub near: crate::near::NearReport,
+    pub slot_pressure: Vec<crate::horizon::SlotValues>,
+    /// Cross-source basis questions. These are never discharge obligations.
+    pub forks: Vec<crate::facet::Candidate>,
+    pub balances: crate::balance::Report,
+    pub contrasts: crate::contrast::Report,
+    pub assumptions: crate::facet::AssumptionStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ingest: Option<IngestStats>,
     pub inquiry: Option<InquiryId>,
     pub text: TextAccount,
     pub gauge: GaugeReport,
     pub holes: HolesReport,
     pub limits: [&'static str; 3],
+}
+
+/// Shared read-only analysis of one snapshot. Every consumer sees identical
+/// placement, dimension resolution, quarantine and relation proofs.
+#[derive(Clone)]
+pub(crate) struct Analysis<'a> {
+    pub slot_pressure: Vec<crate::horizon::SlotValues>,
+    pub balances: crate::balance::Report,
+    pub contrasts: crate::contrast::Report,
+    pub index: Index<'a>,
+    pub gauge: GaugeReport,
+    pub holes: HolesReport,
+    pub assumptions: crate::facet::AssumptionStats,
+    pub forks: Vec<crate::facet::Candidate>,
+}
+
+impl<'a> Analysis<'a> {
+    pub fn new(
+        s: &'a State,
+        scope: Option<&InquiryId>,
+        texts: &BTreeMap<SourceId, String>,
+    ) -> Result<Self, String> {
+        let index = Index::with_texts(s, scope, texts);
+        let (gauge, holes) = reports(s, scope, &index)?;
+        let mut assumptions = crate::facet::AssumptionStats {
+            rounding_dependent: gauge
+                .conflicts
+                .iter()
+                .filter(|c| c.rounding_dependent)
+                .count(),
+            doc_header_only: gauge.conflicts.iter().filter(|c| c.doc_header_only).count(),
+            multi_assumption_suppressed: gauge.multi_assumption_suppressed,
+            ..Default::default()
+        };
+        let forks = crate::facet::candidates(s, &index, &mut assumptions);
+        let contrasts = crate::contrast::scan(s, scope, &index);
+        let balances = crate::balance::analyze(s, scope, &index, texts, &mut assumptions);
+        Ok(Self {
+            slot_pressure: crate::horizon::group_values(s, &index),
+            index,
+            gauge,
+            holes,
+            assumptions,
+            forks,
+            contrasts,
+            balances,
+        })
+    }
 }
 
 /// Sources whose text belongs to the scope, and which document each one is counted under.
@@ -2518,16 +2936,17 @@ pub fn conserve(
     texts: &BTreeMap<SourceId, String>,
 ) -> Result<ConservationReport, String> {
     let doc_of = census_sources(s, scope);
-    let docs: BTreeSet<&String> = doc_of.values().collect();
+    let mut docs = BTreeMap::<&str, Option<&str>>::new();
+    for (id, doc) in &doc_of {
+        let text = docs.entry(doc).or_default();
+        if text.is_none() {
+            *text = texts.get(id).map(String::as_str);
+        }
+    }
     let mut anchors = Vec::new();
     let mut without_text = 0;
-    for doc in &docs {
-        // Any copy will do: copies were grouped by text hash.
-        match doc_of
-            .iter()
-            .filter(|(_, d)| d == doc)
-            .find_map(|(id, _)| texts.get(id))
-        {
+    for (&doc, &body) in &docs {
+        match body {
             Some(text) => anchors.extend(census(doc, text)),
             None => without_text += 1,
         }
@@ -2587,12 +3006,40 @@ pub fn conserve(
             })
             .collect(),
     };
-    let index = Index::build(s, scope);
-    let graph = RelationGraph::build(s, &index);
+    let analysis = Analysis::new(s, scope, texts)?;
+    let near = crate::near::from_analysis(s, scope, &analysis, &[]);
+    let Analysis {
+        slot_pressure,
+        forks,
+        gauge,
+        holes,
+        assumptions,
+        contrasts,
+        balances,
+        ..
+    } = analysis;
     let report = ConservationReport {
+        near,
+        slot_pressure,
+        forks,
+        ingest: {
+            let mut total = None;
+            for (sources, stats) in &s.ingest {
+                if scope.is_none() || sources.iter().any(|id| doc_of.contains_key(id)) {
+                    total
+                        .get_or_insert_with(IngestStats::default)
+                        .merge(*stats)
+                        .ok_or("invalid or overflowing ingest account")?;
+                }
+            }
+            total
+        },
         inquiry: scope.cloned(),
-        gauge: gauge_report(&index, &graph),
-        holes: holes_report(s, scope, &index, &graph)?,
+        gauge,
+        holes,
+        assumptions,
+        contrasts,
+        balances,
         text,
         limits: [
             "Held does not mean true. A right cue with a wrong meaning passes every check here.",

@@ -87,7 +87,13 @@ fn print_json(v: &impl serde::Serialize, json: bool) -> bool {
 // ───────────────────────── CLI ─────────────────────────
 
 #[derive(Parser)]
-#[command(name = "onto", version, about = "open-onto evidence ledger CLI")]
+// The long flag is the v3.1 shell protocol. -V reports the workspace build version.
+#[command(
+    name = "onto",
+    version,
+    long_version = "3.1.0",
+    about = "open-onto evidence ledger CLI"
+)]
 struct Cli {
     /// Data directory (env ONTO_DIR)
     #[arg(long)]
@@ -188,6 +194,22 @@ enum TwinsAction {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Propose number-blind choices or audit and replay a response file in memory.
+    Align {
+        #[arg(long)]
+        inquiry: Option<String>,
+        /// Emit the offline task manifest (blind inputs only; omit decoy keys by default).
+        #[arg(long, conflicts_with = "apply")]
+        propose: bool,
+        /// Include separate decoy audit keys alongside --propose (never send to proposers).
+        #[arg(long, requires = "propose")]
+        audit_keys: bool,
+        /// JSON array of task_id, masked_input_sha256, candidate_id (or null), proposer.
+        #[arg(long, value_name = "FILE")]
+        apply: Option<PathBuf>,
+        #[arg(long, default_value_t = onto_core::align::DEFAULT_ALPHA)]
+        alpha: f64,
+    },
     /// Account for every number: census, field attribution, decoys, omissions, gauge cycles, holes.
     Conserve {
         #[arg(long)]
@@ -209,8 +231,41 @@ enum Cmd {
         budget: usize,
         #[arg(long)]
         inquiry: Option<String>,
+        /// Add optional questions after the ordinary evidence packet.
+        #[arg(long)]
+        expand: bool,
+        /// Omit signals already covered by this draft.
+        #[arg(long, value_name = "DRAFT.md", requires = "expand")]
+        complement: Option<PathBuf>,
     },
-    /// Check that a draft returns every value, unit and qualifier of a pack (exit 5 if not).
+    /// Show up to five optional evidence questions for QUERY.
+    Frontier {
+        query: String,
+        #[arg(long, default_value_t = 4000)]
+        budget: usize,
+        #[arg(long)]
+        inquiry: Option<String>,
+        #[arg(long, value_name = "DRAFT.md")]
+        complement: Option<PathBuf>,
+    },
+    /// One-page decision-preserving satellite view of worlds, next check, origins, gates and blind spots.
+    Vantage {
+        /// Optional focus query.
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long)]
+        inquiry: Option<String>,
+        /// Decision threshold, e.g. --threshold "closing_inventory >= 300 MWh". Repeat for more.
+        #[arg(long = "threshold", allow_hyphen_values = true)]
+        thresholds: Vec<String>,
+        /// Omit items already covered by this draft. Prints nothing if nothing is new.
+        #[arg(long, value_name = "DRAFT.md")]
+        complement: Option<PathBuf>,
+        /// Maximum estimated tokens (capped at 600).
+        #[arg(long, default_value_t = 600)]
+        budget: usize,
+    },
+    /// Check the mandatory tensions in a pack (exit 5 if unresolved).
     Discharge {
         draft: PathBuf,
         /// Output of `onto pack --json`.
@@ -289,18 +344,23 @@ enum Cmd {
         #[arg(long)]
         item: bool,
     },
-    /// Register a testable expectation. Use | between subject, metric and range.
+    /// Audit the expectation ledger. With SPEC and --p, register a testable expectation.
     Expect {
-        spec: String,
-        #[arg(long, default_value = "human")]
-        kind: String,
+        #[arg(requires="p",conflicts_with_all=["inquiry","thresholds"])]
+        spec: Option<String>,
         #[arg(long)]
-        p: f64,
-        #[arg(long)]
+        inquiry: Option<String>,
+        #[arg(long = "threshold", allow_hyphen_values = true)]
+        thresholds: Vec<String>,
+        #[arg(long, requires = "spec")]
+        kind: Option<String>,
+        #[arg(long, requires = "spec")]
+        p: Option<f64>,
+        #[arg(long, requires = "spec")]
         horizon: Option<String>,
-        #[arg(long)]
+        #[arg(long, requires = "spec")]
         finding: Option<String>,
-        #[arg(long, value_delimiter = ',')]
+        #[arg(long, value_delimiter = ',', requires = "spec")]
         source_cluster: Vec<String>,
     },
     Resolve {
@@ -734,8 +794,12 @@ fn run(dir: &Path, lenses: &Path, json: bool, cmd: Cmd) -> i32 {
         | Cmd::Drill { .. }
         | Cmd::Branches { .. }) => g3::run(dir, json, reading),
         accounting @ (Cmd::Conserve { .. }
+        | Cmd::Align { .. }
+        | Cmd::Expect { spec: None, .. }
         | Cmd::Twins { .. }
         | Cmd::Pack { .. }
+        | Cmd::Frontier { .. }
+        | Cmd::Vantage { .. }
         | Cmd::Discharge { .. }) => conserve::run(dir, json, accounting),
         other => commands::run(dir, other),
     }
@@ -1015,9 +1079,13 @@ fn cmd_add(
     }
     commands::commit(&store, Actor::Human, source_events);
     let mut bad = Vec::new();
+    let mut ingest = None;
     if extract {
         match commands::extract_source(&store, &source, &norm, scope.as_ref()) {
-            Ok(b) => bad = b,
+            Ok((b, stats)) => {
+                bad = b;
+                ingest = Some(stats);
+            }
             Err(e) => {
                 eprintln!("error: {e}");
                 return EXIT_NET;
@@ -1033,6 +1101,7 @@ fn cmd_add(
             "source": sid,
             "title": source.title,
             "text_sha256": source.text_sha256,
+            "ingest": ingest,
             "bad_lines": bad.iter().map(|b| serde_json::json!({"line": b.line_no, "reason": b.reason})).collect::<Vec<_>>(),
         }),
         json,

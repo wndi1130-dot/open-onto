@@ -12,6 +12,7 @@ use crate::model::{
     LinkFamily, LinkId, Measurement, MeasurementId, Modality, PartialDate, PeriodNote, PeriodVia,
     Polarity, QuantityKind, RegimeGuard, Source, Span, Stance, State, Statement, StatementId,
 };
+use crate::model::{IngestStats, LawKind, PrintedLaw};
 use crate::period::{self, Cal};
 
 /// Maximum number of consecutive sentences a single claim may cite.
@@ -31,6 +32,7 @@ E|<name>|<kind>|<optional_context>
 L|<src_entity_name>|<family[+|-]>|<label>|<dst_entity_name>
 H|<all|any|k2>|<effect_entity[+|-]>|<input1;input2>[|if <cond1;cond2>][|unless <inhib1>]
 M|<entity>|<metric>|<stock|flow|intensive>|<period>|<verbatim_raw_number_and_unit>|<basis_or_unknown>|<per_denominator_or_none>|<net_of_or_none>|<verbatim_cue_from_same_clause>
+R|<sum|product|at_most>|<result>|<+a;+b;-c>
 
 Rules:
 - <sent_range> is one 1-based sentence number (e.g. 12) or an inclusive range of at most 5 consecutive sentences (e.g. 12-13) taken from the numbered list in the user message.
@@ -45,6 +47,7 @@ Rules:
 - Short links are also valid: L|Graphiti|part_of|Zep or L|InterestRate|causes-|HousingDemand
 - H (optional) declares a multi-input causal hyperedge when 2+ causes/conditions jointly drive an effect.
 - M (optional) declares a typed quantitative measurement; copy the verbatim numeric literal and unit exactly as written in the sentence (do NOT compute multipliers yourself).
+- R (optional) records only an equation explicitly stated by the preceding C. Copy every label, including the result, verbatim. Use signed terms for a sum, factors and divisors for a product, or a sum bounded above by the result for at_most.
 - In M always write all 9 fields. <period> is the date stated for THIS number: YYYY, YYYY-MM, YYYY-MM-DD, 2026-Q2, start..end, or as printed for a fiscal year (FY2025, Q1 FY2026) and for a balance at the end of a year (end-CY2025, end-FY2025). FY2025 is not 2025: never drop FY. For a table, use the date in the header of the number's own column. Write unknown when none is stated, never guess it. <per_denominator_or_none> is what a ratio or rate is divided by, or the base period (YYYY) of a growth rate. <net_of_or_none> lists items already deducted, separated by ';'. <verbatim_cue_from_same_clause> is a short exact copy of the words next to the number that justify basis, per, or net_of.
 - Claimify: if the subject, scope, or referent cannot be disambiguated from this passage, abstain. Never complete missing facts.";
 
@@ -80,6 +83,17 @@ pub fn parse_lines(
     text: &str,
     id_prefix: &str,
 ) -> (Vec<Event>, Vec<BadLine>) {
+    let (events, bad, _) = parse_lines_with_stats(reply, sents, src, text, id_prefix);
+    (events, bad)
+}
+
+pub fn parse_lines_with_stats(
+    reply: &str,
+    sents: &[Span],
+    src: &Source,
+    text: &str,
+    id_prefix: &str,
+) -> (Vec<Event>, Vec<BadLine>, IngestStats) {
     let mut parser = Parser::new(sents, src, text, id_prefix);
     // Collect declarations first without moving claims or their qualifiers.
     let mut declarations = Parser::new(sents, src, text, id_prefix);
@@ -102,7 +116,7 @@ pub fn parse_lines(
     for (i, line) in reply.lines().enumerate() {
         parser.feed(i + 1, line);
     }
-    (parser.events, parser.bad)
+    (parser.events, parser.bad, parser.ingest)
 }
 
 fn normalize_speaker(raw: &str) -> Option<String> {
@@ -197,7 +211,10 @@ fn contains_whole_word(haystack: &str, needle: &str) -> bool {
 }
 
 /// Check if `lit` occurs verbatim in `quote` with numeric/word boundaries so `5%` cannot match `15%`.
-pub(crate) fn contains_bounded_literal(quote: &str, lit: &str) -> bool {
+pub fn contains_bounded_literal(quote: &str, lit: &str) -> bool {
+    if lit.chars().any(char::is_numeric) && !quote.chars().any(char::is_numeric) {
+        return false;
+    }
     let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     !bounded_positions(&norm(quote), &norm(lit)).is_empty()
 }
@@ -302,9 +319,20 @@ fn date_written(text: &str, date: &str) -> bool {
 /// Both rules stay inside one calendar: `FY2025` in the text never vouches for `2025`, and a
 /// fiscal period is matched only against fiscal dates.
 pub fn period_grounded_in(quote: &str, raw_lit: &str, period: &str) -> bool {
-    use crate::period::{Cal, Period, date_tokens, mentions_date};
-    let parsed = crate::period::parse(period).map(|p| p.period);
-    let tokens = date_tokens(quote);
+    let parsed = crate::period::parse_stated(period).map(|p| p.period);
+    period_matches(quote, raw_lit, period, parsed)
+}
+
+/// A normalized month key such as 2011-12 is ambiguous as raw observer
+/// input. When a caller has already read a typed period, do not parse it twice.
+pub(crate) fn period_matches(
+    quote: &str,
+    raw_lit: &str,
+    period: &str,
+    parsed: Option<crate::period::Period>,
+) -> bool {
+    use crate::period::{Cal, Period, mentions_date};
+    let tokens = crate::period::tokens(quote);
     // Dates of the number's own clause. `None` when it has none; empty when it has only a form
     // that names no single period, which then agrees with nothing.
     let own: Option<Vec<Period>> = {
@@ -319,9 +347,14 @@ pub fn period_grounded_in(quote: &str, raw_lit: &str, period: &str) -> bool {
             .any(|c| crate::period::names_open_year(&quote[c.clone()]));
         (split || !near.is_empty()).then_some(near)
     };
+    if let Some(p) = parsed.filter(|p| !p.is_calendar()) {
+        return tokens.iter().any(|t| t.period == p) && own.is_none_or(|near| near.contains(&p));
+    }
     if let Some(p) = parsed.filter(|p| p.cal() == Cal::Fiscal) {
         let ends = match p {
-            Period::Over(a, b) if a != b => vec![Period::Over(a, a), Period::Over(b, b)],
+            Period::Over(a, b) | Period::Range { start: a, end: b } if a != b => {
+                vec![Period::Over(a, a), Period::Over(b, b)]
+            }
             _ => vec![p],
         };
         let printed = |w: &Period| tokens.iter().any(|t| t.period == *w);
@@ -380,10 +413,10 @@ fn record_period(
         return (dates, Some(note), via != PeriodVia::Unwritten);
     };
     let key = p.period.key();
-    let civil = p.period.cal() == Cal::Civil;
+    let civil = p.period.cal() == Cal::Civil && p.period.is_calendar();
     let fits = civil && (shape == Shape::Flow || !key.contains(".."));
     let same = stated
-        .and_then(period::parse)
+        .and_then(period::parse_stated)
         .is_some_and(|s| s.period == p.period);
     let raw = if same {
         given.to_owned()
@@ -474,6 +507,125 @@ fn parse_range(raw: &str, sent_count: usize) -> Option<(usize, usize)> {
     Some((a, b))
 }
 
+fn finite_measure(literal: &str) -> Option<(f64, f64, String)> {
+    if let Ok(crate::model::CellValue::Measure { lo, hi, unit }) =
+        crate::units::parse_measure(literal)
+    {
+        return Some((lo, hi, unit.unwrap_or_else(|| "1".into())));
+    }
+    let spans = crate::units::extract_measures_spanned(literal);
+    match spans.as_slice() {
+        [s] if s.start == 0 && s.end == literal.len() && s.value.is_finite() => {
+            Some((s.value, s.value, s.unit.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn count(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_digit() || b == b',')
+        && crate::units::number_prefix(s).is_some_and(|(_, end)| end == s.len())
+}
+
+/// Interpret the entire, already verified spelling. Return a slice of it so the
+/// rounding quantum can be replayed from the selected component, including zeros.
+pub(crate) fn literal_component(raw: &str, intensive: bool) -> Option<(&str, Option<&str>)> {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix(['N', 'n'])
+        && let Some(n) = rest.trim_start().strip_prefix('=')
+    {
+        let n = n.trim();
+        return count(n).then_some((n, None));
+    }
+    if let Some((left, right)) = raw.strip_suffix(')').and_then(|s| s.split_once('('))
+        && !left.trim().is_empty()
+    {
+        let (left, right) = (left.trim(), right.trim());
+        let (pct, counts) = if left.ends_with('%') {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let numeric = pct.strip_suffix('%')?.trim_end();
+        let (_, end) = crate::units::number_prefix(numeric)?;
+        if end != numeric.len() {
+            return None;
+        }
+        let (num, den) = match counts.split_once('/') {
+            Some((num, den))
+                if count(den.trim()) && den.chars().any(|c| matches!(c, '1'..='9')) =>
+            {
+                (num.trim(), Some(den.trim()))
+            }
+            None if pct == right => (counts, None),
+            _ => return None,
+        };
+        return count(num).then_some((if intensive { pct } else { num }, den));
+    }
+    let mut pair = None;
+    for (i, _) in raw.match_indices(char::is_whitespace) {
+        let rest = raw[i..].trim_start();
+        if let Some((mark, tail)) = rest.split_once(char::is_whitespace)
+            && (mark.eq_ignore_ascii_case("of") || mark.eq_ignore_ascii_case("per"))
+        {
+            pair = Some((
+                raw[..i].trim_end(),
+                tail.trim(),
+                mark.eq_ignore_ascii_case("per"),
+            ));
+            break;
+        }
+    }
+    if pair.is_none()
+        && let Some((head, tail)) = raw.split_once('/')
+    {
+        let den = tail.trim();
+        // A physical denominator is part of the dimension, including m^2.
+        if crate::units::names_unit(den) && crate::units::parse_measure(raw).is_ok() {
+            return Some((raw, Some(den)));
+        }
+        pair = Some((head.trim_end(), den, true));
+    }
+    let Some((head, tail, per)) = pair else {
+        return Some((raw, None));
+    };
+    if head.is_empty() || tail.is_empty() || tail.contains(['%', '$', '+', '=', ';', '|', '(', ')'])
+    {
+        return None;
+    }
+    // The only other number allowed is the quantity within a denominator
+    // such as "28-day cycle" or "80 mg tablet". "of 300" is another reading.
+    let mut words = tail;
+    if let Some((amount, n)) = crate::units::number_prefix(tail) {
+        let rest = &tail[n..];
+        if !per || amount <= 0. || !rest.starts_with(|c: char| c == '-' || c.is_whitespace()) {
+            return None;
+        }
+        words = rest.trim_start_matches('-').trim_start();
+        let unit = words.split_whitespace().next()?;
+        if !crate::units::names_unit(unit) {
+            return None;
+        }
+    }
+    if !words.chars().any(char::is_alphabetic)
+        || !words.chars().all(|c| {
+            c.is_alphabetic() || c.is_whitespace() || matches!(c, '-' | '_' | '·' | '²' | '³')
+        })
+        || words
+            .split_whitespace()
+            .any(|w| w.eq_ignore_ascii_case("per") || w.eq_ignore_ascii_case("of"))
+    {
+        return None;
+    }
+    let spans = crate::units::extract_measures_spanned(head);
+    if !matches!(spans.as_slice(), [s] if s.start == 0 && s.end == head.len())
+        && !crate::units::number_prefix(head).is_some_and(|(_, end)| end == head.len())
+    {
+        return None;
+    }
+    Some((head, Some(tail)))
+}
+
 struct Parser<'a> {
     sents: &'a [Span],
     src: &'a Source,
@@ -490,7 +642,7 @@ struct Parser<'a> {
     entity_count: usize,
     link_count: usize,
     hyper_count: usize,
-    measure_count: usize,
+    ingest: IngestStats,
 }
 
 impl<'a> Parser<'a> {
@@ -511,7 +663,7 @@ impl<'a> Parser<'a> {
             entity_count: 0,
             link_count: 0,
             hyper_count: 0,
-            measure_count: 0,
+            ingest: IngestStats::default(),
         }
     }
 
@@ -538,7 +690,55 @@ impl<'a> Parser<'a> {
             "E" => self.handle_entity(line_no, raw, rest),
             "L" => self.handle_link(line_no, raw, rest),
             "H" => self.handle_hyper(line_no, raw, rest),
-            "M" => self.handle_measure(line_no, raw, rest),
+            "M" => {
+                self.ingest.emitted_m += 1;
+                self.handle_measure(line_no, raw, rest);
+            }
+            "R" => {
+                let law = self
+                    .cur_stmt_idx
+                    .and_then(|i| self.events.get(i))
+                    .and_then(|e| {
+                        let Event::Statement(st) = e else { return None };
+                        let mut fields = rest.split('|').map(str::trim);
+                        let kind = match fields.next()? {
+                            "sum" => LawKind::Sum,
+                            "product" => LawKind::Product,
+                            "at_most" => LawKind::AtMost,
+                            _ => return None,
+                        };
+                        let result = fields.next()?.to_owned();
+                        let operands = fields
+                            .next()?
+                            .split(';')
+                            .map(|term| {
+                                let term = term.trim();
+                                let sign = match term.as_bytes().first()? {
+                                    b'+' => 1,
+                                    b'-' => -1,
+                                    _ => return None,
+                                };
+                                Some((sign, term[1..].trim().to_owned()))
+                            })
+                            .collect::<Option<Vec<_>>>()?;
+                        let law = PrintedLaw {
+                            statement: st.id.clone(),
+                            kind,
+                            result,
+                            operands,
+                        };
+                        (fields.next().is_none() && law.licensed_by(st)).then_some(law)
+                    });
+                if let Some(law) = law {
+                    self.events.push(Event::Law(law));
+                } else {
+                    self.bad_line(
+                        line_no,
+                        raw,
+                        "R needs signed terms and verbatim labels in its C quote",
+                    );
+                }
+            }
             _ => self.bad_line(line_no, raw, "unknown record tag"),
         }
     }
@@ -912,15 +1112,18 @@ impl<'a> Parser<'a> {
 
     fn handle_measure(&mut self, line_no: usize, raw: &str, rest: &str) {
         let Some(stmt_idx) = self.cur_stmt_idx else {
+            self.ingest.rejected_malformed += 1;
             self.bad_line(line_no, raw, "M before any C");
             return;
         };
         let Some(stmt_id) = self.cur_stmt_id.clone() else {
+            self.ingest.rejected_malformed += 1;
             self.bad_line(line_no, raw, "M before any C");
             return;
         };
         let fields: Vec<&str> = rest.split('|').map(str::trim).collect();
         if fields.len() < 5 {
+            self.ingest.rejected_malformed += 1;
             self.bad_line(
                 line_no,
                 raw,
@@ -931,6 +1134,7 @@ impl<'a> Parser<'a> {
         let (ent_name, metric, kind_raw, period_raw, raw_lit) =
             (fields[0], fields[1], fields[2], fields[3], fields[4]);
         if ent_name.is_empty() || metric.is_empty() || raw_lit.is_empty() {
+            self.ingest.rejected_malformed += 1;
             self.bad_line(line_no, raw, "M requires non-empty entity, metric, literal");
             return;
         }
@@ -944,6 +1148,7 @@ impl<'a> Parser<'a> {
             false
         };
         if !quote_ok {
+            self.ingest.rejected_not_verbatim += 1;
             self.bad_line(
                 line_no,
                 raw,
@@ -951,26 +1156,7 @@ impl<'a> Parser<'a> {
             );
             return;
         }
-        // H2: Rust deterministically parses the ENTIRE raw_lit (no partial-fragment fallback).
         let trimmed_lit = raw_lit.trim();
-        let (lo, hi, unit) = match crate::units::parse_measure(trimmed_lit) {
-            Ok(crate::model::CellValue::Measure { lo, hi, unit }) => {
-                (lo, hi, unit.unwrap_or_else(|| "1".into()))
-            }
-            _ => {
-                let spans = crate::units::extract_measures_spanned(trimmed_lit);
-                if spans.len() == 1 && spans[0].start == 0 && spans[0].end == trimmed_lit.len() {
-                    (spans[0].value, spans[0].value, spans[0].unit.clone())
-                } else {
-                    self.bad_line(
-                        line_no,
-                        raw,
-                        "M literal could not be parsed cleanly as a full finite measure",
-                    );
-                    return;
-                }
-            }
-        };
         let stated = |i: usize| fields.get(i).copied().filter(|s| !is_dummy(s) && *s != "?");
         // v3.0 rows carry `per` and `net_of` in separate fields plus a cue. Rows with 5-7
         // fields keep the v2.0 meaning, where field 6 is `per` for ratios and `net_of` otherwise.
@@ -981,9 +1167,30 @@ impl<'a> Parser<'a> {
             "f" | "flow" => Shape::Flow,
             "i" | "intensive" | "ratio" => Shape::Intensive,
             _ => {
+                self.ingest.rejected_bad_kind += 1;
                 self.bad_line(line_no, raw, "M kind must be stock, flow, or intensive");
                 return;
             }
+        };
+        let Some((literal, inferred_per)) =
+            literal_component(trimmed_lit, shape == Shape::Intensive)
+        else {
+            self.ingest.rejected_raw_unparseable += 1;
+            self.bad_line(
+                line_no,
+                raw,
+                "M literal could not be parsed cleanly as a full finite measure",
+            );
+            return;
+        };
+        let Some((lo, hi, mut unit)) = finite_measure(literal) else {
+            self.ingest.rejected_raw_unparseable += 1;
+            self.bad_line(
+                line_no,
+                raw,
+                "M literal could not be parsed cleanly as a full finite measure",
+            );
+            return;
         };
         // A percentage is a ratio whatever the observer called it. `pp` and `bps` are not touched:
         // they also measure changes.
@@ -1009,6 +1216,12 @@ impl<'a> Parser<'a> {
                 }),
             ),
         };
+        if unit == "1"
+            && let Some(e) = cited
+            && let Some(currency) = grounding::currency(self.text, e, literal, metric)
+        {
+            unit = currency.to_owned();
+        }
         let parse_pd = |s: &str| {
             let pd = PartialDate(s.trim().to_owned());
             pd.to_end_ts().map(|_| pd)
@@ -1026,12 +1239,13 @@ impl<'a> Parser<'a> {
                 QuantityKind::Flow { from, to }
             }
             Shape::Intensive => QuantityKind::Intensive {
-                per: stated(6).unwrap_or("unit").to_owned(),
+                per: stated(6).or(inferred_per).unwrap_or("unit").to_owned(),
                 at: dates.and_then(parse_pd),
                 weight: None,
             },
         };
         let Some(entity) = self.resolve_endpoint(ent_name) else {
+            self.ingest.rejected_ambiguous_entity += 1;
             self.bad_line(line_no, raw, "ambiguous M entity");
             return;
         };
@@ -1044,6 +1258,7 @@ impl<'a> Parser<'a> {
         let per_denominator = explicit_layout
             .then(|| stated(6))
             .flatten()
+            .or(inferred_per)
             .map(str::to_owned);
         // A cue may itself contain `|` (table rows), so it takes everything that is left.
         let cue = rest
@@ -1058,8 +1273,8 @@ impl<'a> Parser<'a> {
                 net_of.insert(item.to_ascii_lowercase());
             }
         }
-        self.measure_count += 1;
-        let id = MeasurementId(format!("{}_m{}", self.id_prefix, self.measure_count));
+        self.ingest.stored_m += 1;
+        let id = MeasurementId(format!("{}_m{}", self.id_prefix, self.ingest.stored_m));
         self.events.push(Event::Measurement(Measurement {
             id,
             statement: stmt_id,
@@ -1212,8 +1427,20 @@ pub fn parse_window(
     prefix: &str,
     w: Window,
 ) -> (Vec<Event>, Vec<BadLine>) {
+    let (events, bad, _) = parse_window_with_stats(reply, spans, src, text, prefix, w);
+    (events, bad)
+}
+
+pub fn parse_window_with_stats(
+    reply: &str,
+    spans: &[Span],
+    src: &Source,
+    text: &str,
+    prefix: &str,
+    w: Window,
+) -> (Vec<Event>, Vec<BadLine>, IngestStats) {
     let local = &spans[w.first - 1..w.last];
-    let (mut events, bad) = parse_lines(reply, local, src, text, prefix);
+    let (mut events, bad, mut stats) = parse_lines_with_stats(reply, local, src, text, prefix);
     let end = spans[w.own_last - 1].end;
     let mut owned = BTreeSet::new();
     let mut owned_links = BTreeSet::new();
@@ -1224,11 +1451,20 @@ pub fn parse_window(
         Event::Link(l) => owned.contains(&l.statement) && owned_links.insert(l.id.clone()),
         Event::LinkAttr(a) => owned_links.contains(&a.link),
         Event::HyperLink(h) => owned.contains(&h.statement),
-        Event::Measurement(m) => owned.contains(&m.statement),
+        Event::Measurement(m) => {
+            let keep = owned.contains(&m.statement);
+            // Overlap is context owned by the next window, not a second observation.
+            if !keep {
+                stats.rejected_outside_window += 1;
+                stats.stored_m -= 1;
+            }
+            keep
+        }
+        Event::Law(l) => owned.contains(&l.statement),
         Event::Frame(f) => owned.contains(&f.statement),
         _ => true,
     });
-    (events, bad)
+    (events, bad, stats)
 }
 
 /// Canonical IDs are chosen in input order, independent of worker completion order.

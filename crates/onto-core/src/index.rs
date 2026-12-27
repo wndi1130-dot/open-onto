@@ -303,6 +303,7 @@ fn project_event(
             ("h", h.statement.as_str())
         }
         Event::Measurement(m) => ("m", m.statement.as_str()),
+        Event::Law(l) => ("law", l.statement.as_str()),
         Event::Frame(f) => ("f", f.statement.as_str()),
         Event::ScaleAnchor(a) => ("z", a.entity.as_str()),
         Event::Item(_)

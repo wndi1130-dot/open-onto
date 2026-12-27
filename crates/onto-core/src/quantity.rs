@@ -24,12 +24,16 @@ pub(crate) struct Slot {
     pub net_of: BTreeSet<String>,
     pub kind: &'static str,
     pub per: String,
+    pub arm: String,
+    pub cohort: String,
     pub dim: Dim,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct Reading<'a> {
     pub m: &'a Measurement,
+    pub exact: Option<crate::rat::BoxQ>,
+    pub coarse: Option<crate::rat::BoxQ>,
     /// Rounding interval in canonical units.
     pub value: Interval,
     /// Denominator as the source writes it; [`Slot::per`] may use an acronym.
@@ -37,8 +41,9 @@ pub(crate) struct Reading<'a> {
     pub topic: BTreeSet<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Index<'a> {
+    pub placed: BTreeMap<&'a MeasurementId, Placed>,
     pub slots: BTreeMap<Slot, Vec<Reading<'a>>>,
     /// Undated specifications of a metric that also has dated readings, each with a stated basis.
     /// They are compared with nothing and only show that two bases exist (nameplate, audited).
@@ -87,16 +92,22 @@ pub(crate) enum Place {
     Underkeyed,
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct Placed {
     pub home: Home,
     pub place: Place,
 }
 
 /// Canonical rounding interval and dimension of a record.
-fn canonical_value(m: &Measurement) -> Result<(Interval, Dim), units::UnitError> {
-    let u = units::parse_unit(&m.unit)?;
+fn canonical_value(m: &Measurement, q: &Quotient) -> Result<(Interval, Dim), units::UnitError> {
+    let u = units::parse_unit(q.effective_unit(m))?;
     let iv = if m.lo == m.hi {
-        units::literal_interval(&m.raw, m.lo)?
+        let literal = crate::extract::literal_component(
+            &m.raw,
+            matches!(m.kind, QuantityKind::Intensive { .. }),
+        )
+        .map_or(m.raw.as_str(), |p| p.0);
+        units::literal_interval(literal, m.lo)?
     } else {
         Interval::new(m.lo, m.hi)?
     };
@@ -134,8 +145,7 @@ fn moves(m: &Measurement, st: &Statement) -> bool {
     }
 }
 
-fn place_of(m: &Measurement, st: &Statement, home: &Home) -> Place {
-    let info = m.period_info();
+fn place_of(m: &Measurement, st: &Statement, home: &Home, info: PeriodInfo) -> Place {
     if !m.period_grounded {
         return Place::Skipped;
     }
@@ -166,8 +176,9 @@ pub(crate) fn place<'a>(s: &'a State, q: &Quotient) -> BTreeMap<&'a MeasurementI
         if within(s, &m.statement, None)
             && let Some(st) = s.statements.get(&m.statement)
         {
-            let home = q.home(s, m);
-            let place = place_of(m, st, &home);
+            let info = m.period_info();
+            let home = q.home(s, m, &info);
+            let place = place_of(m, st, &home, info);
             out.insert(&m.id, Placed { home, place });
         }
     }
@@ -183,6 +194,8 @@ pub(crate) fn place<'a>(s: &'a State, q: &Quotient) -> BTreeMap<&'a MeasurementI
         &'k BTreeSet<String>,
         &'k str,
         &'k SourceId,
+        &'k str,
+        &'k str,
     );
     let mut undated = BTreeMap::<Key<'_>, Vec<(&Measurement, Interval)>>::new();
     for m in s.measurements.values() {
@@ -190,7 +203,12 @@ pub(crate) fn place<'a>(s: &'a State, q: &Quotient) -> BTreeMap<&'a MeasurementI
         let Some(st) = s.statements.get(&m.statement) else {
             continue;
         };
-        let headed = matches!(m.period_info().via, Some(PeriodVia::Column { .. }));
+        let headed = matches!(
+            m.period_note.as_ref().map(|n| n.via),
+            Some(
+                PeriodVia::Column { .. } | PeriodVia::DocHeader { .. } | PeriodVia::Heading { .. }
+            )
+        );
         let (shared, period) = match &p.place {
             Place::Dated(key) => (headed, key.as_str()),
             Place::Unstated => (!crate::horizon::dates_itself(st), ""),
@@ -201,7 +219,7 @@ pub(crate) fn place<'a>(s: &'a State, q: &Quotient) -> BTreeMap<&'a MeasurementI
         if m.period_grounded
             && shared
             && let Some(source) = only_source(st)
-            && let Ok((value, dim)) = canonical_value(m)
+            && let Ok((value, dim)) = canonical_value(m, q)
         {
             let h = &p.home;
             undated
@@ -214,6 +232,8 @@ pub(crate) fn place<'a>(s: &'a State, q: &Quotient) -> BTreeMap<&'a MeasurementI
                     &h.definition.net_of,
                     period,
                     source,
+                    &h.definition.arm,
+                    &h.definition.cohort,
                 ))
                 .or_default()
                 .push((m, value));
@@ -260,17 +280,30 @@ pub(crate) fn mid(v: Interval) -> f64 {
 
 impl<'a> Index<'a> {
     pub fn build(s: &'a State, scope: Option<&InquiryId>) -> Self {
-        let quotient = Quotient::from_state(s);
-        let mut placed = place(s, &quotient);
+        Self::with_texts(s, scope, &BTreeMap::new())
+    }
+
+    pub fn with_texts(
+        s: &'a State,
+        scope: Option<&InquiryId>,
+        texts: &BTreeMap<SourceId, String>,
+    ) -> Self {
+        let quotient = Quotient::with_texts(s, texts);
+        let placed = place(s, &quotient);
         let mut out = Self {
+            placed,
             quotient,
             ..Self::default()
         };
+        // Independent observers often quote exactly the same literal. Its
+        // two rational boxes depend on the raw, effective unit, type and
+        // stored bounds, never on observer, statement or source identity.
+        let mut boxes = BTreeMap::new();
         for m in s.measurements.values() {
             if !within(s, &m.statement, scope) {
                 continue;
             }
-            let Some(Placed { home, place }) = placed.remove(&m.id) else {
+            let Some(Placed { home, place }) = out.placed.get(&m.id).cloned() else {
                 continue;
             };
             let (period, nameplate) = match place {
@@ -292,11 +325,35 @@ impl<'a> Index<'a> {
                     continue;
                 }
             };
-            let Ok((value, dim)) = canonical_value(m) else {
+            let Definition {
+                kind,
+                net_of,
+                per,
+                arm,
+                cohort,
+            } = home.definition;
+            let unit = out.quotient.effective_unit(m);
+            let key = (
+                m.raw.as_str(),
+                unit,
+                m.lo.to_bits(),
+                m.hi.to_bits(),
+                matches!(m.kind, QuantityKind::Intensive { .. }),
+            );
+            let cached = boxes.entry(key).or_insert_with(|| {
+                let (value, dim) = canonical_value(m, &out.quotient).ok()?;
+                Some((
+                    value,
+                    dim,
+                    crate::rat::BoxQ::measurement(m, unit, false).ok(),
+                    crate::rat::BoxQ::measurement(m, unit, true).ok(),
+                ))
+            });
+            let Some((value, dim, exact, coarse)) = cached.clone() else {
                 out.skipped_unit += usize::from(!nameplate);
                 continue;
             };
-            let Definition { kind, net_of, per } = home.definition;
+            let value = exact.map_or(value, crate::rat::BoxQ::display_interval);
             let slots = if nameplate {
                 &mut out.nameplates
             } else {
@@ -311,11 +368,15 @@ impl<'a> Index<'a> {
                     net_of,
                     kind,
                     per,
+                    arm,
+                    cohort,
                     dim,
                 })
                 .or_default()
                 .push(Reading {
                     m,
+                    exact,
+                    coarse,
                     value,
                     shown_per: home.shown_per,
                     topic: home.topic,
@@ -354,6 +415,8 @@ impl<'a> Index<'a> {
             net_of: BTreeSet::new(),
             kind: "",
             per: String::new(),
+            arm: String::new(),
+            cohort: String::new(),
             dim: Dim {
                 si: [i8::MIN; 7],
                 custom: BTreeMap::new(),
@@ -428,13 +491,17 @@ pub(crate) fn partitions(
 /// `close = open + inflow - outflow` over one flow window. A leg nobody stated is `None`.
 #[derive(Debug, Clone)]
 pub(crate) struct Bridge {
+    pub clock: BridgeClock,
     pub entity: EntityId,
     pub metric: String,
-    pub basis: String,
     pub window: String,
     pub start: i64,
     pub end: i64,
     pub legs: BTreeMap<&'static str, (Interval, Vec<StatementId>)>,
+    pub slots: BTreeMap<&'static str, Slot>,
+    pub series: Slot,
+    /// Legs where 2+ distinct metric labels had overlapping intervals (requires a Cost-1 premise).
+    pub merged_legs: Vec<&'static str>,
 }
 
 impl Bridge {
@@ -467,7 +534,7 @@ impl Bridge {
 }
 
 /// Which leg a flow states, judged by the words left after removing the stock's own name.
-fn flow_leg(stock: &str, flow: &str) -> Option<&'static str> {
+pub(crate) fn flow_leg(stock: &str, flow: &str) -> Option<&'static str> {
     let own: BTreeSet<&str> = stock.split(' ').collect();
     let words: BTreeSet<&str> = flow.split(' ').collect();
     if own.is_empty() || !own.is_subset(&words) {
@@ -490,76 +557,244 @@ fn flow_leg(stock: &str, flow: &str) -> Option<&'static str> {
 
 const DAY_MS: i64 = 86_400_000;
 
-/// Windows where at least one stated flow names a stated stock and the dates line up.
+/// Instants in different calendars are never compared. For a labeled year
+/// we can compare ordinal months, without inventing a Gregorian closing day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BridgeClock {
+    Civil,
+    Labelled(crate::period::Cal),
+    Split(crate::period::Cal),
+}
+
+fn bridge_span(key: &str) -> Option<(BridgeClock, i64, i64)> {
+    use crate::period::{Cal, Cell, Part, Period};
+    let (from, to) = key.split_once("..").unwrap_or((key, key));
+    if let (Some(first), Some(last)) = (
+        PartialDate(from.into()).to_start_ts(),
+        PartialDate(to.into()).to_end_ts(),
+    ) {
+        return (first.0 <= last.0).then_some((BridgeClock::Civil, first.0, last.0));
+    }
+    let month = |c: Cell, end: bool| {
+        let (start, width) = match c.part {
+            Part::Year => (0, 12),
+            Part::Half(h) => ((h - 1) * 6, 6),
+            Part::Quarter(q) => ((q - 1) * 3, 3),
+            Part::Month(m) => (m - 1, 1),
+            Part::Day(..) => return None,
+        };
+        Some(i64::from(c.year) * 12 + i64::from(start + if end { width - 1 } else { 0 }))
+    };
+    match crate::period::parse_key(key)?.period {
+        Period::SplitYear {
+            cal, start_year, ..
+        } => Some((
+            BridgeClock::Split(cal),
+            i64::from(start_year),
+            i64::from(start_year),
+        )),
+        Period::At(c) if c.cal != Cal::Civil => Some((
+            BridgeClock::Labelled(c.cal),
+            month(c, true)?,
+            month(c, true)?,
+        )),
+        Period::Over(a, b) | Period::Range { start: a, end: b }
+            if a.cal != Cal::Civil && a.cal == b.cal =>
+        {
+            Some((
+                BridgeClock::Labelled(a.cal),
+                month(a, false)?,
+                month(b, true)?,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Opening and closing qualify a balance, not the underlying stock name.
+/// Strip one role marker at an edge only, retaining the complete remaining stem.
+pub(crate) fn stock_name(metric: &str) -> (&str, Option<&'static str>) {
+    for (prefix, suffix, role) in [
+        ("opening ", " opening", "open"),
+        ("closing ", " closing", "close"),
+    ] {
+        if let Some(rest) = metric
+            .strip_prefix(prefix)
+            .or_else(|| metric.strip_suffix(suffix))
+            && !rest.is_empty()
+        {
+            return (rest, Some(role));
+        }
+    }
+    (metric, None)
+}
+
 pub(crate) fn bridges(index: &Index<'_>) -> Vec<Bridge> {
-    type Series<'k> = (&'k EntityId, &'k str, &'k BTreeSet<String>, &'k Dim);
-    let mut stocks = BTreeMap::<Series<'_>, BTreeMap<&str, Vec<(i64, &Slot)>>>::new();
-    for slot in index.slots.keys().filter(|k| k.kind == "stock") {
-        if let Some(at) = PartialDate(slot.period.clone()).to_end_ts() {
-            stocks
-                .entry((&slot.entity, &slot.basis, &slot.net_of, &slot.dim))
-                .or_default()
-                .entry(&slot.metric)
-                .or_default()
-                .push((at.0, slot));
+    bridge_candidates(index, false)
+}
+
+/// Same dimensions, scope and stem in a single window. Relaxation is a
+/// separate, explicitly priced search, never used by the ordinary scale audit.
+pub(crate) fn bridge_candidates(index: &Index<'_>, relax_basis: bool) -> Vec<Bridge> {
+    trace_bridges(index, relax_basis, |_, _, _| {})
+}
+
+pub(crate) fn trace_bridges(
+    index: &Index<'_>,
+    relax_basis: bool,
+    mut ambiguous: impl FnMut(&Slot, &'static str, bool),
+) -> Vec<Bridge> {
+    let series = |k: &Slot| {
+        let mut key = k.clone();
+        key.metric.clear();
+        key.kind = "";
+        key.period.clear();
+        if relax_basis {
+            key.basis = crate::facet::reality(&k.basis)
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(" ");
         }
+        key
+    };
+    type ByStem<'a> = BTreeMap<&'a str, Vec<(&'a Slot, Option<&'static str>)>>;
+    let mut stocks = BTreeMap::<Slot, ByStem<'_>>::new();
+    for slot in index
+        .slots
+        .keys()
+        .filter(|k| k.kind == "stock" && !k.period.is_empty())
+    {
+        let (stem, role) = stock_name(&slot.metric);
+        stocks
+            .entry(series(slot))
+            .or_default()
+            .entry(stem)
+            .or_default()
+            .push((slot, role));
     }
-    let mut out = BTreeMap::<(EntityId, String, String, i64, i64), Bridge>::new();
+    type Candidates<'a> = BTreeMap<&'static str, BTreeSet<&'a Slot>>;
+    let mut groups = BTreeMap::<(Slot, i64, i64), Candidates<'_>>::new();
     for slot in index.slots.keys().filter(|k| k.kind == "flow") {
-        let Some(metrics) =
-            stocks.get(&(&slot.entity, slot.basis.as_str(), &slot.net_of, &slot.dim))
-        else {
+        let family = series(slot);
+        let Some(metrics) = stocks.get(&family) else {
             continue;
         };
-        let (from, to) = slot
-            .period
-            .split_once("..")
-            .unwrap_or((&slot.period, &slot.period));
-        let (Some(start), Some(end)) = (
-            PartialDate(from.to_owned()).to_start_ts(),
-            PartialDate(to.to_owned()).to_end_ts(),
-        ) else {
+        let Some((clock, start, end)) = bridge_span(&slot.period) else {
             continue;
         };
-        for (metric, dated) in metrics {
-            let Some(leg) = flow_leg(metric, &slot.metric) else {
+        for (&stem, dated) in metrics {
+            let Some(leg) = flow_leg(stem, &slot.metric) else {
                 continue;
             };
-            let Some(value) = index.agreed(slot) else {
-                continue;
+            let window = Slot {
+                metric: stem.into(),
+                period: slot.period.clone(),
+                ..family.clone()
             };
-            let bridge = out
-                .entry((
-                    slot.entity.clone(),
-                    (*metric).to_owned(),
-                    slot.basis.clone(),
-                    start.0,
-                    end.0,
-                ))
-                .or_insert_with(|| {
-                    let mut legs = BTreeMap::new();
-                    // An opening balance dated the day before the window or its first day.
-                    for (name, target) in [("open", start.0), ("close", end.0)] {
-                        if let Some(found) = dated
-                            .iter()
-                            .find(|(at, _)| (at - target).abs() <= DAY_MS)
-                            .and_then(|(_, k)| index.agreed(k))
-                        {
-                            legs.insert(name, found);
-                        }
+            let by_leg = groups.entry((window, start, end)).or_default();
+            if by_leg.is_empty() {
+                for &(stock, role) in dated {
+                    let Some((other, _, at)) = bridge_span(&stock.period) else {
+                        continue;
+                    };
+                    if other != clock {
+                        continue;
                     }
-                    Bridge {
-                        entity: slot.entity.clone(),
-                        metric: (*metric).to_owned(),
-                        basis: slot.basis.clone(),
-                        window: slot.period.clone(),
-                        start: start.0,
-                        end: end.0,
-                        legs,
+                    // A previous close (or an opening dated at the prior closing boundary, e.g. 2023-12-31 for 2024)
+                    // supplies the opening leg. An explicitly named opening is never used as the closing balance.
+                    let prev = at.checked_add(1) == Some(start);
+                    let first = clock == BridgeClock::Civil && at >= start && at - start < DAY_MS;
+                    let same = stock.period == slot.period;
+                    if prev || (first && role != Some("close")) || (same && role == Some("open")) {
+                        by_leg.entry("open").or_default().insert(stock);
+                    } else if at == end && role != Some("open") {
+                        by_leg.entry("close").or_default().insert(stock);
                     }
-                });
-            bridge.legs.entry(leg).or_insert(value);
+                }
+            }
+            by_leg.entry(leg).or_default().insert(slot);
         }
     }
-    out.into_values().collect()
+    groups
+        .into_iter()
+        .filter_map(|((key, start, end), by_leg)| {
+            // Do not choose one of several plausible legs or assume a disjoint
+            // reading is missing. Either would manufacture a closure.
+            let mut slots = BTreeMap::new();
+            let mut legs = BTreeMap::new();
+            let mut merged_legs = Vec::new();
+            let mut blocked = Vec::new();
+            let complete = by_leg.contains_key("open")
+                && by_leg.contains_key("close")
+                && (by_leg.contains_key("net")
+                    || by_leg.contains_key("inflow") && by_leg.contains_key("outflow"));
+            let mut bases = by_leg.values().flatten().map(|k| &k.basis);
+            let distinct =
+                !relax_basis || bases.next().is_some_and(|b| bases.any(|other| b != other));
+            for (name, candidates) in by_leg {
+                let agreed: Vec<(&Slot, (Interval, Vec<StatementId>))> = candidates
+                    .iter()
+                    .filter_map(|&slot| index.agreed(slot).map(|a| (slot, a)))
+                    .collect();
+                if agreed.len() != candidates.len() || agreed.is_empty() {
+                    blocked.push(name);
+                    continue;
+                }
+                let mut lo = f64::NEG_INFINITY;
+                let mut hi = f64::INFINITY;
+                let mut stmts = BTreeSet::new();
+                for (_, (iv, ss)) in &agreed {
+                    lo = lo.max(iv.lo);
+                    hi = hi.min(iv.hi);
+                    stmts.extend(ss.iter().cloned());
+                }
+                // F4 + H4: Agreeing synonym legs corroborate conditionally (marked in `merged_legs`
+                // so balance.rs prices them at Cost >= 1 rather than Cost-0); disagreeing legs abort.
+                if candidates.len() != 1 {
+                    if lo > hi {
+                        blocked.push(name);
+                        continue;
+                    }
+                    merged_legs.push(name);
+                }
+                let slot = agreed[0].0;
+                legs.insert(name, (Interval { lo, hi }, stmts.into_iter().collect()));
+                slots.insert(name, slot.clone());
+            }
+            if !blocked.is_empty() {
+                if distinct {
+                    for &leg in &blocked {
+                        // Changing a note in addition to disambiguating a
+                        // reading would be a second required resolution.
+                        ambiguous(&key, leg, !relax_basis && complete && blocked.len() == 1);
+                    }
+                }
+                return None;
+            }
+            if relax_basis
+                && slots
+                    .values()
+                    .map(|k| &k.basis)
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    < 2
+            {
+                return None;
+            }
+            let mut series = key.clone();
+            series.period.clear();
+            Some(Bridge {
+                clock: bridge_span(&key.period)?.0,
+                entity: key.entity,
+                metric: key.metric,
+                window: key.period,
+                start,
+                end,
+                legs,
+                slots,
+                series,
+                merged_legs,
+            })
+        })
+        .collect()
 }

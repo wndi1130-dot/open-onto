@@ -129,7 +129,7 @@ pub fn extract_source(
     source: &Source,
     body: &str,
     scope: Option<&InquiryId>,
-) -> Result<Vec<BadLine>, String> {
+) -> Result<(Vec<BadLine>, IngestStats), String> {
     let llm = provider(&store.root)?;
     let mut st = store.load_state().map_err(|e| e.to_string())?;
     let before = st.clone();
@@ -143,6 +143,9 @@ pub fn extract_source(
     let mut logs = Vec::new();
     let mut chunks = Vec::new();
     let mut bad = Vec::new();
+    let mut ingest = IngestStats::default();
+    let mut window_accounts = BTreeMap::new();
+    let mut measured_by = BTreeMap::new();
     let mut failed = false;
     let mut partial = std::collections::BTreeSet::new();
     let mut partial_links = std::collections::BTreeSet::new();
@@ -202,11 +205,21 @@ pub fn extract_source(
                     run.detail
                         .insert("reasoning_tokens".into(), u.reasoning_tokens.to_string());
                     run.detail.insert("finish_reason".into(), u.finish_reason);
-                    let (mut events, mut errors) =
-                        extract::parse_window(&r.text, &spans, source, body, &new_id("st"), w);
+                    let (mut events, mut errors, stats) = extract::parse_window_with_stats(
+                        &r.text,
+                        &spans,
+                        source,
+                        body,
+                        &new_id("st"),
+                        w,
+                    );
+                    window_accounts.insert(logs.len(), stats);
                     for e in &mut events {
                         match e {
-                            Event::Measurement(m) => m.lineage = Some(family.clone()),
+                            Event::Measurement(m) => {
+                                measured_by.insert(m.id.clone(), logs.len());
+                                m.lineage = Some(family.clone());
+                            }
                             // This window's run is the next event to be logged.
                             Event::Statement(s) if !truncated => {
                                 runs.insert(s.id.clone(), logs.len());
@@ -272,6 +285,7 @@ pub fn extract_source(
             Event::LinkAttr(a) => partial_links.contains(&a.link),
             Event::HyperLink(h) => partial.contains(&h.statement),
             Event::Measurement(m) => partial.contains(&m.statement),
+            Event::Law(l) => partial.contains(&l.statement),
             Event::Frame(f) => partial.contains(&f.statement),
             _ => false,
         };
@@ -324,14 +338,51 @@ pub fn extract_source(
             logs.push(e);
         }
     }
-    if let Some(block) = observe::assemble(&before, llm.model_id(), &logs, &runs) {
+    // Reconcile against the actual admitted events, not the parser's tentative
+    // list. Queued statements cannot supply live measurements.
+    let mut stored = BTreeMap::<usize, usize>::new();
+    for ev in &logs {
+        if let Event::Measurement(m) = ev
+            && let Some(&at) = measured_by.get(&m.id)
+        {
+            *stored.entry(at).or_default() += 1;
+        }
+    }
+    for (at, mut stats) in window_accounts {
+        let n = stored.get(&at).copied().unwrap_or_default();
+        stats.rejected_unadmitted = stats
+            .stored_m
+            .checked_sub(n)
+            .ok_or("extra stored measurement")?;
+        stats.stored_m = n;
+        ingest.merge(stats).ok_or("unbalanced ingest account")?;
+        let Some(Event::LlmRun(run)) = logs.get_mut(at) else {
+            return Err("missing run for measurements".into());
+        };
+        run.detail.insert(
+            "ingest".into(),
+            serde_json::to_string(&stats).map_err(|e| e.to_string())?,
+        );
+    }
+    if let Some(mut block) = observe::assemble(&before, llm.model_id(), &logs, &runs) {
+        // Successful v4 extractions carry their counts in the existing run detail map.
+        // Preserve losses explicitly with the observer when it accounts for every row.
+        if ingest.rejected_m() > 0
+            && ingest.stored_m
+                == logs
+                    .iter()
+                    .filter(|e| matches!(e, Event::Measurement(_)))
+                    .count()
+        {
+            block.ingest = Some(ingest);
+        }
         logs.push(Event::Observations(block));
     }
     commit(store, by, logs);
     if failed {
         return Err("one or more extraction windows failed; see LlmRun".into());
     }
-    Ok(bad)
+    Ok((bad, ingest))
 }
 
 fn auto_check(
@@ -816,7 +867,11 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Value, String> {
             horizon,
             finding,
             source_cluster,
+            ..
         } => {
+            let spec = spec.ok_or("expect registration requires a specification")?;
+            let p = p.ok_or("expect registration requires --p")?;
+            let kind = kind.as_deref().unwrap_or("human");
             let target_kind = match kind.to_ascii_lowercase().replace(['-', '_'], "").as_str() {
                 "link" | "linkappears" => ExpectKind::LinkAppears,
                 "numeric" | "numericrange" => ExpectKind::NumericRange,

@@ -193,18 +193,17 @@ fn audit_chains(s: &State, bridges: &[quantity::Bridge], out: &mut Vec<AuditFind
         lo: f64::MIN / 4.0,
         hi: f64::MAX / 4.0,
     };
-    let mut series = BTreeMap::<(&EntityId, &str, &str), Vec<&quantity::Bridge>>::new();
+    let mut series =
+        BTreeMap::<(quantity::BridgeClock, &quantity::Slot), Vec<&quantity::Bridge>>::new();
     for b in bridges {
         let missing = b.missing();
         if missing.iter().all(|m| matches!(*m, "open" | "close")) {
-            series
-                .entry((&b.entity, &b.metric, &b.basis))
-                .or_default()
-                .push(b);
+            series.entry((b.clock, &b.series)).or_default().push(b);
         }
     }
     let mut ran = 0;
-    for ((entity, metric, _), mut windows) in series {
+    for ((_, key), mut windows) in series {
+        let (entity, metric) = (&key.entity, &key.metric);
         windows.sort_by_key(|b| (b.start, b.end));
         let mut cells: Vec<LatticeCell> = Vec::new();
         let mut relations = Vec::new();
@@ -244,7 +243,7 @@ fn audit_chains(s: &State, bridges: &[quantity::Bridge], out: &mut Vec<AuditFind
                 reval,
             });
             if let Some((end, last, stated)) = previous
-                && (b.start - end).abs() <= 1
+                && end.checked_add(1) == Some(b.start)
                 && !stated
                 && b.leg("open").is_none()
             {
@@ -279,129 +278,32 @@ fn audit_chains(s: &State, bridges: &[quantity::Bridge], out: &mut Vec<AuditFind
     ran
 }
 
-/// Mix-shift decomposition for wholes whose reported parts have a rate and a weight at two dates.
-/// The weight is the count named by the rate's denominator, or the linked weight measurement.
+/// Replay the same strict, interval-tested comparison used by packet generation.
 fn audit_mix_shift(
     s: &State,
     scope: Option<&InquiryId>,
     index: &quantity::Index<'_>,
     out: &mut Vec<AuditFinding>,
 ) -> usize {
-    use quantity::{Slot, mid, overlap};
-    let weight = |slot: &Slot| -> Option<f64> {
-        let readings = index.slots.get(slot)?;
-        let linked = readings.iter().find_map(|r| match &r.m.kind {
-            QuantityKind::Intensive {
-                weight: Some(w), ..
-            } => s.measurements.get(w),
-            _ => None,
+    let report = crate::contrast::scan(s, scope, index);
+    for r in report.reversals {
+        out.push(AuditFinding {
+            code: AuditCode::MixReversal,
+            level: Severity::Info,
+            arithmetic: format!(
+                "{} {}. {}",
+                causal::name(s, &r.entity),
+                r.metric,
+                r.explanation()
+            ),
+            statements: r.statements,
+            residual: None,
         });
-        if let Some(w) = linked {
-            let u = units::parse_unit(&w.unit).ok()?;
-            return Some(0.5 * (w.lo + w.hi) * u.scale);
-        }
-        let mut counts = index.of_entity(&slot.entity).filter(|(k, _)| {
-            !slot.per.is_empty()
-                && k.kind != "intensive"
-                && k.metric == slot.per
-                && k.period == slot.period
-        });
-        let (_, found) = counts.next()?;
-        counts
-            .next()
-            .is_none()
-            .then(|| quantity::agreed(found).map(|(v, _)| mid(v)))?
-    };
-    let mut ran = 0;
-    for (whole, parts) in quantity::partitions(s, scope, &index.quotient) {
-        // Rate definitions reported by any part, with the periods they are reported for.
-        let mut periods = BTreeMap::<Slot, BTreeSet<(i64, String)>>::new();
-        for part in &parts {
-            for (k, _) in index.of_entity(part).filter(|(k, _)| k.kind == "intensive") {
-                if let Some(t) = PartialDate(k.period.clone()).to_start_ts() {
-                    periods
-                        .entry(Slot {
-                            entity: whole.clone(),
-                            period: String::new(),
-                            ..k.clone()
-                        })
-                        .or_default()
-                        .insert((t.0, k.period.clone()));
-                }
-            }
-        }
-        for (definition, dates) in periods {
-            let dates: Vec<String> = dates.into_iter().map(|d| d.1).collect();
-            for pair in dates.windows(2) {
-                let mut rows = Vec::new();
-                let mut ids = BTreeSet::new();
-                let mut firm = true;
-                for part in &parts {
-                    let at = |period: &String| Slot {
-                        entity: part.clone(),
-                        period: period.clone(),
-                        ..definition.clone()
-                    };
-                    let (a, b) = (at(&pair[0]), at(&pair[1]));
-                    let (Some((r0, i0)), Some((r1, i1))) = (index.agreed(&a), index.agreed(&b))
-                    else {
-                        continue;
-                    };
-                    let (Some(w0), Some(w1)) = (weight(&a), weight(&b)) else {
-                        // One unweighted part makes the decomposition incomplete.
-                        rows.clear();
-                        break;
-                    };
-                    firm &= !overlap(r0, r1);
-                    ids.extend(i0.into_iter().chain(i1));
-                    rows.push((causal::name(s, part).to_owned(), w0, mid(r0), w1, mid(r1)));
-                }
-                let total = |f: fn(&(String, f64, f64, f64, f64)) -> f64| -> f64 {
-                    rows.iter().map(f).sum()
-                };
-                let (t0, t1) = (total(|r| r.1), total(|r| r.3));
-                if rows.len() < 2 || t0 <= 0.0 || t1 <= 0.0 {
-                    continue;
-                }
-                let groups: Vec<SimpsonSubgroup> = rows
-                    .into_iter()
-                    .map(|(name, w0, r0, w1, r1)| SimpsonSubgroup {
-                        name,
-                        share_t0: w0 / t0,
-                        rate_t0: r0,
-                        share_t1: w1 / t1,
-                        rate_t1: r1,
-                    })
-                    .collect();
-                let Ok(mix) = audit_simpson_mix_shift(&groups) else {
-                    continue;
-                };
-                ran += 1;
-                if mix.reversal && firm {
-                    out.push(AuditFinding {
-                        code: AuditCode::MixReversal,
-                        level: Severity::Warning,
-                        statements: ids.into_iter().collect(),
-                        arithmetic: format!(
-                            "{} '{}' {} to {}: every reported part moved one way, yet together they moved {:+.6} (rate effect {:+.6}, mix effect {:+.6})",
-                            causal::name(s, &whole),
-                            definition.metric,
-                            pair[0],
-                            pair[1],
-                            mix.total_delta,
-                            mix.rate_effect,
-                            mix.mix_effect
-                        ),
-                        residual: None,
-                    });
-                }
-            }
-        }
     }
-    ran
+    report.checked
 }
 
-/// Run scale, double-deduction, surrogate-leap, intensive-sum, and scale-bridge audits on a vault.
+/// Run the deterministic checks for one vault.
 pub fn audit_vault(s: &State, scope: Option<&InquiryId>) -> Vec<AuditFinding> {
     audit_vault_covered(s, scope).0
 }

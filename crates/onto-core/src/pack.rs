@@ -50,18 +50,39 @@ pub struct Separator {
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
-pub enum BundleKind {
+pub enum BundleKind<T = std::convert::Infallible> {
     /// Readings that cannot all be right. Any answer that touches one has to face it.
     #[default]
     Tension,
     /// Readings that are all right because they measure different things.
     Distinction,
+    // A v3 caller that explicitly accepts the old two-case enum can still
+    // match it exhaustively. A v4 witness uses the inhabited extension below.
+    #[serde(untagged)]
+    Advisory(T),
 }
 
-impl BundleKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Advisory {
+    Fork,
+    Reversal,
+}
+
+pub type FindingKind = BundleKind<Advisory>;
+
+impl BundleKind<Advisory> {
+    #[allow(non_upper_case_globals)]
+    pub const Fork: Self = Self::Advisory(Advisory::Fork);
+    #[allow(non_upper_case_globals)]
+    pub const Reversal: Self = Self::Advisory(Advisory::Reversal);
     fn is_tension(&self) -> bool {
         *self == Self::Tension
     }
+}
+
+fn zero(n: &u8) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -69,11 +90,21 @@ pub struct WitnessBundle {
     pub id: String,
     pub title: String,
     #[serde(default, skip_serializing_if = "BundleKind::is_tension")]
-    pub kind: BundleKind,
+    pub kind: FindingKind,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub assumption_cost: u8,
+    // Standalone v3 qualifier audits can explicitly request a distinction.
+    // This option never enters a packet or crosses a serialization boundary.
+    #[serde(skip)]
+    standalone_qualifier: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumptions: Vec<String>,
     /// Words by which a question asks for the quantity. Only distinctions need them.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub topic: BTreeSet<String>,
     pub sides: Vec<BundleSide>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corroborating: Vec<StatementId>,
     /// `None` when no recorded field separates the readings; that itself has to be said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub separator: Option<Separator>,
@@ -109,8 +140,12 @@ impl WitnessBundle {
             id: format!("bnd_{}", &digest[..12]),
             title,
             kind: BundleKind::Tension,
+            assumption_cost: 0,
+            standalone_qualifier: false,
+            assumptions: Vec::new(),
             topic: BTreeSet::new(),
             sides,
+            corroborating: Vec::new(),
             separator,
             arithmetic,
             flips_if,
@@ -129,6 +164,20 @@ impl WitnessBundle {
         self
     }
 
+    pub fn into_fork(mut self, assumption: String) -> Self {
+        self.kind = BundleKind::Fork;
+        self.assumption_cost = 1;
+        self.assumptions = vec![assumption];
+        self.tokens = estimated_tokens(&self.markdown()).max(1);
+        self
+    }
+
+    pub fn into_reversal(mut self) -> Self {
+        self.kind = BundleKind::Reversal;
+        self.tokens = estimated_tokens(&self.markdown()).max(1);
+        self
+    }
+
     /// A tension matters once one of its statements was retrieved. A distinction helps only an
     /// answer that has all its numbers and is about this quantity.
     fn on_topic(&self, found: &BTreeSet<&str>, question: &BTreeSet<String>) -> bool {
@@ -137,7 +186,14 @@ impl WitnessBundle {
             .iter()
             .map(|x| found.contains(x.statement.as_str()));
         match self.kind {
-            BundleKind::Tension => sides.any(|f| f),
+            BundleKind::Tension => {
+                sides.any(|f| f)
+                    || self
+                        .corroborating
+                        .iter()
+                        .any(|id| found.contains(id.as_str()))
+            }
+            BundleKind::Advisory(_) => false,
             BundleKind::Distinction => {
                 sides.all(|f| f)
                     && self
@@ -151,9 +207,24 @@ impl WitnessBundle {
 
     pub fn markdown(&self) -> String {
         let mut md = format!("### {} `{}`\n", self.title, self.id);
-        for s in &self.sides {
-            let _ = writeln!(md, "- [{}] \"{}\"", s.statement, s.quote);
+        if matches!(self.kind, BundleKind::Advisory(_)) {
+            for premise in &self.assumptions {
+                let question = if let Some(bases) = premise.strip_prefix("basis: ") {
+                    format!(
+                        "Does the change in basis affect this comparison? The two readings use {bases}."
+                    )
+                } else if premise == crate::facet::ROUNDING_ASSUMPTION {
+                    "Could coarser rounding of the trailing zeros explain the gap?".into()
+                } else {
+                    format!("Does this assumption hold? {premise}.")
+                };
+                let _ = writeln!(md, "- {question}");
+            }
+            let _ = writeln!(md, "- {}", self.arithmetic);
+            self.render_sides(&mut md);
+            return md;
         }
+        self.render_sides(&mut md);
         match &self.separator {
             Some(sep) => {
                 let stated: Vec<&str> = sep.stated.iter().map(String::as_str).collect();
@@ -169,6 +240,17 @@ impl WitnessBundle {
         let _ = writeln!(md, "- Arithmetic: {}", self.arithmetic);
         let _ = writeln!(md, "- Flips if: {}", self.flips_if);
         md
+    }
+
+    fn render_sides(&self, md: &mut String) {
+        use crate::certify::MAX_DISPLAY_QUOTES;
+        use std::fmt::Write;
+        for side in self.sides.iter().take(MAX_DISPLAY_QUOTES) {
+            let _ = writeln!(md, "- [{}] \"{}\"", side.statement, side.quote);
+        }
+        if self.sides.len() > MAX_DISPLAY_QUOTES {
+            let _ = writeln!(md, "- and {} more", self.sides.len() - MAX_DISPLAY_QUOTES);
+        }
     }
 }
 
@@ -226,7 +308,10 @@ const MAX_DISTINCTIONS: usize = 3;
 /// or the best single bundle when that separates more. Distinctions share what is left, at most
 /// [`MAX_DISTINCTIONS`] of them.
 pub fn compile_bundles(bundles: &[WitnessBundle], token_budget: usize) -> BundlePackResult {
-    let mut pool: Vec<&WitnessBundle> = bundles.iter().collect();
+    let mut pool: Vec<&WitnessBundle> = bundles
+        .iter()
+        .filter(|b| !matches!(b.kind, BundleKind::Advisory(_)) && b.assumption_cost == 0)
+        .collect();
     pool.sort_by(|a, b| a.id.cmp(&b.id));
     pool.dedup_by(|a, b| a.id == b.id);
     let not_considered = pool.len().saturating_sub(MAX_BUNDLES);
@@ -289,7 +374,14 @@ pub fn compile_bundles(bundles: &[WitnessBundle], token_budget: usize) -> Bundle
             })
             .collect(),
         not_considered,
-        chosen: chosen.into_iter().cloned().collect(),
+        chosen: chosen
+            .into_iter()
+            .cloned()
+            .map(|mut b| {
+                b.standalone_qualifier = b.kind == BundleKind::Distinction;
+                b
+            })
+            .collect(),
     }
 }
 
@@ -327,7 +419,7 @@ impl<'a> Selection<'a> {
         );
     }
 
-    fn take_all(&mut self, kind: BundleKind, most: usize) {
+    fn take_all(&mut self, kind: FindingKind, most: usize) {
         for _ in 0..most {
             let best = self
                 .open
@@ -377,7 +469,12 @@ fn fractional_bound(open: &[&WitnessBundle], covered: &BTreeSet<&str>, budget: u
 
 // ───────────────────────── Bundles from a vault ─────────────────────────
 
-fn side(s: &State, id: &StatementId, m: Option<&Measurement>) -> Option<BundleSide> {
+fn side(
+    s: &State,
+    index: &Index<'_>,
+    id: &StatementId,
+    m: Option<&Measurement>,
+) -> Option<BundleSide> {
     let st = s.statements.get(id)?;
     let quote = st
         .evidence
@@ -391,7 +488,7 @@ fn side(s: &State, id: &StatementId, m: Option<&Measurement>) -> Option<BundleSi
             raw: m.raw.clone(),
             lo: m.lo,
             hi: m.hi,
-            unit: m.unit.clone(),
+            unit: index.quotient.effective_unit(m).to_owned(),
         }),
     })
 }
@@ -421,7 +518,51 @@ fn statement_separator(s: &State, a: &StatementId, b: &StatementId) -> Option<Se
 /// Distinctions between definitions come last and never replace a tension about the same
 /// statements.
 pub fn vault_bundles(s: &State, scope: Option<&InquiryId>) -> Result<Vec<WitnessBundle>, String> {
-    let index = Index::build(s, scope);
+    let analysis = conservation::Analysis::new(s, scope, &BTreeMap::new())?;
+    Ok(bundles_from(s, scope, &analysis))
+}
+
+pub(crate) fn balance_bundle(
+    s: &State,
+    index: &Index<'_>,
+    finding: &crate::balance::Finding,
+) -> Result<WitnessBundle, String> {
+    let sides = finding
+        .statements
+        .iter()
+        .filter_map(|id| {
+            let m = finding
+                .measurements
+                .iter()
+                .filter_map(|m| s.measurements.get(m))
+                .find(|m| &m.statement == id);
+            side(s, index, id, m)
+        })
+        .collect();
+    let mut b = WitnessBundle::new(
+        finding.title.clone(),
+        sides,
+        None,
+        finding.arithmetic.clone(),
+        "the stated relationship does not apply to these readings".into(),
+    )?;
+    if let Some(p) = finding.assumptions.first() {
+        b = b.into_fork(p.clone());
+        b.assumptions.clone_from(&finding.assumptions);
+        b.assumption_cost = finding.assumption_cost.max(1);
+    } else if finding.assumption_cost > 0 {
+        return Err("conditional balance has no named premise".into());
+    }
+    Ok(b)
+}
+
+pub(crate) fn bundles_from(
+    s: &State,
+    scope: Option<&InquiryId>,
+    analysis: &conservation::Analysis<'_>,
+) -> Vec<WitnessBundle> {
+    use crate::facet::{DOC_ASSUMPTION, ROUNDING_ASSUMPTION, header};
+    let index = &analysis.index;
     let mut out = BTreeMap::<BTreeSet<String>, WitnessBundle>::new();
     let mut add = |b: Result<WitnessBundle, String>| {
         // Earlier kinds explain more, so the first bundle for a set of pairs stays.
@@ -434,21 +575,64 @@ pub fn vault_bundles(s: &State, scope: Option<&InquiryId>) -> Result<Vec<Witness
     for m in s.measurements.values() {
         records.entry(&m.statement).or_default().push(m);
     }
-    for c in horizon::numeric_conflicts_in(s, scope, &index.quotient) {
+    let boxes: BTreeMap<_, _> = index
+        .slots
+        .values()
+        .flatten()
+        .map(|r| (&r.m.id, r))
+        .collect();
+    let mut membership = BTreeMap::new();
+    for (i, slot) in analysis
+        .slot_pressure
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| x.values.len() > 1)
+    {
+        for id in slot.values.iter().flat_map(|v| &v.measurements) {
+            membership.insert(id, i);
+        }
+    }
+    let mut emitted = BTreeSet::new();
+    for c in horizon::numeric_conflicts_in(s, scope, index) {
         let measured = |id: &StatementId| {
             records
                 .get(id)
                 .into_iter()
                 .flatten()
                 .copied()
-                .map(|m| (m, index.quotient.home(s, m)))
+                .filter_map(|m| Some((m, &index.placed.get(&m.id)?.home)))
                 .filter(|(_, h)| h.metric == c.metric)
                 .min_by_key(|(_, h)| h.entity != c.entity)
                 .map(|(m, _)| m)
         };
+        let mut premise = None;
+        if let (Some(a), Some(b)) = (measured(&c.a), measured(&c.b)) {
+            if let Some(&i) = membership.get(&a.id)
+                && membership.get(&b.id) == Some(&i)
+            {
+                if emitted.insert(i) {
+                    add(value_bundle(s, index, &analysis.slot_pressure[i]));
+                }
+                continue;
+            }
+            if header(a) && header(b) {
+                premise = Some(DOC_ASSUMPTION);
+            }
+            if let (Some(a), Some(b)) = (boxes.get(&a.id), boxes.get(&b.id)) {
+                if !matches!((a.exact,b.exact),(Some(x),Some(y)) if x.meet(y)==Ok(None)) {
+                    continue;
+                }
+                if !matches!((a.coarse,b.coarse),(Some(x),Some(y)) if x.meet(y)==Ok(None)) {
+                    if premise.is_some() {
+                        continue;
+                    }
+                    premise = Some(ROUNDING_ASSUMPTION);
+                }
+            }
+        }
         let sides = [&c.a, &c.b]
             .into_iter()
-            .filter_map(|id| side(s, id, measured(id)))
+            .filter_map(|id| side(s, index, id, measured(id)))
             .collect();
         add(WitnessBundle::new(
             format!("Conflicting values for {} {}", c.entity_name, c.metric),
@@ -456,41 +640,85 @@ pub fn vault_bundles(s: &State, scope: Option<&InquiryId>) -> Result<Vec<Witness
             statement_separator(s, &c.a, &c.b),
             format!("{} versus {}", c.reading_a, c.reading_b),
             "one source is shown to use another period, scope or unit".into(),
-        ));
+        )
+        .map(|b| {
+            if let Some(p) = premise {
+                b.into_fork(p.into())
+            } else {
+                b
+            }
+        }));
     }
 
-    for c in conservation::audit_gauge_graph(s, scope).conflicts {
+    for c in &analysis.gauge.conflicts {
+        if let Some(&i) = c.measurements.first().and_then(|id| membership.get(id))
+            && c.measurements
+                .iter()
+                .all(|id| membership.get(id) == Some(&i))
+        {
+            if emitted.insert(i) {
+                add(value_bundle(s, index, &analysis.slot_pressure[i]));
+            }
+            continue;
+        }
         let sides = c
             .measurements
             .iter()
             .filter_map(|id| s.measurements.get(id))
-            .filter_map(|m| side(s, &m.statement, Some(m)))
+            .filter_map(|m| side(s, index, &m.statement, Some(m)))
             .collect();
         add(WitnessBundle::new(
             format!("Numbers that cannot all hold: {}", c.quantities.join(", ")),
             sides,
             None,
-            c.arithmetic,
+            c.arithmetic.clone(),
             "one of them has a different denominator, period or basis".into(),
-        ));
+        )
+        .map(|b| {
+            if let [premise] = c.assumptions.as_slice() {
+                b.into_fork(premise.clone())
+            } else {
+                b
+            }
+        }));
     }
 
-    for f in conservation::necessary_holes(s, scope)?.findings {
+    for finding in &analysis.balances.findings {
+        add(balance_bundle(s, index, finding));
+    }
+    for f in &analysis.holes.findings {
+        // Direction alone is not an inconsistency. Only a fully checked
+        // decomposition can become a reversal.
+        if f.code == conservation::NecessityCode::DirectionReversal {
+            continue;
+        }
+        let weak = f.statements.iter().all(|id| {
+            records
+                .get(id)
+                .is_some_and(|ms| ms.iter().all(|m| header(m)))
+        });
         let sides = f
             .statements
             .iter()
             .filter_map(|id| {
                 let m = records.get(id).and_then(|ms| ms.first()).copied();
-                side(s, id, m)
+                side(s, index, id, m)
             })
             .collect();
         add(WitnessBundle::new(
             f.meaning.to_owned(),
             sides,
             None,
-            f.arithmetic,
-            f.probe,
-        ));
+            f.arithmetic.clone(),
+            f.probe.clone(),
+        )
+        .map(|b| {
+            if weak {
+                b.into_fork(DOC_ASSUMPTION.into())
+            } else {
+                b
+            }
+        }));
     }
 
     for ((a, b), c) in &s.conflicts {
@@ -502,7 +730,7 @@ pub fn vault_bundles(s: &State, scope: Option<&InquiryId>) -> Result<Vec<Witness
         }
         let sides = [a, b]
             .into_iter()
-            .filter_map(|id| side(s, id, None))
+            .filter_map(|id| side(s, index, id, None))
             .collect();
         add(WitnessBundle::new(
             "Recorded contradiction".into(),
@@ -516,10 +744,89 @@ pub fn vault_bundles(s: &State, scope: Option<&InquiryId>) -> Result<Vec<Witness
             "the two claims turn out to be about different subjects or dates".into(),
         ));
     }
-    for d in distinctions(s, &index) {
+    for d in distinctions(s, index) {
         add(Ok(d));
     }
-    Ok(out.into_values().collect())
+    let mut extra = Vec::new();
+    for reversal in &analysis.contrasts.reversals {
+        let sides = reversal
+            .measurements
+            .iter()
+            .filter_map(|id| s.measurements.get(id))
+            .filter_map(|m| side(s, index, &m.statement, Some(m)))
+            .collect();
+        if let Ok(bundle) = WitnessBundle::new(
+            format!(
+                "Why does the total {} move against every subgroup?",
+                reversal.metric
+            ),
+            sides,
+            Some(Separator {
+                field: format!("{:?}", reversal.axis).to_lowercase(),
+                stated: [reversal.from.clone(), reversal.to.clone()]
+                    .into_iter()
+                    .collect(),
+            }),
+            reversal.explanation(),
+            "the subgroup mix is held fixed".into(),
+        ) {
+            extra.push(bundle.into_reversal());
+        }
+    }
+    for fork in &analysis.forks {
+        let (Some(a), Some(b)) = (s.measurements.get(&fork.a), s.measurements.get(&fork.b)) else {
+            continue;
+        };
+        let sides = [a, b]
+            .into_iter()
+            .filter_map(|m| side(s, index, &m.statement, Some(m)))
+            .collect();
+        let sep = Separator {
+            field: "basis".into(),
+            stated: fork.basis.iter().cloned().collect(),
+        };
+        let Ok(proposal) = WitnessBundle::new(
+            format!("Do the two readings of {} use the same scope?", a.metric),
+            sides,
+            Some(sep),
+            format!("{} versus {}", a.raw, b.raw),
+            "the bases describe different quantities".into(),
+        ) else {
+            continue;
+        };
+        // Keep a more informative existing tension or a multi-side scope family.
+        if out.values().any(|bundle| {
+            if proposal.covers.is_subset(&bundle.covers) && bundle.kind != BundleKind::Distinction {
+                return true;
+            }
+            // A multi-scope comparison already presents the whole family.
+            bundle.kind == BundleKind::Distinction
+                && bundle.sides.len() > 2
+                && bundle.sides.iter().any(|side| {
+                    records.get(&side.statement).is_some_and(|ms| {
+                        ms.iter().any(|m| {
+                            index
+                                .placed
+                                .get(&m.id)
+                                .zip(index.placed.get(&a.id))
+                                .is_some_and(|(x, y)| {
+                                    x.home.entity == y.home.entity && x.home.metric == y.home.metric
+                                })
+                        })
+                    })
+                })
+        }) {
+            continue;
+        }
+        if fork.unprinted {
+            out.remove(&proposal.covers);
+        }
+        extra.push(proposal.into_fork(fork.assumptions[0].clone()));
+    }
+    let mut result: Vec<_> = out.into_values().collect();
+    result.extend(extra);
+    result.sort_by_key(|b| b.kind);
+    result
 }
 
 // ───────────────────────── Distinctions ─────────────────────────
@@ -540,7 +847,7 @@ impl<'a> Scope<'a> {
         let heading = |r: &Reading<'_>| {
             matches!(
                 r.m.period_note.as_ref().map(|n| n.via),
-                Some(PeriodVia::Heading { .. })
+                Some(PeriodVia::Heading { .. } | PeriodVia::DocHeader { .. })
             )
         };
         if base_period(&slot.per).is_some() || readings.iter().all(heading) {
@@ -568,7 +875,7 @@ impl<'a> Scope<'a> {
             slot,
             readings,
             value,
-            period: period::parse(&slot.period).map(|p| p.period),
+            period: period::parse_key(&slot.period).map(|p| p.period),
             sources,
         })
     }
@@ -635,11 +942,11 @@ fn distinctions(s: &State, index: &Index<'_>) -> Vec<WitnessBundle> {
     }
     families
         .into_values()
-        .filter_map(|family| distinction(s, family))
+        .filter_map(|family| distinction(s, index, family))
         .collect()
 }
 
-fn distinction(s: &State, mut family: Vec<Scope<'_>>) -> Option<WitnessBundle> {
+fn distinction(s: &State, index: &Index<'_>, mut family: Vec<Scope<'_>>) -> Option<WitnessBundle> {
     const MAX_SIDES: usize = 6;
     const MAX_SEEDS: usize = 24;
     let instants = family
@@ -677,7 +984,7 @@ fn distinction(s: &State, mut family: Vec<Scope<'_>>) -> Option<WitnessBundle> {
             .find(|r| !used.contains(&r.m.statement))
             .or(x.readings.first())?;
         used.insert(r.m.statement.clone());
-        sides.push((side(s, &r.m.statement, Some(r.m))?, r.m));
+        sides.push((side(s, index, &r.m.statement, Some(r.m))?, r.m));
     }
     let raws: Vec<&str> = sides.iter().map(|(_, m)| m.raw.as_str()).collect();
     let (title, arithmetic) = match best[..] {
@@ -792,6 +1099,8 @@ pub struct Packet {
     pub bundles: BundlePackResult,
     /// Bundles about statements that retrieval did not return for this question.
     pub off_topic_bundles: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expansion: Vec<crate::frontier::Card>,
 }
 
 /// Compile a packet for one question. `ranked` is in retrieval order and keeps at least half the
@@ -819,8 +1128,15 @@ pub fn compile_packet(
         .filter(|b| b.on_topic(&found, &question))
         .cloned()
         .collect();
-    let off_topic_bundles = bundles.len() - on_topic.len();
-    let bundles = compile_bundles(&on_topic, budget - reserved);
+    let off_topic_bundles = bundles
+        .iter()
+        .filter(|b| !matches!(b.kind, BundleKind::Advisory(_)))
+        .count()
+        - on_topic.len();
+    let mut bundles = compile_bundles(&on_topic, budget - reserved);
+    for b in &mut bundles.chosen {
+        b.standalone_qualifier = false;
+    }
     let mut left = budget - bundles.tokens_used;
     let mut relevant = Vec::new();
     for (kind, id, text) in ranked {
@@ -843,6 +1159,7 @@ pub fn compile_packet(
         relevant,
         bundles,
         off_topic_bundles,
+        expansion: Vec::new(),
     }
 }
 
@@ -858,8 +1175,13 @@ impl Packet {
                 md.push_str(&b.markdown());
             }
         }
+        md.push_str(&crate::frontier::markdown(&self.expansion));
         md
     }
+}
+
+pub(crate) fn covered_by(draft: &str, b: &WitnessBundle) -> bool {
+    paragraphs(draft).iter().any(|p| p.missing(b).is_empty())
 }
 
 // ───────────────────────── O9: discharge ─────────────────────────
@@ -885,10 +1207,54 @@ pub struct DischargeReport {
 /// A bundle is discharged when one paragraph holds every value, matched by amount and unit, and
 /// every stated side of the separator. Presence is all this proves: a draft that swaps two labels
 /// passes, and the reasoning around the numbers is not judged.
-pub fn check_discharge(
+pub trait DischargeInput {
+    fn selected(&self) -> &[WitnessBundle];
+    /// A caller may still explicitly ask the standalone v3 qualifier checker
+    /// to check a slice of distinctions. Packet selections never opt into it.
+    fn explicit_qualifiers(&self) -> bool {
+        false
+    }
+}
+impl DischargeInput for Vec<WitnessBundle> {
+    fn selected(&self) -> &[WitnessBundle] {
+        self
+    }
+    fn explicit_qualifiers(&self) -> bool {
+        self.iter().any(|b| b.standalone_qualifier)
+    }
+}
+impl<const N: usize> DischargeInput for [WitnessBundle; N] {
+    fn selected(&self) -> &[WitnessBundle] {
+        self
+    }
+}
+impl DischargeInput for [WitnessBundle] {
+    fn selected(&self) -> &[WitnessBundle] {
+        self
+    }
+    fn explicit_qualifiers(&self) -> bool {
+        self.iter().all(|b| b.kind == BundleKind::Distinction)
+    }
+}
+impl DischargeInput for Packet {
+    fn selected(&self) -> &[WitnessBundle] {
+        &self.bundles.chosen
+    }
+}
+
+pub fn check_discharge<T: DischargeInput + ?Sized>(
     draft_text: &str,
-    chosen_bundles: &[WitnessBundle],
+    input: &T,
 ) -> Result<DischargeReport, String> {
+    let qualifiers = input.explicit_qualifiers();
+    let chosen_bundles: Vec<_> = input
+        .selected()
+        .iter()
+        .filter(|b| {
+            (b.kind == BundleKind::Tension && b.assumption_cost == 0)
+                || (qualifiers && b.kind == BundleKind::Distinction)
+        })
+        .collect();
     let ids: BTreeSet<&str> = chosen_bundles.iter().map(|b| b.id.as_str()).collect();
     if ids.len() != chosen_bundles.len() {
         return Err("the packet lists one bundle twice".into());
@@ -896,7 +1262,7 @@ pub fn check_discharge(
     let paragraphs: Vec<Paragraph> = paragraphs(draft_text);
     let mut discharged = Vec::new();
     let mut undischarged = Vec::new();
-    for b in chosen_bundles {
+    for b in &chosen_bundles {
         let missing = paragraphs
             .iter()
             .map(|p| p.missing(b))
@@ -959,7 +1325,7 @@ fn paragraphs(draft: &str) -> Vec<Paragraph> {
                     Some((Interval::new(v.lo * u.scale, v.hi * u.scale).ok()?, u.dim))
                 })
                 .collect();
-            let dates = period::date_tokens(&text)
+            let dates = period::tokens(&text)
                 .into_iter()
                 .map(|t| t.period)
                 .collect();
@@ -1002,7 +1368,7 @@ impl Paragraph {
 
     /// Stated sides that this paragraph does not name. Longer names are matched first and use up
     /// their words, so "Acme Store" does not also count as a mention of "Acme".
-    fn unnamed<'a>(&self, stated: &'a BTreeSet<String>, kind: BundleKind) -> Vec<&'a str> {
+    fn unnamed<'a>(&self, stated: &'a BTreeSet<String>, kind: FindingKind) -> Vec<&'a str> {
         let split = |t: &str| -> Vec<String> {
             name_key(t)
                 .split(' ')
@@ -1014,7 +1380,7 @@ impl Paragraph {
         let mut names: Vec<(&str, Vec<String>)> = Vec::new();
         for q in stated {
             // "fiscal 2025" names FY2025, and neither names 2025.
-            match period::parse(q).filter(|p| p.rest.is_empty()) {
+            match period::parse_key(q).filter(|p| p.rest.is_empty()) {
                 Some(p) if !self.dates.iter().any(|d| names_period(d, &p.period)) => {
                     missing.insert(q.as_str());
                 }
@@ -1066,9 +1432,10 @@ impl Paragraph {
             used.insert(i);
             return true;
         }
-        // The scanner does not see bare counts, so those fall back to the exact literal.
-        dim == units::Dim::default()
-            && v.unit == "1"
+        // The draft may quote the original contextual spelling of the unit.
+        // This does not license interpreting unrelated occurrences of MT as tonnes.
+        let contextual_mass = v.unit == "t" && v.raw.trim_end().ends_with("MT");
+        (contextual_mass || (dim == units::Dim::default() && v.unit == "1"))
             && crate::extract::contains_bounded_literal(&self.text, &v.raw)
     }
 }
@@ -1167,4 +1534,72 @@ pub fn revision_request(report: &DischargeReport) -> String {
         );
     }
     out
+}
+
+fn value_bundle(
+    s: &State,
+    index: &Index<'_>,
+    slot: &horizon::SlotValues,
+) -> Result<WitnessBundle, String> {
+    use crate::facet::{DOC_ASSUMPTION, ROUNDING_ASSUMPTION};
+    let mut sides = Vec::new();
+    let mut labels = Vec::new();
+    let mut corroborating = Vec::new();
+    for v in &slot.values {
+        let m = v
+            .measurements
+            .iter()
+            .find_map(|id| s.measurements.get(id))
+            .ok_or("no reading")?;
+        let witness = side(s, index, &m.statement, Some(m)).ok_or("no witness")?;
+        corroborating.extend(
+            v.statements
+                .iter()
+                .filter(|&id| id != &m.statement)
+                .cloned(),
+        );
+        labels.push(if v.measurements.len() > 1 {
+            format!(
+                "{} ({} documents, {} origins)",
+                m.raw,
+                v.documents.len(),
+                v.origins.len()
+            )
+        } else {
+            m.raw.clone()
+        });
+        sides.push(witness);
+    }
+    let sep = match sides.as_slice() {
+        [a, b] => statement_separator(s, &a.statement, &b.statement),
+        _ => None,
+    };
+    let mut bundle = WitnessBundle::new(
+        format!("Conflicting values for {}", slot.slot),
+        sides,
+        sep,
+        labels.join(" versus "),
+        "one source is shown to use another period, scope or unit".into(),
+    )?;
+    bundle.corroborating = corroborating;
+    if slot.pressure.tension_items == 0 {
+        let all_headers = slot.values.iter().all(|v| v.header_only);
+        let fragile = slot.values.iter().enumerate().all(|(i, a)| {
+            slot.values[i + 1..]
+                .iter()
+                .all(|b| matches!(a.coarse.meet(b.coarse), Ok(Some(_))))
+        });
+        if all_headers && fragile {
+            return Err("two assumptions".into());
+        }
+        bundle = bundle.into_fork(
+            if all_headers {
+                DOC_ASSUMPTION
+            } else {
+                ROUNDING_ASSUMPTION
+            }
+            .into(),
+        );
+    }
+    Ok(bundle)
 }

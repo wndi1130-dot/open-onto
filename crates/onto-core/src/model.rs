@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 /// Ledger format version supported by this binary.
-pub const LEDGER_VERSION: u16 = 4;
+pub const LEDGER_VERSION: u16 = 5;
+pub const LEDGER_VERSION_V4: u16 = 4;
 pub const LEDGER_VERSION_V3: u16 = 3;
 pub const LEDGER_VERSION_V2: u16 = 2;
 pub const LEDGER_VERSION_V1: u16 = 1;
@@ -302,12 +303,32 @@ pub enum Event {
     ScaleAnchor(ScaleAnchor),
     // ── v3.0 관측자 출처 (LEDGER_VERSION = 4, 1종 추가) ──
     Observations(ObservationBlock),
+    /// An equation whose labels are all present in its owning statement's evidence.
+    Law(PrintedLaw),
 }
 
 impl Event {
+    /// Newly recognized text may already occur in an older period note. A
+    /// replay only needs the v5 decoder for genuinely new wire fields.
+    pub(crate) fn requires_v5_encoding(&self) -> bool {
+        match self {
+            Self::Queued { event, .. } => event.requires_v5_encoding(),
+            Self::Law(_) => true,
+            Self::Observations(b) => b.ingest.is_some(),
+            Self::Measurement(m) => m
+                .period_note
+                .as_ref()
+                .is_some_and(|n| matches!(n.via, PeriodVia::DocHeader { .. })),
+            _ => false,
+        }
+    }
+
     pub fn min_version(&self) -> u16 {
         match self {
             Self::Queued { event, .. } => event.min_version(),
+            Self::Law(_) => 5,
+            Self::Observations(b) if b.ingest.is_some() => 5,
+            Self::Measurement(m) if m.needs_v5() => 5,
             Self::Observations(_) => 4,
             Self::HyperLink(_) | Self::Measurement(_) | Self::Frame(_) | Self::ScaleAnchor(_) => 3,
             Self::LensSnapshot { lens, .. } => {
@@ -507,6 +528,8 @@ pub enum PeriodVia {
     Column { start: u32, end: u32 },
     /// Written in the nearest section heading. Byte range in the source text.
     Heading { start: u32, end: u32 },
+    /// A unique reporting-period field before the body. Never used to fill a blank.
+    DocHeader { start: u32, end: u32 },
     /// Stated by the observer, found nowhere.
     Unwritten,
     /// Not stated, although a date stands next to the number.
@@ -542,6 +565,21 @@ fn is_true(v: &bool) -> bool {
 }
 
 impl Measurement {
+    fn needs_v5(&self) -> bool {
+        self.period_note.as_ref().is_some_and(|n| {
+            matches!(n.via, PeriodVia::DocHeader { .. })
+                || self.period_grounded
+                    && !matches!(n.via, PeriodVia::Unwritten | PeriodVia::Undated)
+                    && matches!(
+                        self.period_info().period,
+                        Some(
+                            crate::period::Period::SplitYear { .. }
+                                | crate::period::Period::OpaqueLabel(_)
+                        )
+                    )
+        })
+    }
+
     /// Period of this record, whichever field holds it. `quantity`, `horizon` and `conservation`
     /// all read it here; whether it may be used is still up to `period_grounded` and `via`.
     pub fn period_info(&self) -> PeriodInfo {
@@ -549,7 +587,7 @@ impl Measurement {
         let noted = self
             .period_note
             .as_ref()
-            .and_then(|n| crate::period::parse(&n.raw));
+            .and_then(|n| crate::period::parse_stated(&n.raw));
         if let Some(p) = noted {
             return PeriodInfo {
                 key: Some(p.period.key()),
@@ -571,7 +609,7 @@ impl Measurement {
         PeriodInfo {
             period: key
                 .as_deref()
-                .and_then(crate::period::parse)
+                .and_then(crate::period::parse_key)
                 .map(|p| p.period),
             key,
             rest: String::new(),
@@ -882,6 +920,142 @@ pub struct LlmRun {
     pub detail: BTreeMap<String, String>,
 }
 
+/// Account 0. A missing account in a legacy batch means unknown, never zero losses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IngestStats {
+    pub emitted_m: usize,
+    pub stored_m: usize,
+    pub rejected_raw_unparseable: usize,
+    pub rejected_not_verbatim: usize,
+    pub rejected_bad_kind: usize,
+    pub rejected_ambiguous_entity: usize,
+    pub rejected_malformed: usize,
+    /// Well-formed, but owned by the next overlapping extraction window.
+    #[serde(skip_serializing_if = "zero_ingest_count")]
+    pub rejected_outside_window: usize,
+    /// A valid parse whose owner or referenced entity failed admission.
+    #[serde(skip_serializing_if = "zero_ingest_count")]
+    pub rejected_unadmitted: usize,
+}
+
+fn zero_ingest_count(n: &usize) -> bool {
+    *n == 0
+}
+
+impl IngestStats {
+    pub fn rejected_m(self) -> usize {
+        self.rejected_raw_unparseable
+            .saturating_add(self.rejected_not_verbatim)
+            .saturating_add(self.rejected_bad_kind)
+            .saturating_add(self.rejected_ambiguous_entity)
+            .saturating_add(self.rejected_malformed)
+            .saturating_add(self.rejected_outside_window)
+            .saturating_add(self.rejected_unadmitted)
+    }
+
+    pub fn balanced(self) -> bool {
+        [
+            self.stored_m,
+            self.rejected_raw_unparseable,
+            self.rejected_not_verbatim,
+            self.rejected_bad_kind,
+            self.rejected_ambiguous_entity,
+            self.rejected_malformed,
+            self.rejected_outside_window,
+            self.rejected_unadmitted,
+        ]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
+            == Some(self.emitted_m)
+    }
+
+    pub fn merge(&mut self, other: Self) -> Option<()> {
+        let combined = Self {
+            emitted_m: self.emitted_m.checked_add(other.emitted_m)?,
+            stored_m: self.stored_m.checked_add(other.stored_m)?,
+            rejected_raw_unparseable: self
+                .rejected_raw_unparseable
+                .checked_add(other.rejected_raw_unparseable)?,
+            rejected_not_verbatim: self
+                .rejected_not_verbatim
+                .checked_add(other.rejected_not_verbatim)?,
+            rejected_bad_kind: self
+                .rejected_bad_kind
+                .checked_add(other.rejected_bad_kind)?,
+            rejected_ambiguous_entity: self
+                .rejected_ambiguous_entity
+                .checked_add(other.rejected_ambiguous_entity)?,
+            rejected_malformed: self
+                .rejected_malformed
+                .checked_add(other.rejected_malformed)?,
+            rejected_outside_window: self
+                .rejected_outside_window
+                .checked_add(other.rejected_outside_window)?,
+            rejected_unadmitted: self
+                .rejected_unadmitted
+                .checked_add(other.rejected_unadmitted)?,
+        };
+        if !combined.balanced() {
+            return None;
+        }
+        *self = combined;
+        Some(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LawKind {
+    Sum,
+    Product,
+    AtMost,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PrintedLaw {
+    pub statement: StatementId,
+    pub kind: LawKind,
+    pub result: String,
+    /// The sign of each term. In a product, a negative exponent denotes division.
+    pub operands: Vec<(i8, String)>,
+}
+
+impl PrintedLaw {
+    pub fn valid(&self) -> bool {
+        let label = |s: &str| {
+            s == s.trim()
+                && s.chars().any(char::is_alphabetic)
+                && !s.contains(['|', ';', '\n', '\r'])
+                && !s.starts_with(['+', '-'])
+        };
+        let mut seen = BTreeSet::from([self.result.to_lowercase()]);
+        let minimum = if self.kind == LawKind::AtMost { 1 } else { 2 };
+        label(&self.result)
+            && (minimum..crate::certify::MAX_PROOF_GROUPS).contains(&self.operands.len())
+            && self.operands.iter().all(|(sign, name)| {
+                matches!(sign, -1 | 1) && label(name) && seen.insert(name.to_lowercase())
+            })
+    }
+
+    pub fn licensed_by(&self, st: &Statement) -> bool {
+        self.statement == st.id
+            && self.valid()
+            && st.evidence.iter().any(|ev| {
+                let printed = |label: &str| {
+                    ev.quote.match_indices(label).any(|(i, _)| {
+                        let word = |c: char| c.is_alphanumeric() || c == '_';
+                        !ev.quote[..i].ends_with(word)
+                            && !ev.quote[i + label.len()..].starts_with(word)
+                    })
+                };
+                ev.stance == Stance::Supports
+                    && printed(&self.result)
+                    && self.operands.iter().all(|(_, name)| printed(name))
+            })
+    }
+}
+
 /// Which observer read which span, and which facts of this batch came from it.
 ///
 /// It must be the last event of an extraction batch. Indices are zero-based positions in that
@@ -890,6 +1064,8 @@ pub struct LlmRun {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObservationBlock {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest: Option<IngestStats>,
     /// Exact provider model string, equal to the batch actor's id.
     pub observer_id: String,
     pub model_family: String,
@@ -1796,6 +1972,8 @@ pub struct Change {
 
 #[derive(Debug, Clone, Default)]
 pub struct State {
+    pub laws: BTreeMap<StatementId, Vec<PrintedLaw>>,
+    pub ingest: Vec<(BTreeSet<SourceId>, IngestStats)>,
     pub sources: BTreeMap<SourceId, Source>,
     pub statements: BTreeMap<StatementId, Statement>,
     pub statement_actors: BTreeMap<StatementId, Actor>,

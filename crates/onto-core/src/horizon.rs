@@ -6,7 +6,7 @@ use crate::{
     model::*,
     period::{self, Cal},
     quantity::{self, Place, Placed},
-    quotient::{Quotient, name_key},
+    quotient::name_key,
     score,
     state::inactive,
 };
@@ -147,8 +147,8 @@ fn civil(d: Option<PartialDate>, classes: &mut BTreeSet<String>) -> Option<Parti
     if d.to_start_ts().is_some() {
         return Some(d);
     }
-    match period::parse(&d.0).map(|p| p.period) {
-        Some(p) if p.cal() == Cal::Civil => Some(PartialDate(p.key())),
+    match period::parse_stated(&d.0).map(|p| p.period) {
+        Some(p) if p.cal() == Cal::Civil && p.is_calendar() => Some(PartialDate(p.key())),
         Some(p) => {
             classes.insert(p.key());
             None
@@ -222,6 +222,8 @@ fn period(st: &Statement) -> When {
 /// items already deducted, and the denominator. An empty string or set means "not stated".
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Definition {
+    pub arm: String,
+    pub cohort: String,
     pub kind: &'static str,
     pub net_of: BTreeSet<String>,
     pub per: String,
@@ -230,6 +232,8 @@ pub(crate) struct Definition {
 impl Definition {
     pub fn of(m: &Measurement) -> Self {
         Self {
+            arm: String::new(),
+            cohort: String::new(),
             kind: match m.kind {
                 QuantityKind::Stock { .. } => "stock",
                 QuantityKind::Flow { .. } => "flow",
@@ -254,6 +258,8 @@ impl Definition {
         };
         Self {
             kind: "",
+            arm: q("arm").unwrap_or_default(),
+            cohort: q("cohort").unwrap_or_default(),
             net_of: st
                 .qualifiers
                 .get("net_of")
@@ -339,8 +345,10 @@ fn measurement_period(kind: &QuantityKind, st: &Statement) -> When {
 /// When a typed record holds, or `None` when it may not be compared at all.
 fn record_when(m: &Measurement, st: &Statement, place: &Place) -> Option<When> {
     match place {
-        Place::Dated(key) => Some(match period::parse(key) {
-            Some(p) if p.period.cal() == Cal::Fiscal => When::class(key.clone()),
+        Place::Dated(key) => Some(match period::parse_key(key) {
+            Some(p) if p.period.cal() != Cal::Civil || !p.period.is_calendar() => {
+                When::class(key.clone())
+            }
             _ if m.period_note.is_some() => {
                 let (from, to) = key.split_once("..").unwrap_or((key, key));
                 let at = |d: &str| PartialDate(d.to_owned());
@@ -397,17 +405,28 @@ pub(crate) fn within(s: &State, id: &StatementId, scope: Option<&InquiryId>) -> 
 }
 
 pub fn numeric_conflicts(s: &State, scope: Option<&InquiryId>) -> Vec<NumericConflict> {
-    numeric_conflicts_in(s, scope, &Quotient::from_state(s))
+    let index = quantity::Index::build(s, scope);
+    let mut pairs = numeric_conflicts_in(s, scope, &index);
+    let headers: BTreeSet<_> = index
+        .slots
+        .values()
+        .flatten()
+        .filter(|r| crate::facet::header(r.m))
+        .map(|r| &r.m.statement)
+        .collect();
+    pairs.retain(|c| !headers.contains(&c.a) || !headers.contains(&c.b));
+    pairs
 }
 
 pub(crate) fn numeric_conflicts_in(
     s: &State,
     scope: Option<&InquiryId>,
-    q: &Quotient,
+    index: &quantity::Index<'_>,
 ) -> Vec<NumericConflict> {
     use crate::units;
     let roots = causal::canonical_sources(s);
-    let placed = quantity::place(s, q);
+    let q = &index.quotient;
+    let placed = &index.placed;
     let mut grouped = BTreeMap::<MeasureKey, Vec<Observation<'_>>>::new();
     // Typed records carry the definition of a number. A sentence that repeats the same number
     // must land in the same bucket, so index them by statement and by comparable quantity.
@@ -425,7 +444,7 @@ pub(crate) fn numeric_conflicts_in(
             .entry(&m.statement)
             .or_default()
             .push((m, p));
-        if let Ok(u) = units::parse_unit(&m.unit) {
+        if let Ok(u) = units::parse_unit(q.effective_unit(m)) {
             typed_kinds
                 .entry((
                     p.home.entity.clone(),
@@ -535,7 +554,7 @@ pub(crate) fn numeric_conflicts_in(
                 let own = typed_by_statement.get(id).and_then(|list| {
                     list.iter()
                         .filter(|(t, _)| {
-                            units::parse_unit(&t.unit).is_ok_and(|tu| {
+                            units::parse_unit(q.effective_unit(t)).is_ok_and(|tu| {
                                 let close = |x: f64| {
                                     (x * tu.scale - value).abs() <= 1e-9 * value.abs().max(1.0)
                                 };
@@ -623,7 +642,7 @@ pub(crate) fn numeric_conflicts_in(
         let Some(when) = record_when(m, st, &p.place) else {
             continue;
         };
-        let Ok(u) = units::parse_unit(&m.unit) else {
+        let Ok(u) = units::parse_unit(q.effective_unit(m)) else {
             continue;
         };
         let mid = 0.5 * (m.lo + m.hi) * u.scale;
@@ -645,7 +664,10 @@ pub(crate) fn numeric_conflicts_in(
             m.raw,
             m.unit
         );
-        let (lo, hi) = if (m.hi - m.lo).abs() <= 1e-12 {
+        let (lo, hi) = if let Ok(v) = crate::rat::BoxQ::measurement(m, q.effective_unit(m), false) {
+            let v = v.display_interval();
+            (v.lo, v.hi)
+        } else if (m.hi - m.lo).abs() <= 1e-12 {
             obs_bounds(Some(&m.raw), m.lo, u.scale)
         } else {
             let a = m.lo * u.scale;
@@ -796,6 +818,30 @@ pub(crate) fn numeric_conflicts_in(
             }
         }
     }
+    // Retain one public conflict per typed slot. The complete source and
+    // value partition is carried by group_values, not by Cartesian pairs.
+    let mut memberships = BTreeMap::<_, BTreeSet<usize>>::new();
+    for (i, (k, rows)) in index
+        .slots
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, rs))| rs.len() > 1)
+    {
+        for r in rows {
+            memberships
+                .entry((&r.m.statement, &k.entity, k.metric.as_str()))
+                .or_default()
+                .insert(i);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    out.retain(|c| {
+        let keys = |id| memberships.get(&(id, &c.entity, c.metric.as_str()));
+        match (keys(&c.a), keys(&c.b)) {
+            (Some(a), Some(b)) => a.intersection(b).next().is_none_or(|&i| seen.insert(i)),
+            _ => true,
+        }
+    });
     out
 }
 
@@ -1075,5 +1121,123 @@ pub fn horizon(s: &State, scope: Option<&InquiryId>) -> Vec<Finding> {
     }
     out.sort_by(|a, b| b.score.total_cmp(&a.score));
     crate::discover::prioritize(s, &mut out);
+    out
+}
+
+/// Repetition contributes provenance, never additional votes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct SlotPressure {
+    pub readings: usize,
+    pub distinct_values: usize,
+    pub origin_roots: usize,
+    pub tension_items: usize,
+    pub flood: usize,
+}
+impl SlotPressure {
+    pub fn flood(&self) -> usize {
+        self.tension_items / self.distinct_values.saturating_sub(1).max(1)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ValueGroup {
+    pub value: crate::rat::BoxQ,
+    pub coarse: crate::rat::BoxQ,
+    pub statements: Vec<StatementId>,
+    pub measurements: Vec<MeasurementId>,
+    pub documents: BTreeSet<SourceId>,
+    pub origins: Vec<Vec<StatementId>>,
+    pub header_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SlotValues {
+    pub slot: String,
+    pub metric: String,
+    pub period: String,
+    pub values: Vec<ValueGroup>,
+    pub pressure: SlotPressure,
+}
+
+pub(crate) fn group_values(s: &State, index: &quantity::Index<'_>) -> Vec<SlotValues> {
+    let roots = causal::canonical_sources(s);
+    let mut out = Vec::new();
+    for (slot, rows) in &index.slots {
+        if rows.len() < 2 {
+            continue;
+        }
+        let mut readings: Vec<_> = rows
+            .iter()
+            .filter_map(|r| Some((r.exact?, r.coarse?, r.m)))
+            .collect();
+        if readings.len() != rows.len() {
+            continue;
+        }
+        readings.sort_by(|a, b| {
+            a.0.lo
+                .cmp_checked(b.0.lo)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.2.id.cmp(&b.2.id))
+        });
+        let mut values = Vec::<ValueGroup>::new();
+        for (v, coarse, m) in readings {
+            let meet = values
+                .last()
+                .and_then(|g| Some((g.value.meet(v).ok()??, g.coarse.meet(coarse).ok()??)));
+            if let (Some(g), Some((x, y))) = (values.last_mut(), meet) {
+                g.value = x;
+                g.coarse = y;
+            } else {
+                values.push(ValueGroup {
+                    value: v,
+                    coarse,
+                    statements: Vec::new(),
+                    measurements: Vec::new(),
+                    documents: BTreeSet::new(),
+                    origins: Vec::new(),
+                    header_only: true,
+                });
+            }
+            let Some(g) = values.last_mut() else { continue };
+            g.header_only &= crate::facet::header(m);
+            g.measurements.push(m.id.clone());
+            g.statements.push(m.statement.clone());
+            if let Some(st) = s.statements.get(&m.statement) {
+                g.documents.extend(
+                    st.evidence
+                        .iter()
+                        .filter(|e| e.stance == Stance::Supports)
+                        .map(|e| e.source.clone()),
+                );
+            }
+        }
+        for g in &mut values {
+            g.statements.sort();
+            g.statements.dedup();
+            g.measurements
+                .sort_by_key(|id| s.measurements.get(id).is_some_and(crate::facet::header));
+            g.origins = crate::gates::cluster_origins(s, g, &roots);
+        }
+        let mandatory = values.iter().enumerate().any(|(i, a)| {
+            values[i + 1..]
+                .iter()
+                .any(|b| !(a.header_only && b.header_only) && a.coarse.meet(b.coarse) == Ok(None))
+        });
+        let mut pressure = SlotPressure {
+            readings: rows.len(),
+            distinct_values: values.len(),
+            origin_roots: values.iter().map(|v| v.origins.len()).sum(),
+            tension_items: usize::from(mandatory),
+            flood: 0,
+        };
+        pressure.flood = pressure.flood();
+        out.push(SlotValues {
+            slot: quantity::label(s, slot),
+            metric: slot.metric.clone(),
+            period: slot.period.clone(),
+            values,
+            pressure,
+        });
+    }
     out
 }

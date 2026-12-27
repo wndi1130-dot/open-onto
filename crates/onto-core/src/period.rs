@@ -4,7 +4,7 @@
 //! fiscal year starts when its owner says so, and a label does not say. Every fiscal key contains
 //! `FY` and no civil key does, so two keys are equal only inside one calendar.
 //!
-//! An expression that cannot be read as one closed period (`FY2024/25`, `FY2028 onward`,
+//! An expression that cannot be read as one closed period (`FY2028 onward`,
 //! `annual`) is `None`. The caller keeps the text and counts it; nobody guesses.
 use crate::{model::PartialDate, units};
 use std::ops::Range;
@@ -13,6 +13,8 @@ use std::ops::Range;
 pub enum Cal {
     Civil,
     Fiscal,
+    Delivery,
+    Opaque,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -36,6 +38,37 @@ pub struct Cell {
 pub enum Period {
     At(Cell),
     Over(Cell, Cell),
+    Range {
+        start: Cell,
+        end: Cell,
+    },
+    SplitYear {
+        cal: Cal,
+        start_year: i32,
+        end_year: i32,
+    },
+    OpaqueLabel(Label),
+}
+
+/// Verbatim non-calendar time points have no arithmetic or calendar interpretation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Label {
+    Month(u32, bool),
+    Day(u32, bool),
+    Cycle(u32),
+    SteadyState,
+}
+
+impl Label {
+    fn key(self) -> String {
+        let sep = |dash| if dash { "-" } else { " " };
+        match self {
+            Self::Month(n, dash) => format!("Month{}{n}", sep(dash)),
+            Self::Day(n, dash) => format!("Day{}{n}", sep(dash)),
+            Self::Cycle(n) => format!("{n}-day cycle"),
+            Self::SteadyState => "steady-state".into(),
+        }
+    }
 }
 
 /// A period and the words that qualify it without changing it (`f`, `baseline`, `target`).
@@ -90,7 +123,7 @@ impl Cell {
             }
             // The fourth quarter and the second half close the fiscal year itself.
             (Cal::Fiscal, Part::Quarter(4) | Part::Half(2)) => Part::Year,
-            (Cal::Fiscal, p) => p,
+            (_, p) => p,
         };
         Self { part, ..self }
     }
@@ -107,6 +140,8 @@ impl Cell {
         match self.cal {
             Cal::Civil => format!("{y:04}{tail}"),
             Cal::Fiscal => format!("FY{y:04}{tail}"),
+            Cal::Delivery => format!("DY{y:04}{tail}"),
+            Cal::Opaque => String::new(),
         }
     }
 }
@@ -123,37 +158,59 @@ fn last_day(year: i32, month: u8) -> u8 {
 }
 
 impl Period {
-    /// One text per period, readable back by [`parse`]. Civil keys look as they did in v3.0.
+    /// One text per period, readable back by [`parse_key`]. Civil keys look as they did in v3.0.
     pub fn key(&self) -> String {
         match self {
             Self::At(c) if c.cal == Cal::Civil => c.last().key(),
             Self::At(c) => format!("end-{}", c.last().key()),
             Self::Over(a, b) if a == b => a.key(),
-            Self::Over(a, b) => format!("{}..{}", a.key(), b.key()),
+            Self::Over(a, b) | Self::Range { start: a, end: b } => {
+                format!("{}..{}", a.key(), b.key())
+            }
+            Self::SplitYear {
+                cal,
+                start_year,
+                end_year,
+            } => {
+                let label = match cal {
+                    Cal::Fiscal => "FY ",
+                    Cal::Delivery => "DY ",
+                    _ => "",
+                };
+                format!("{label}{start_year:04}/{:02}", end_year % 100)
+            }
+            Self::OpaqueLabel(label) => label.key(),
         }
     }
 
-    /// Four-digit year of the first cell.
+    /// Four-digit year, or zero for a label. Only calendar periods admit arithmetic.
     pub fn year(&self) -> i32 {
-        self.first().year
+        match self {
+            Self::SplitYear { start_year, .. } => *start_year,
+            Self::OpaqueLabel(_) => 0,
+            Self::At(c) | Self::Over(c, _) | Self::Range { start: c, .. } => c.year,
+        }
     }
 
     /// Does the period begin or end in `year`?
     pub(crate) fn touches_year(&self, year: i32) -> bool {
         match self {
             Self::At(c) => c.year == year,
-            Self::Over(a, b) => a.year == year || b.year == year,
+            Self::Over(a, b) | Self::Range { start: a, end: b } => a.year == year || b.year == year,
+            Self::SplitYear { .. } | Self::OpaqueLabel(_) => false,
         }
     }
 
     pub fn cal(&self) -> Cal {
-        self.first().cal
+        match self {
+            Self::At(c) | Self::Over(c, _) | Self::Range { start: c, .. } => c.cal,
+            Self::SplitYear { cal, .. } => *cal,
+            Self::OpaqueLabel(_) => Cal::Opaque,
+        }
     }
 
-    fn first(&self) -> &Cell {
-        match self {
-            Self::At(c) | Self::Over(c, _) => c,
-        }
+    pub fn is_calendar(&self) -> bool {
+        !matches!(self, Self::SplitYear { .. } | Self::OpaqueLabel(_))
     }
 
     pub fn is_instant(&self) -> bool {
@@ -171,14 +228,17 @@ impl Period {
     /// The instant a window ends, in its own calendar. An instant has no window to close.
     pub fn closing(&self) -> Option<Self> {
         match self {
-            Self::At(_) => None,
-            Self::Over(_, b) => Some(Self::At(b.last())),
+            Self::At(_) | Self::SplitYear { .. } | Self::OpaqueLabel(_) => None,
+            Self::Over(_, b) | Self::Range { end: b, .. } => Some(Self::At(b.last())),
         }
     }
 
     /// Order of beginnings. Meaningful only between two periods of one calendar.
     pub(crate) fn begins(&self) -> (i32, u8, u8) {
-        let c = self.first();
+        let c = match self {
+            Self::At(c) | Self::Over(c, _) | Self::Range { start: c, .. } => c,
+            Self::SplitYear { .. } | Self::OpaqueLabel(_) => return (0, 0, 0),
+        };
         let day = match c.part {
             Part::Day(_, d) => d,
             _ => 1,
@@ -369,6 +429,9 @@ impl Scan<'_> {
 
     /// What may follow a year: a split year, a quarter, one estimate letter, or a boundary.
     fn finish_year(&self, cal: Cal, year: i32, end: usize) -> Option<(Reading, usize)> {
+        if let Some(split) = self.consecutive(cal, year, end) {
+            return Some(split);
+        }
         if let Some(to) = self.split_year(cal, end) {
             return Some((Reading::Open, to));
         }
@@ -541,6 +604,9 @@ impl Scan<'_> {
     /// A date that starts with its four-digit year.
     fn year_first(&self, i: usize) -> Option<(Reading, usize)> {
         let (y, end) = self.year4(i)?;
+        if let Some(split) = self.consecutive(Cal::Civil, y, end) {
+            return Some(split);
+        }
         let civil = |part| Reading::Is(Cell::new(Cal::Civil, y, part).window());
         let fiscal = [
             " fiscal years",
@@ -656,10 +722,86 @@ impl Scan<'_> {
         }
     }
 
+    fn consecutive(&self, cal: Cal, year: i32, end: usize) -> Option<(Reading, usize)> {
+        let at = self.skip(end, &['/', '-']);
+        if at == end {
+            return None;
+        }
+        let (yy, to) = self.number(at, 2)?;
+        if yy as i32 != (year + 1) % 100
+            || !self.bounded(to)
+            || (self.rest(to).starts_with(['-', '/']) && self.digit(to + 1))
+            || self.goes_on(to)
+        {
+            return None;
+        }
+        Some((
+            Reading::Is(Period::SplitYear {
+                cal,
+                start_year: year,
+                end_year: year + 1,
+            }),
+            to,
+        ))
+    }
+
+    fn timepoint(&self, i: usize) -> Option<(Reading, usize)> {
+        let found = |label, end| {
+            (!self.alnum(end)).then_some((Reading::Is(Period::OpaqueLabel(label)), end))
+        };
+        if let Some(end) = self.lit(i, "steady-state") {
+            return found(Label::SteadyState, end);
+        }
+        let index = |at| (1..=6).find_map(|size| self.number(at, size));
+        if let Some(at) = self.any(i, &["Month", "Day"]) {
+            let start = self.skip(at, &[' ', '-']);
+            if at == start {
+                return None;
+            }
+            let (n, end) = index(start)?;
+            let dash = self.byte(at) == Some(b'-');
+            if n >= 1500 || self.goes_on(end) {
+                return None;
+            }
+            return found(
+                if at - i == 5 {
+                    Label::Month(n, dash)
+                } else {
+                    Label::Day(n, dash)
+                },
+                end,
+            );
+        }
+        if self.digit(i) {
+            let (n, end) = index(i)?;
+            return found(Label::Cycle(n), self.lit(end, "-day cycle")?);
+        }
+        None
+    }
+
     /// The date expression that starts exactly at `i`.
     fn mention(&self, i: usize) -> Option<(Reading, usize)> {
-        if let Some(at) = self.any(i, &["end of the ", "end of ", "end-of-", "end-", "end "])
-            && let Some((reading, to)) = self.plain(at)
+        if let Some(t) = self.timepoint(i) {
+            return Some(t);
+        }
+        if let Some(tag) = self.lit(i, "DY")
+            && let Some((y, end)) = self.year4(self.skip(tag, &[' ']))
+        {
+            return self
+                .consecutive(Cal::Delivery, y, end)
+                .or(Some((Reading::Open, end)));
+        }
+        if let Some(at) = self.any(
+            i,
+            &[
+                "year-end ",
+                "end of the ",
+                "end of ",
+                "end-of-",
+                "end-",
+                "end ",
+            ],
+        ) && let Some((reading, to)) = self.plain(at)
             && reading != Reading::Bare
         {
             return Some((at_end(reading), to));
@@ -782,6 +924,21 @@ fn scan(text: &str) -> Vec<Mention> {
 
 /// Every readable date in `text`, in order. This is the only date scanner of the kernel.
 pub fn date_tokens(text: &str) -> Vec<DateToken> {
+    // The original prose API leaves compact fiscal slash expressions open.
+    // Explicitly stated v5 fields and the grounding scanner can resolve them.
+    tokens(text)
+        .into_iter()
+        .filter(|d| !compact_fiscal(&text[d.span.clone()]))
+        .collect()
+}
+
+fn compact_fiscal(raw: &str) -> bool {
+    raw.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("FY"))
+        && raw.as_bytes().get(2).is_some_and(u8::is_ascii_digit)
+        && raw.as_bytes().get(6) == Some(&b'/')
+}
+
+pub(crate) fn tokens(text: &str) -> Vec<DateToken> {
     scan(text)
         .into_iter()
         .filter_map(|m| match m.reading {
@@ -803,10 +960,24 @@ pub fn mentions_date(text: &str) -> bool {
 /// The readable dates of `text`, and whether it also dates itself in a form that names no single
 /// period. A header such as `2025 | Q1` must not lend `2025` to a quarterly number.
 pub(crate) fn read_dates(text: &str) -> (Vec<DateToken>, bool) {
+    if (text.contains("..") || text.trim().len() == 9)
+        && let Some(parsed) = parse_stated(text)
+        && matches!(parsed.period, Period::Range { .. })
+        && parsed.rest.is_empty()
+    {
+        let start = text.len() - text.trim_start().len();
+        return (
+            vec![DateToken {
+                span: start..start + text.trim().len(),
+                period: parsed.period,
+            }],
+            false,
+        );
+    }
     let vague = scan(text)
         .iter()
         .any(|m| !matches!(m.reading, Reading::Is(_)));
-    (date_tokens(text), vague)
+    (tokens(text), vague)
 }
 
 /// A year that names no single period (`2024/25`, `1Q25`) stands in `text`.
@@ -821,7 +992,7 @@ pub(crate) fn civil_view(text: &str) -> String {
     let mut at = 0;
     for m in scan(text) {
         let shown = match m.reading {
-            Reading::Is(p) if p.cal() == Cal::Civil => p.key(),
+            Reading::Is(p) if p.cal() == Cal::Civil && p.is_calendar() => p.key(),
             Reading::Is(_) | Reading::Open => " ".into(),
             Reading::Bare => continue,
         };
@@ -841,17 +1012,67 @@ const OPEN_WORDS: [&str; 20] = [
 
 /// Read one period field. `None` when it is not exactly one closed period.
 pub fn parse(raw: &str) -> Option<Parsed> {
+    // Preserve the v3.1 public parser's abstention on compact fiscal slash labels
+    // and bare hyphenated short-year ranges outside the month grammar.
+    let trimmed = raw.trim();
+    if compact_fiscal(trimmed)
+        || (trimmed.len() == 7
+            && trimmed.as_bytes()[4] == b'-'
+            && trimmed
+                .get(5..)
+                .is_some_and(|suffix| suffix.parse::<u8>().is_ok_and(|n| n > 12)))
+    {
+        return None;
+    }
+    parse_stated(raw)
+}
+
+/// Decode our own canonical key. Unlike raw observer text, a civil split
+/// year is always slash-separated here. December 2011 keeps the legacy
+/// month key 2011-12, even though an observer writing 2011-12 means a split.
+pub(crate) fn parse_key(raw: &str) -> Option<Parsed> {
+    month_key(raw).or_else(|| parse_stated(raw))
+}
+
+fn month_key(raw: &str) -> Option<Parsed> {
+    if raw.len() == 7
+        && raw.as_bytes()[4] == b'-'
+        && let (Ok(year), Ok(month)) = (raw.get(..4)?.parse::<i32>(), raw.get(5..)?.parse::<u8>())
+        && raw.get(..4)?.bytes().all(|c| c.is_ascii_digit())
+        && (1..=12).contains(&month)
+    {
+        return Some(Parsed {
+            period: Cell::new(Cal::Civil, year, Part::Month(month)).window(),
+            rest: String::new(),
+        });
+    }
+    None
+}
+
+/// Full v5 grammar for a stated field. It recognizes consecutive split years before months.
+pub fn parse_stated(raw: &str) -> Option<Parsed> {
     let raw = raw.trim();
     let raw = ["as of ", "as at "]
         .iter()
         .find_map(|p| Scan(raw).lit(0, p))
         .map_or(raw, |i| raw[i..].trim_start());
-    if let Some((a, b)) = raw.split_once("..") {
-        let (a, b) = (single(a)?, single(b)?);
+    let years = raw.split_once('-').filter(|(a, b)| {
+        a.len() == 4 && b.len() == 4 && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
+    });
+    if let Some((a, b)) = raw.split_once("..").or(years) {
+        // Paired ISO month endpoints are unambiguous, even in the years
+        // where an isolated YYYY-MM has exactly the form of a split year.
+        let (a, b) = match (month_key(a.trim()), month_key(b.trim())) {
+            (Some(start), Some(end)) => (start, end),
+            _ => (single(a)?, single(b)?),
+        };
         let (Some(from), Some(to)) = (edge(&a.period), edge(&b.period)) else {
             return None;
         };
-        let period = Period::Over(from.0, to.1);
+        let period = Period::Range {
+            start: from.0,
+            end: to.1,
+        };
         let ordered = a.period.begins() <= b.period.begins();
         return (from.0.cal == to.1.cal && ordered && a.rest.is_empty()).then(|| Parsed {
             // `2024-03-05..2024-03-05` is that day.
@@ -865,7 +1086,8 @@ pub fn parse(raw: &str) -> Option<Parsed> {
 /// First and last cell of one end of a range. `end-FY2024` is not a place where a window starts.
 fn edge(p: &Period) -> Option<(Cell, Cell)> {
     match *p {
-        Period::Over(a, b) => Some((a, b)),
+        Period::Over(a, b) | Period::Range { start: a, end: b } => Some((a, b)),
+        Period::SplitYear { .. } | Period::OpaqueLabel(_) => None,
         Period::At(c) => (c.cal == Cal::Civil).then_some((c, c)),
     }
 }

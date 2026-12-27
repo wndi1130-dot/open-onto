@@ -109,6 +109,7 @@ fn atom(name: &str) -> Unit {
         "조" => (1e12, [0; 7]),
         "m" => (1., [1, 0, 0, 0, 0, 0, 0]),
         "kg" => (1., [0, 1, 0, 0, 0, 0, 0]),
+        "t" | "tonne" | "tonnes" => (1000., [0, 1, 0, 0, 0, 0, 0]),
         "g" => (0.001, [0, 1, 0, 0, 0, 0, 0]),
         "s" | "sec" | "secs" | "second" | "seconds" | "초" => (1., [0, 0, 1, 0, 0, 0, 0]),
         "min" | "mins" | "minute" | "minutes" | "분" => (60., [0, 0, 1, 0, 0, 0, 0]),
@@ -184,6 +185,51 @@ fn atom(name: &str) -> Unit {
     };
     dim.si = si;
     Unit { scale, dim, approx }
+}
+
+/// Collect the evidence for interpreting an ambiguous upper-case mass symbol.
+/// A conflicting convention in the same context vetoes inference from kilograms.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct MassContext {
+    metric: bool,
+    kilograms: bool,
+    conflicting: bool,
+}
+
+impl MassContext {
+    pub fn observe(&mut self, text: &str) {
+        let mut metric = false;
+        for word in text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+        {
+            let low = word.to_ascii_lowercase();
+            self.metric |= metric && matches!(low.as_str(), "ton" | "tons" | "tonne" | "tonnes");
+            self.kilograms |= word == "kg"
+                || word
+                    .strip_suffix("kg")
+                    .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+            self.conflicting |=
+                low.starts_with("mtco2") || low.starts_with("mtco₂") || low.starts_with("megaton");
+            metric = low == "metric";
+        }
+    }
+
+    pub(crate) fn resolve_in<'a>(&self, vault: &Self, raw: &'a str) -> &'a str {
+        if raw == "MT" && (self.metric || (!self.conflicting && vault.resolve(raw) == "t")) {
+            "t"
+        } else {
+            raw
+        }
+    }
+
+    pub fn resolve<'a>(&self, raw: &'a str) -> &'a str {
+        if raw == "MT" && (self.metric || self.kilograms && !self.conflicting) {
+            "t"
+        } else {
+            raw
+        }
+    }
 }
 
 pub fn parse_unit(raw: &str) -> Result<Unit, UnitError> {
@@ -287,6 +333,12 @@ fn prefix_currency_code(ch: char) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn iso_currency(word: &str) -> bool {
+    word.len() == 3
+        && word.bytes().all(|b| b.is_ascii_uppercase())
+        && currency_word_code(word).is_some()
+}
+
 fn currency_word_code(word: &str) -> Option<&'static str> {
     match word {
         "원" | "KRW" | "₩" => Some("KRW"),
@@ -348,15 +400,64 @@ pub(crate) fn code_before(text: &str, number: usize) -> Option<(usize, &'static 
 }
 
 fn currency_multiplier(tok: &str) -> Option<f64> {
+    currency_power(tok).map(|e| 10f64.powi(e))
+}
+
+fn currency_power(tok: &str) -> Option<i32> {
     match tok {
-        "K" | "k" | "thousand" | "천" => Some(1e3),
-        "만" => Some(1e4),
-        "M" | "MM" | "mn" | "mln" | "million" | "백만" => Some(1e6),
-        "억" => Some(1e8),
-        "B" | "bn" | "bln" | "billion" | "십억" => Some(1e9),
-        "T" | "tn" | "trillion" | "조" => Some(1e12),
+        "K" | "k" | "thousand" | "천" => Some(3),
+        "만" => Some(4),
+        "M" | "MM" | "mn" | "mln" | "million" | "백만" => Some(6),
+        "억" => Some(8),
+        "B" | "bn" | "bln" | "billion" | "십억" => Some(9),
+        "T" | "tn" | "trillion" | "조" => Some(12),
         _ => None,
     }
+}
+
+/// Recover a decimal token, monetary scale and external sign without dividing
+/// two binary floating-point numbers. Compound currency chains need a separate proof.
+pub(crate) fn decimal_token(raw: &str) -> Option<(&str, i32, bool)> {
+    let mut rest = raw.trim();
+    let mut negative = false;
+    if let Some(inside) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        rest = inside.trim();
+        negative = true;
+    }
+    if let Some(t) = rest.strip_prefix(['+', '-']) {
+        negative ^= rest.starts_with('-');
+        rest = t.trim_start();
+    }
+    let mut currency = None;
+    if let Some(ch) = rest.chars().next()
+        && let Some(c) = prefix_currency_code(ch)
+    {
+        rest = &rest[ch.len_utf8()..];
+        currency = Some(c);
+    } else if let Some((c, t)) = strip_code_prefix("", rest) {
+        currency = Some(c);
+        rest = t;
+    }
+    let (first_val, end) = number_prefix(rest)?;
+    let tail = &rest[end..];
+    if korean_compound_currency(first_val, tail).is_some() {
+        return None;
+    }
+    let mut power = 0;
+    if let Some(money) = money_tail_in(currency, tail).ok().flatten() {
+        if !tail[money.used..].trim().is_empty() {
+            return None;
+        }
+        let head = tail
+            .trim_start()
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()?;
+        let head = head.strip_suffix('원').unwrap_or(head);
+        power = currency_power(head)
+            .or_else(|| currency_power(&head.to_ascii_lowercase()))
+            .unwrap_or(0);
+    }
+    Some((&rest[..end], power, negative))
 }
 
 /// Parse descending compound Korean currency chains (`3조 2,000억원`, `1억 5,000만원`, `3조 2,000억 5,000만원`).
@@ -612,6 +713,24 @@ pub fn dim_product(a: &Dim, b: &Dim) -> Option<Dim> {
 
 pub fn parse_measure(raw: &str) -> Result<crate::model::CellValue, UnitError> {
     let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        let inner = inner.trim();
+        if !inner.contains(['(', ')', '+', '-'])
+            && let crate::model::CellValue::Measure { lo, hi, unit } = parse_measure(inner)?
+            && lo >= 0.
+            && (unit.as_deref().and_then(currency_word_code).is_some()
+                || unit.is_none()
+                    && inner.contains(',')
+                    && number_prefix(inner).is_some_and(|(_, n)| n == inner.len()))
+        {
+            return Ok(crate::model::CellValue::Measure {
+                lo: -hi,
+                hi: -lo,
+                unit,
+            });
+        }
+        return Err(UnitError::Parse(raw.into()));
+    }
     let parse_num = |s: &str| {
         s.trim()
             .replace(',', "")
@@ -850,6 +969,34 @@ pub fn extract_measures_spanned(text: &str) -> Vec<SpannedMeasure> {
     let mut out = Vec::new();
     let mut consumed = 0;
     for (start, ch) in text.char_indices() {
+        // A parenthesized numeric cell is a single signed amount. Retain its
+        // exact span and never scan the inner digits again as a positive.
+        if ch == '('
+            && start >= consumed
+            && text[..start]
+                .rsplit(['|', '\t', '\n'])
+                .next()
+                .is_some_and(|s| s.trim().is_empty())
+            && let Some(n) = text[start..].find(')')
+            && let Some(raw) = text.get(start..=start + n)
+            && text[start + n + 1..]
+                .split(['|', '\t', '\n'])
+                .next()
+                .is_some_and(|s| s.trim().is_empty())
+            && let Ok(crate::model::CellValue::Measure { lo, hi, unit }) = parse_measure(raw)
+            && lo == hi
+            && lo < 0.
+        {
+            consumed = start + n + 1;
+            out.push(SpannedMeasure {
+                value: lo,
+                unit: unit.unwrap_or_else(|| "1".into()),
+                raw: raw.into(),
+                start,
+                end: consumed,
+            });
+            continue;
+        }
         if start < consumed || !(ch.is_ascii_digit() || matches!(ch, '+' | '-' | '.')) {
             continue;
         }
