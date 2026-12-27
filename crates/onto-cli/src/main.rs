@@ -87,13 +87,7 @@ fn print_json(v: &impl serde::Serialize, json: bool) -> bool {
 // ───────────────────────── CLI ─────────────────────────
 
 #[derive(Parser)]
-// The long flag is the v3.1 shell protocol. -V reports the workspace build version.
-#[command(
-    name = "onto",
-    version,
-    long_version = "3.1.0",
-    about = "open-onto evidence ledger CLI"
-)]
+#[command(name = "onto", version, about = "open-onto evidence ledger CLI")]
 struct Cli {
     /// Data directory (env ONTO_DIR)
     #[arg(long)]
@@ -264,6 +258,26 @@ enum Cmd {
         /// Maximum estimated tokens (capped at 600).
         #[arg(long, default_value_t = 600)]
         budget: usize,
+    },
+    /// Deal disjoint format-equalized plain-prose raw-quote hands for unbiased idea generation.
+    Deal {
+        #[arg(long)]
+        inquiry: Option<String>,
+        /// Number of disjoint hands to deal.
+        #[arg(long, default_value_t = 4)]
+        hands: usize,
+        /// Target cards per hand.
+        #[arg(long, default_value_t = 6)]
+        per_hand: usize,
+        /// Deterministic content-hash seed.
+        #[arg(long, default_value = "default")]
+        seed: String,
+        /// Write full provenance audit key JSON here (must be outside the vault directory).
+        #[arg(long, value_name = "FILE")]
+        key_file: Option<PathBuf>,
+        /// Preserve raw quote markdown/table formatting instead of flattening to plain prose.
+        #[arg(long)]
+        no_equalize: bool,
     },
     /// Check the mandatory tensions in a pack (exit 5 if unresolved).
     Discharge {
@@ -800,6 +814,7 @@ fn run(dir: &Path, lenses: &Path, json: bool, cmd: Cmd) -> i32 {
         | Cmd::Pack { .. }
         | Cmd::Frontier { .. }
         | Cmd::Vantage { .. }
+        | Cmd::Deal { .. }
         | Cmd::Discharge { .. }) => conserve::run(dir, json, accounting),
         other => commands::run(dir, other),
     }

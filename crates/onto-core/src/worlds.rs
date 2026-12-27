@@ -16,6 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_SUSPECTS: usize = 24;
 pub const MAX_WORLDS: usize = 12;
 pub const MAX_CHECKS: usize = 128;
+/// `next_check` of a component that no threshold reaches. A page says it once for all of them.
+pub(crate) const NO_THRESHOLD: &str = "No decision threshold was supplied.";
 /// A row with this group is structural and cannot itself be dropped.
 pub const FIXED: usize = usize::MAX;
 
@@ -498,7 +500,7 @@ impl Worlds {
             return "Enumeration stopped. No decisive check certified.".into();
         }
         if self.thresholds.is_empty() {
-            return "No decision threshold was supplied.".into();
+            return NO_THRESHOLD.into();
         }
         if self.classes.is_empty() {
             return "No viable repair was found.".into();

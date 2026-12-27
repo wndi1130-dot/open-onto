@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use crate::index;
 use crate::model::{Batch, Event, LEDGER_VERSION, LintFinding, Source, SourceId, Standing, State};
+use crate::snapshot::{self, Image, Stamp};
 use crate::state::{ApplyError, apply, canonical_entities, derive};
 
 #[derive(Debug, thiserror::Error)]
@@ -55,6 +56,19 @@ pub struct Store {
     pub root: PathBuf,
     conn: Arc<Mutex<Connection>>,
     times: Arc<Mutex<Timings>>,
+    readonly: bool,
+}
+/// A fold of the ledger up to its last complete line.
+struct Fold {
+    state: State,
+    /// Where that line ends.
+    applied: u64,
+    /// Stamp computed from the exact same open ledger file handle that was folded.
+    stamp: Stamp,
+    /// Ledger length when it was read. Larger than `applied` while a line is being written.
+    seen: u64,
+    /// Batches replayed from JSON. Zero when an image covered everything.
+    batches: u64,
 }
 fn micros(start: Instant) -> u64 {
     start.elapsed().as_micros() as u64
@@ -86,6 +100,35 @@ impl Store {
         }
         Self::connect(root, false)
     }
+    /// Open for reading only: no lock, no index catch-up and no write to the index. Searching
+    /// works while the index is current and fails otherwise.
+    pub fn open_existing_readonly(root: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let start = Instant::now();
+        let root = root.as_ref();
+        if !root.join("ledger/events.jsonl").is_file() {
+            return Err(StoreError::Corrupt("vault not initialized".into()));
+        }
+        // The state comes from the ledger, so a missing index is no reason to refuse.
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let c = Connection::open_with_flags(root.join(".onto/index.sqlite"), flags)
+            .or_else(|_| Connection::open_in_memory())?;
+        c.busy_timeout(Duration::from_secs(10))?;
+        c.set_prepared_statement_cache_capacity(54);
+        let store = Self {
+            root: root.to_owned(),
+            conn: Arc::new(Mutex::new(c)),
+            times: Default::default(),
+            readonly: true,
+        };
+        store.stats().open_conn_us = micros(start);
+        Ok(store)
+    }
+    fn writable(&self) -> Result<(), StoreError> {
+        if self.readonly {
+            return Err(StoreError::Corrupt("vault was opened read-only".into()));
+        }
+        Ok(())
+    }
     fn connect(root: &Path, repair: bool) -> Result<Self, StoreError> {
         let start = Instant::now();
         let db = root.join(".onto/index.sqlite");
@@ -103,6 +146,7 @@ impl Store {
             root: root.to_owned(),
             conn: Arc::new(Mutex::new(c)),
             times: Default::default(),
+            readonly: false,
         };
         store.stats().open_conn_us = micros(start);
         store.refresh(repair)?;
@@ -120,19 +164,25 @@ impl Store {
     fn ledger_path(&self) -> PathBuf {
         self.root.join("ledger/events.jsonl")
     }
+    fn snapshot_path(&self) -> PathBuf {
+        self.root.join(".onto/state.bin")
+    }
     fn lock_path(&self) -> PathBuf {
         self.root.join("ledger/.lock")
     }
     fn raw_path(&self, sha: &str, ext: &str) -> PathBuf {
         self.root.join("raw").join(format!("{sha}.{ext}"))
     }
-    fn lock_ledger(&self) -> Result<fs::File, StoreError> {
-        let file = OpenOptions::new()
+    fn lock_file(&self) -> std::io::Result<fs::File> {
+        OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(self.lock_path())?;
+            .open(self.lock_path())
+    }
+    fn lock_ledger(&self) -> Result<fs::File, StoreError> {
+        let file = self.lock_file()?;
         let start = Instant::now();
         loop {
             match file.try_lock() {
@@ -154,6 +204,7 @@ impl Store {
         raw_bytes: &[u8],
         normalized_text: &str,
     ) -> Result<(String, String), StoreError> {
+        self.writable()?;
         let raw_sha = sha256_hex(raw_bytes);
         let text_sha = sha256_hex(normalized_text.as_bytes());
         let dir = self.root.join("raw");
@@ -250,6 +301,12 @@ impl Store {
         let ready = self.checkpoint(&self.connection(), &mut f, len)? == Some(len);
         self.stats().tail_check_us += micros(start);
         if !ready {
+            if self.readonly {
+                return Err(StoreError::Corrupt(
+                    "search index is behind the ledger; open the vault for writing to update it"
+                        .into(),
+                ));
+            }
             let _guard = self.lock_ledger()?;
             if repair {
                 self.salvage_torn_tail()?;
@@ -351,38 +408,155 @@ impl Store {
         }
         Ok(())
     }
-    fn fold_ledger(&self) -> Result<State, StoreError> {
-        let mut state = State::default();
-        let mut reader = BufReader::new(fs::File::open(self.ledger_path())?);
+    /// Apply the complete lines of `[from, end)`. An unterminated last line is still being
+    /// written, or torn, and is not part of the ledger yet.
+    fn fold_lines(
+        file: &mut fs::File,
+        state: &mut State,
+        from: u64,
+        end: u64,
+    ) -> Result<(u64, u64), StoreError> {
+        file.seek(SeekFrom::Start(from))?;
+        let mut reader = BufReader::new(file.take(end - from));
         let mut line = Vec::new();
-        let mut n = 0;
-        while reader.read_until(b'\n', &mut line)? > 0 {
+        let (mut at, mut batches) = (from, 0);
+        while reader.read_until(b'\n', &mut line)? > 0 && line.ends_with(b"\n") {
             if line.len() > 1 {
-                let b = decode_batch(&line)?;
-                apply(&mut state, &b)?;
-                n += 1;
+                apply(state, &decode_batch(&line)?)?;
+                batches += 1;
             }
+            at += line.len() as u64;
             line.clear();
         }
-        self.stats().folded_batches += n;
-        Ok(state)
+        Ok((at, batches))
+    }
+    fn fold_from(
+        file: &mut fs::File,
+        mut state: State,
+        from: u64,
+        seen: u64,
+    ) -> Result<Fold, StoreError> {
+        let (applied, batches) = Self::fold_lines(file, &mut state, from, seen)?;
+        let stamp = Stamp::read(file, applied)?;
+        Ok(Fold {
+            state,
+            applied,
+            stamp,
+            seen,
+            batches,
+        })
+    }
+    /// Replay the whole ledger. This is the definition every image has to reproduce.
+    fn fold_all(&self) -> Result<Fold, StoreError> {
+        let mut file = fs::File::open(self.ledger_path())?;
+        let seen = file.metadata()?.len();
+        Self::fold_from(&mut file, State::default(), 0, seen)
+    }
+    fn fold_ledger(&self) -> Result<State, StoreError> {
+        let fold = self.fold_all()?;
+        self.stats().folded_batches += fold.batches;
+        Ok(fold.state)
+    }
+    /// The state in `image` if it was folded from a prefix of this very ledger.
+    fn restore(image: &[u8], ledger: &mut fs::File, len: u64) -> Option<(State, u64)> {
+        let image = Image::open(image).ok()?;
+        let at = image.stamp.applied_bytes;
+        if at > len || Stamp::read(ledger, at).ok()? != image.stamp {
+            return None;
+        }
+        Some((image.state().ok()?, at))
+    }
+    /// Start from the image when it fits and replay only what came after it.
+    fn fold_cached(&self) -> Result<Fold, StoreError> {
+        // Read the image before the ledger. A writer extends the ledger first, so an image never
+        // names bytes that a ledger opened later does not hold.
+        let image = fs::read(self.snapshot_path()).ok();
+        let mut file = fs::File::open(self.ledger_path())?;
+        let seen = file.metadata()?.len();
+        if let Some((state, from)) = image.and_then(|b| Self::restore(&b, &mut file, seen))
+            && let Ok(fold) = Self::fold_from(&mut file, state, from, seen)
+        {
+            return Ok(fold);
+        }
+        self.fold_all()
+    }
+    /// Replace the image. Callers hold the writer lock, which also keeps the temporary name
+    /// unique within a process. Always encodes with `fold.stamp` computed from the same file
+    /// handle that produced `fold.state` (never re-stamping a potentially replaced ledger).
+    fn write_snapshot(&self, fold: &Fold) -> Result<(), StoreError> {
+        let bytes = snapshot::encode(&fold.state, &fold.stamp);
+        let tmp = self
+            .root
+            .join(format!(".onto/state.bin.tmp.{}", std::process::id()));
+        let write = || -> std::io::Result<()> {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, self.snapshot_path())
+        };
+        let written = write();
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(written?)
+    }
+    /// Leave an image for the next reader if this store is writable and nobody is writing.
+    /// Never waits, never writes on read-only handles, and verifies the locked ledger stamp
+    /// matches `fold.stamp` before writing to prevent TOCTOU snapshot poisoning.
+    fn offer_snapshot(&self, fold: &Fold) {
+        if self.readonly {
+            return;
+        }
+        let Ok(lock) = self.lock_file() else { return };
+        if lock.try_lock().is_err() {
+            return;
+        }
+        let Ok(mut cur) = fs::File::open(self.ledger_path()) else {
+            return;
+        };
+        let same_ledger = cur.metadata().is_ok_and(|m| m.len() == fold.seen)
+            && Stamp::read(&mut cur, fold.applied).ok() == Some(fold.stamp);
+        if same_ledger {
+            let _ = self.write_snapshot(fold);
+        }
     }
     pub fn load_state(&self) -> Result<State, StoreError> {
+        if self.readonly {
+            return self.load_state_readonly();
+        }
         let _guard = self.lock_ledger()?;
         self.salvage_torn_tail()?;
         self.fold_ledger()
     }
+    /// The same state as [`Store::load_state`], without waiting for a writer or repairing the
+    /// ledger. A line that is still being written is left out. Read-only stores never touch
+    /// `ledger/.lock` or `.onto/state.bin`.
+    pub fn load_state_readonly(&self) -> Result<State, StoreError> {
+        let fold = self.fold_cached()?;
+        self.stats().folded_batches += fold.batches;
+        if !self.readonly && fold.batches > 0 {
+            self.offer_snapshot(&fold);
+        }
+        Ok(fold.state)
+    }
+    /// Rebuild the search index and the image from the ledger alone.
     pub fn rebuild_index(&self) -> Result<State, StoreError> {
+        self.writable()?;
         let _guard = self.lock_ledger()?;
         self.salvage_torn_tail()?;
         self.catch_up(true)?;
-        self.fold_ledger()
+        let fold = self.fold_all()?;
+        self.stats().folded_batches += fold.batches;
+        let _ = self.write_snapshot(&fold);
+        Ok(fold.state)
     }
     pub fn append_batch(&self, batch: &Batch) -> Result<State, StoreError> {
         self.append_fast(std::slice::from_ref(batch))?;
         self.load_state()
     }
     pub fn append_fast(&self, batches: &[Batch]) -> Result<Appended, StoreError> {
+        self.writable()?;
         let mut bytes = Vec::new();
         for b in batches {
             if b.v > LEDGER_VERSION {
@@ -441,6 +615,14 @@ impl Store {
         self.stamp(&tx, &mut f, new_len)?;
         tx.commit()?;
         self.stats().index_tx_us += micros(start);
+        // The append is already durable, so an image that cannot be refreshed only costs the next
+        // reader a replay. Fold the bytes just written, not the batches in memory: a float may
+        // read back from JSON one unit off.
+        if let Ok(fold) = self.fold_cached()
+            && fold.applied == new_len
+        {
+            let _ = self.write_snapshot(&fold);
+        }
         Ok(Appended {
             first_offset,
             new_len,

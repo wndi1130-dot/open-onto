@@ -1,7 +1,6 @@
 //! A read-only summary of exact repairs. The page can omit detail, but its
 //! structured audit trail always retains every component and decision class.
 use crate::{
-    causal,
     conservation::Analysis,
     frontier::MAX_TOKENS,
     gates::{self, Gate, GatesReport, RadarCounters},
@@ -254,6 +253,14 @@ impl Page {
             self.covered += 1;
             return;
         }
+        if section == NEXT
+            && self
+                .items
+                .iter()
+                .any(|i| i.section == NEXT && i.line == line)
+        {
+            return;
+        }
         let focus = !self.query.is_empty() && name_key(&line).contains(&self.query);
         self.items.push(Item {
             section,
@@ -452,12 +459,37 @@ fn decisions(page: &mut Page, n: usize, w: &Worlds, check: Option<usize>) {
         };
         page.add(DECISION, priority, line, covered);
     }
-    page.add(
-        NEXT,
-        0,
-        format!("[{n}] {}", w.next_check),
-        page.draft.raw.contains(&w.next_check),
-    );
+}
+
+/// One line for each distinct next check, keyed by the first component that asks for it. Advice
+/// that repeats names every component it is for; a missing threshold is one remark for the page.
+fn next_checks(worlds: &[Worlds], supplied: bool) -> Vec<(usize, String, String)> {
+    let mut merged = Vec::<(Vec<usize>, &str)>::new();
+    for (i, w) in worlds.iter().enumerate() {
+        let text = w.next_check.as_str();
+        match merged.iter_mut().find(|(_, t)| *t == text) {
+            Some((components, _)) => components.push(i),
+            None => merged.push((vec![i], text)),
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(components, text)| {
+            let n = components.len();
+            let line = if text != worlds::NO_THRESHOLD {
+                let ids: Vec<_> = components.iter().map(|i| (i + 1).to_string()).collect();
+                format!("[{}] {text}", ids.join(","))
+            } else if supplied {
+                format!("No supplied threshold applies to {n} open component{}.", plural(n))
+            } else {
+                format!(
+                    "No decision threshold was supplied; pass --threshold \"metric >= number [unit]\" to test decision sensitivity across {n} open component{}.",
+                    plural(n)
+                )
+            };
+            (components[0], line, text.to_owned())
+        })
+        .collect()
 }
 
 fn provenance(
@@ -597,7 +629,7 @@ fn gate_lines(s: &State, scope: Option<&InquiryId>, page: &mut Page, gates: &[Ga
                     || targets.get(condition).is_some_and(|entities| {
                         entities
                             .iter()
-                            .all(|id| page.draft.mentions(causal::name(s, id)))
+                            .all(|id| page.draft.mentions(s.display_entity_name(id)))
                     });
                 let source = format!("“{}” [{condition}]", excerpt(quote, 180));
                 if let Gate::Addressed { by, .. } = gate {
@@ -667,7 +699,7 @@ fn radar_lines(s: &State, page: &mut Page, r: &RadarCounters) {
     for missing in &r.stopped_reporting {
         line(format!(
             "{} stopped reporting {} after {}. Other reports continue in {}.",
-            causal::name(s, &missing.entity),
+            s.display_entity_name(&missing.entity),
             missing.metric,
             missing.last_reported,
             missing.latest_period
@@ -676,7 +708,7 @@ fn radar_lines(s: &State, page: &mut Page, r: &RadarCounters) {
     for change in &r.regime_breaks {
         line(format!(
             "Possible regime break in {} {} [{}] from {} ({:?}).",
-            causal::name(s, &change.entity),
+            s.display_entity_name(&change.entity),
             change.metric,
             change.unit,
             change.period,
@@ -712,8 +744,13 @@ fn assemble(
         .iter()
         .map(|w| w.minimax_reading().map(|(i, _)| i))
         .collect();
+    let next = next_checks(&worlds, !req.thresholds.is_empty());
     for (i, w) in worlds.iter().enumerate() {
         decisions(&mut page, i + 1, w, checks[i]);
+        for (_, line, text) in next.iter().filter(|(first, ..)| *first == i) {
+            let covered = page.draft.raw.contains(text);
+            page.add(NEXT, 0, line.clone(), covered);
+        }
     }
     let who_says_it = provenance(s, a, &worlds, &checks, &mut page);
     gate_lines(s, req.scope, &mut page, &report.gates);

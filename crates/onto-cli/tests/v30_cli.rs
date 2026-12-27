@@ -543,7 +543,7 @@ fn extraction_records_who_read_which_span() {
 #[test]
 fn version_is_three() {
     let out = Command::new(BIN).arg("--version").output().unwrap();
-    assert_eq!(stdout(&out).trim(), "onto 3.1.0");
+    assert_eq!(stdout(&out).trim(), "onto 4.1.0");
 }
 
 #[test]

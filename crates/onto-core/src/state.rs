@@ -624,6 +624,69 @@ pub fn canonical_entities(
     (canon, clashes)
 }
 
+/// An id the extractor made up, `<prefix>_e<number>`, standing in for a name.
+fn is_generated(name: &str) -> bool {
+    name.starts_with("st_")
+        && name
+            .rsplit_once("_e")
+            .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+impl State {
+    /// A name a person can read: the label of the canonical entity, else the shortest name or
+    /// alias of any entity merged with it. The id itself only when nobody named the entity.
+    pub fn display_entity_name<'a>(&'a self, id: &'a EntityId) -> &'a str {
+        let human = |e: &'a Entity, name: &'a str| {
+            let name = name.trim();
+            (!name.is_empty() && name != e.id.as_str() && !is_generated(name)).then_some(name)
+        };
+        let mut same = BTreeSet::from([id]);
+        if !self.identities.is_empty() {
+            // As in `canonical_entities`: the last relation of a pair wins.
+            let mut relation = BTreeMap::new();
+            for i in self.identities.values() {
+                relation.insert(((&i.a).min(&i.b), (&i.a).max(&i.b)), i.relation);
+            }
+            relation.retain(|(a, b), r| {
+                *r == IdentityRelation::SameAs
+                    && self.entities.contains_key(*a)
+                    && self.entities.contains_key(*b)
+            });
+            let mut open = vec![id];
+            while let Some(at) = open.pop() {
+                for (a, b) in relation.keys() {
+                    let other = if *a == at {
+                        *b
+                    } else if *b == at {
+                        *a
+                    } else {
+                        continue;
+                    };
+                    if same.insert(other) {
+                        open.push(other);
+                    }
+                }
+            }
+        }
+        let members: Vec<&Entity> = same.iter().filter_map(|x| self.entities.get(*x)).collect();
+        if let Some(name) = members.first().and_then(|e| human(e, &e.name)) {
+            return name;
+        }
+        let cleanest = |names: &mut dyn Iterator<Item = &'a str>| {
+            names.min_by_key(|n| (n.chars().count(), *n))
+        };
+        cleanest(&mut members.iter().filter_map(|e| human(e, &e.name)))
+            .or_else(|| {
+                cleanest(
+                    &mut members
+                        .iter()
+                        .flat_map(|e| e.aliases.iter().filter_map(|a| human(e, a))),
+                )
+            })
+            .unwrap_or(id.as_str())
+    }
+}
+
 fn source_ts(src: &Source, mode: TimeMode) -> Ts {
     match mode {
         TimeMode::Strict => src.retrieved_at,

@@ -105,6 +105,11 @@ pub struct Report {
     pub near_miss_missing_leg: usize,
     pub near_miss_basis_split: usize,
     pub near_miss_ambiguous_leg: usize,
+    /// Parts with a usable value, and parts the vault knows of, over all accounts in `rollups`.
+    pub checked_legs: usize,
+    pub expected_legs: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rollups: Vec<RollupAccount>,
     pub passports: Vec<(String, LawPassport)>,
     #[serde(skip)]
     pub(crate) thresholds: Vec<(MeasurementId, MeasurementId)>,
@@ -131,6 +136,9 @@ impl Default for Report {
             near_miss_missing_leg: 0,
             near_miss_basis_split: 0,
             near_miss_ambiguous_leg: 0,
+            checked_legs: 0,
+            expected_legs: 0,
+            rollups: Vec::new(),
             passports: Vec::new(),
             thresholds: Vec::new(),
             findings: Vec::new(),
@@ -151,6 +159,955 @@ impl Report {
             _ => self.unknown_other += 1,
         }
     }
+}
+
+/// Outcome of adding up stated parts. Unlisted parts may exist unless the account is closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RollupState {
+    Balanced,
+    /// Non-negative parts already exceed the whole. More parts cannot repair that.
+    ViolationOverflow,
+    /// Every expected part is present and the sum differs.
+    ViolationExact,
+    /// The parts stay below the whole and the remainder is unexplained, not wrong.
+    PartialBoundOk,
+}
+
+/// `None` when the readings decide nothing, for example when an unlisted part could be negative.
+pub fn rollup_state(
+    sum: BoxQ,
+    total: BoxQ,
+    nonnegative: bool,
+    closed: bool,
+) -> Checked<Option<RollupState>> {
+    Ok(match sum.sub(total)?.sign() {
+        0 => Some(RollupState::Balanced),
+        1 if nonnegative => Some(RollupState::ViolationOverflow),
+        _ if closed => Some(RollupState::ViolationExact),
+        -1 if nonnegative => Some(RollupState::PartialBoundOk),
+        _ => None,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RollupLicence {
+    /// Quoted part-of links.
+    PartOf,
+    /// One record key per document next to a separate summary document.
+    RecordKeys,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RollupAccount {
+    pub title: String,
+    pub licence: RollupLicence,
+    pub state: RollupState,
+    pub checked_legs: usize,
+    pub expected_legs: usize,
+    pub closed: bool,
+    pub unit: String,
+    pub sum: BoxQ,
+    pub total: BoxQ,
+    /// Whole minus parts.
+    pub residual: BoxQ,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub premises: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub record_keys: Vec<String>,
+}
+
+/// May values in this unit be added? Ratios and rates may not.
+pub fn extensive(unit: &str) -> bool {
+    let low = unit.trim().to_lowercase();
+    !low.contains(['/', '%', '‰'])
+        && !low.contains("^-")
+        && !matches!(
+            low.as_str(),
+            "bp" | "bps"
+                | "pp"
+                | "pu"
+                | "p.u."
+                | "ppm"
+                | "ppb"
+                | "percent"
+                | "퍼센트"
+                | "프로"
+                | "퍼센트포인트"
+        )
+}
+
+/// Measures and scores that the unit parser keeps as opaque words. They are not things to count.
+const NOT_COUNTED: &[&str] = &[
+    "acre",
+    "acres",
+    "ah",
+    "amp",
+    "ampere",
+    "amperes",
+    "amps",
+    "atm",
+    "bar",
+    "barrel",
+    "barrels",
+    "bbl",
+    "bboe",
+    "boe",
+    "btu",
+    "cal",
+    "calorie",
+    "calories",
+    "celsius",
+    "cent",
+    "cents",
+    "day",
+    "days",
+    "db",
+    "dbm",
+    "decade",
+    "decades",
+    "degree",
+    "degrees",
+    "dollar",
+    "dollars",
+    "dozen",
+    "dozens",
+    "euro",
+    "euros",
+    "ev",
+    "fahrenheit",
+    "feet",
+    "fold",
+    "foot",
+    "ft",
+    "gal",
+    "gallon",
+    "gallons",
+    "gram",
+    "grams",
+    "ha",
+    "hectare",
+    "hectares",
+    "hertz",
+    "hour",
+    "hours",
+    "hundred",
+    "hundreds",
+    "in",
+    "inch",
+    "inches",
+    "index",
+    "joule",
+    "joules",
+    "kcal",
+    "kelvin",
+    "kilogram",
+    "kilograms",
+    "kilometer",
+    "kilometers",
+    "kilometre",
+    "kilometres",
+    "knot",
+    "knots",
+    "kt",
+    "kva",
+    "kvar",
+    "lb",
+    "lbs",
+    "liter",
+    "liters",
+    "litre",
+    "litres",
+    "mah",
+    "mboe",
+    "meter",
+    "meters",
+    "metre",
+    "metres",
+    "mi",
+    "mile",
+    "miles",
+    "minute",
+    "minutes",
+    "mmbtu",
+    "mmhg",
+    "mole",
+    "moles",
+    "month",
+    "months",
+    "mt",
+    "mva",
+    "mwe",
+    "mwp",
+    "mwth",
+    "ohm",
+    "ohms",
+    "ounce",
+    "ounces",
+    "oz",
+    "point",
+    "points",
+    "pound",
+    "pounds",
+    "psi",
+    "quarter",
+    "quarters",
+    "ratio",
+    "score",
+    "scores",
+    "second",
+    "seconds",
+    "times",
+    "ton",
+    "tons",
+    "torr",
+    "volt",
+    "volts",
+    "watt",
+    "watts",
+    "week",
+    "weeks",
+    "won",
+    "x",
+    "yard",
+    "yards",
+    "yd",
+    "year",
+    "years",
+    "yen",
+];
+
+/// An opaque lowercase plain word of at least 3 letters that can only name counted things.
+/// Rejecting uppercase/mixed-case symbols structurally excludes continuous engineering units
+/// (`MWp`, `kVA`, `mAh`, `MMBtu`, `Nm`, `dBi`) and currency codes (`USD`, `SEK`) without a
+/// brittle unbounded denylist.
+pub fn count_noun(unit: &str) -> bool {
+    let u = unit.trim();
+    u.len() >= 3
+        && u.starts_with(|c: char| c.is_ascii_lowercase())
+        && u.bytes()
+            .all(|b| b.is_ascii_lowercase() || matches!(b, b'_' | b'-'))
+        && extensive(u)
+        && !units::prose_unit(u)
+        && !units::scale_word(u)
+        && !NOT_COUNTED.contains(&u)
+        && units::parse_unit(u).is_ok_and(|x| x.dim.si == [0; 7] && x.dim.custom.len() == 1)
+}
+
+fn bare_count(unit: &str) -> bool {
+    matches!(unit.trim(), "" | "1")
+}
+
+/// The noun shared by a bare count and a named count, if all values are whole numbers. Two
+/// different nouns never unify, not even through a bare count between them.
+pub fn unify_counts<'a>(
+    units: impl IntoIterator<Item = &'a str>,
+    values: impl IntoIterator<Item = f64>,
+) -> Option<&'a str> {
+    let mut noun = None;
+    let mut bare = false;
+    for unit in units {
+        if bare_count(unit) {
+            bare = true;
+        } else if !count_noun(unit) || noun.is_some_and(|n| n != unit) {
+            return None;
+        } else {
+            noun = Some(unit);
+        }
+    }
+    let whole = values
+        .into_iter()
+        .all(|v| v.is_finite() && v.fract().abs() < 1e-9);
+    noun.filter(|_| bare && whole)
+}
+
+const AGGREGATE_WORDS: &[&str] = &[
+    "aggregate",
+    "aggregated",
+    "combined",
+    "overall",
+    "subtotal",
+    "sum",
+    "total",
+    "totals",
+    "소계",
+    "총계",
+    "합계",
+];
+
+fn aggregate(text: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric())
+        .any(|w| AGGREGATE_WORDS.contains(&w.to_lowercase().as_str()))
+}
+
+/// The metric without words that only say it is a sum.
+fn summed_metric(metric: &str) -> String {
+    let words: Vec<_> = metric
+        .split(' ')
+        .filter(|w| !AGGREGATE_WORDS.contains(w))
+        .collect();
+    if words.is_empty() {
+        metric.to_owned()
+    } else {
+        words.join(" ")
+    }
+}
+
+/// Keys such as `ABC-1010` printed in a text. Revision marks and leading zeros on the trailing
+/// numeric segment (`INV-001` vs `INV-1`) normalize to one canonical record key.
+fn record_keys(text: &str) -> BTreeSet<String> {
+    crate::quotient::printed_identifiers(text)
+        .into_iter()
+        .map(|id| {
+            let id = id.trim_start_matches('#').to_lowercase();
+            let revised = id.rsplit_once(['-', '_']).filter(|(head, tail)| {
+                let mark = tail.trim_end_matches(|c: char| c.is_ascii_digit());
+                matches!(mark, "r" | "rev" | "v" | "ver")
+                    && head.ends_with(|c: char| c.is_ascii_digit())
+            });
+            let mut base = match revised {
+                Some((head, _)) => head.to_owned(),
+                None => id,
+            };
+            let split = base.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            if split < base.len() {
+                let digits = &base[split..];
+                let trimmed = digits.trim_start_matches('0');
+                let norm = if trimmed.is_empty() { "0" } else { trimmed };
+                if norm.len() != digits.len() {
+                    base = format!("{}{norm}", &base[..split]);
+                }
+            }
+            base
+        })
+        .filter(|id| id.ends_with(|c: char| c.is_ascii_digit()))
+        .collect()
+}
+
+fn key_family(key: &str) -> &str {
+    key.trim_end_matches(|c: char| c.is_ascii_digit())
+}
+
+/// Comparison classes after the deterministic identifier anchors.
+struct Links<'a> {
+    s: &'a State,
+    /// Every anchored class to the class that represents it.
+    root: BTreeMap<EntityId, EntityId>,
+}
+
+impl<'a> Links<'a> {
+    fn new(s: &'a State, scope: Option<&InquiryId>, index: &Index<'_>) -> Self {
+        let root = crate::align::entity_anchors(s, scope, index)
+            .into_iter()
+            .map(|a| (a.right, a.left))
+            .collect();
+        Self { s, root }
+    }
+
+    fn of<'b>(&'b self, id: &'b EntityId) -> &'b EntityId {
+        self.root.get(id).unwrap_or(id)
+    }
+
+    fn members<'b>(&'b self, root: &'b EntityId) -> impl Iterator<Item = &'b EntityId> {
+        std::iter::once(root).chain(
+            self.root
+                .iter()
+                .filter(move |(_, r)| *r == root)
+                .map(|(id, _)| id),
+        )
+    }
+
+    /// One premise for the one naming rule, listing every use of it.
+    fn premise(&self, used: &BTreeSet<EntityId>) -> Option<String> {
+        let name = |id: &EntityId| crate::causal::name(self.s, id).to_owned();
+        let pairs: Vec<_> = used
+            .iter()
+            .filter_map(|id| Some(format!("{} = {}", name(id), name(self.root.get(id)?))))
+            .collect();
+        (!pairs.is_empty()).then(|| format!("the shared identifier means {}", pairs.join(", ")))
+    }
+}
+
+type Parts = BTreeMap<EntityId, BTreeSet<EntityId>>;
+
+/// Is `target` below `ancestor` in the part-of links?
+fn nested(parts: &Parts, target: &EntityId, ancestor: &EntityId) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![ancestor];
+    while let Some(cur) = stack.pop() {
+        for kid in parts.get(cur).into_iter().flatten() {
+            if kid == target {
+                return true;
+            }
+            if seen.insert(kid) {
+                stack.push(kid);
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone)]
+struct Leg {
+    fine: BoxQ,
+    coarse: BoxQ,
+    measurements: Vec<MeasurementId>,
+    statements: BTreeSet<StatementId>,
+    header: bool,
+}
+
+impl Leg {
+    /// Several readings of one part. The hull keeps a revised copy from counting twice and from
+    /// being chosen by its value.
+    fn hull(readings: &[&Reading<'_>]) -> Checked<Self> {
+        let first = readings.first().ok_or(Stop::Missing)?;
+        let mut out = Self {
+            fine: first.exact.ok_or(Stop::Missing)?,
+            coarse: first.coarse.ok_or(Stop::Missing)?,
+            measurements: readings.iter().map(|r| r.m.id.clone()).collect(),
+            statements: readings.iter().map(|r| r.m.statement.clone()).collect(),
+            header: readings.iter().all(|r| facet::header(r.m)),
+        };
+        let join = |a: BoxQ, b: BoxQ| BoxQ::new(a.lo.min(b.lo)?, a.hi.max(b.hi)?);
+        for r in &readings[1..] {
+            out.fine = join(out.fine, r.exact.ok_or(Stop::Missing)?)?;
+            out.coarse = join(out.coarse, r.coarse.ok_or(Stop::Missing)?)?;
+        }
+        Ok(out)
+    }
+
+    fn node(n: &Node<'_>) -> Self {
+        Self {
+            fine: n.fine,
+            coarse: n.coarse,
+            measurements: n.support.iter().map(|r| r.m.id.clone()).collect(),
+            statements: n.support.iter().map(|r| r.m.statement.clone()).collect(),
+            header: n.support.iter().all(|r| facet::header(r.m)),
+        }
+    }
+}
+
+/// A licensed sum that is settled by interval arithmetic alone.
+struct Plan {
+    title: String,
+    licence: RollupLicence,
+    total: Leg,
+    legs: Vec<Leg>,
+    expected: usize,
+    closed: bool,
+    /// Whole numbers of counted things carry no rounding error of their own.
+    exact: bool,
+    unit: String,
+    premises: Vec<String>,
+    record_keys: Vec<String>,
+    /// The equation solver reports the outcome. Only the account is added here.
+    solved: bool,
+    /// Every part has a reading of its own, so a small certificate can be built.
+    certify: bool,
+}
+
+impl Plan {
+    fn touches(&self, ids: &BTreeSet<MeasurementId>) -> bool {
+        self.legs
+            .iter()
+            .chain([&self.total])
+            .flat_map(|l| &l.measurements)
+            .any(|id| ids.contains(id))
+    }
+
+    fn value(&self, leg: &Leg, coarse: bool) -> Checked<BoxQ> {
+        if coarse && (!self.exact || leg.coarse != leg.fine) {
+            Ok(leg.coarse)
+        } else if self.exact && leg.fine.width()? == Rat::ONE && leg.fine.mid()?.d == 1 {
+            Ok(BoxQ::point(leg.fine.mid()?))
+        } else {
+            Ok(leg.fine)
+        }
+    }
+
+    fn sum(&self, coarse: bool) -> Checked<BoxQ> {
+        self.legs
+            .iter()
+            .try_fold(BoxQ::ZERO, |sum, leg| sum.add(self.value(leg, coarse)?))
+    }
+
+    fn settle(&self, out: &mut Report, stats: &mut AssumptionStats) -> Checked<()> {
+        let sum = self.sum(false)?;
+        let total = self.value(&self.total, false)?;
+        let mut nonnegative = total.lo.n >= 0;
+        for leg in &self.legs {
+            nonnegative &= self.value(leg, false)?.lo.n >= 0;
+        }
+        let Some(state) = rollup_state(sum, total, nonnegative, self.closed)? else {
+            return Ok(());
+        };
+        let scale = BoxQ::point(unit_scale(&self.unit)?);
+        let account = RollupAccount {
+            title: self.title.clone(),
+            licence: self.licence,
+            state,
+            checked_legs: self.legs.len(),
+            expected_legs: self.expected,
+            closed: self.closed,
+            unit: self.unit.clone(),
+            sum: sum.div(scale)?,
+            total: total.div(scale)?,
+            residual: total.sub(sum)?.div(scale)?,
+            premises: self.premises.clone(),
+            record_keys: self.record_keys.clone(),
+        };
+        if !self.solved {
+            match state {
+                RollupState::Balanced => out.checked += 1,
+                RollupState::PartialBoundOk => {
+                    out.checked += 1;
+                    out.residuals.push(Signal {
+                        question: format!("What else contributes to {}?", self.title),
+                        arithmetic: format!(
+                            "{}/{} known parts are stated and leave {} {} unexplained.",
+                            self.legs.len(),
+                            self.expected,
+                            account.residual,
+                            self.unit
+                        ),
+                        statements: self.statements(),
+                        interval: account.residual,
+                        commitment: None,
+                    });
+                }
+                RollupState::ViolationOverflow | RollupState::ViolationExact => {
+                    self.report(&account, out, stats)?;
+                }
+            }
+        }
+        out.checked_legs += account.checked_legs;
+        out.expected_legs += account.expected_legs;
+        out.rollups.push(account);
+        Ok(())
+    }
+
+    fn statements(&self) -> Vec<StatementId> {
+        let ids: BTreeSet<_> = self
+            .legs
+            .iter()
+            .chain([&self.total])
+            .flat_map(|l| l.statements.iter().cloned())
+            .collect();
+        ids.into_iter().collect()
+    }
+
+    /// The kernel lets one premise reach a writer. An outcome that needs more stays in the
+    /// account and is not counted as checked.
+    fn report(
+        &self,
+        account: &RollupAccount,
+        out: &mut Report,
+        stats: &mut AssumptionStats,
+    ) -> Checked<()> {
+        let mut assumptions = self.premises.clone();
+        if self.legs.iter().chain([&self.total]).all(|l| l.header) {
+            stats.doc_header_only += 1;
+            assumptions.push(facet::DOC_ASSUMPTION.into());
+        }
+        let stressed = self.sum(true)?.sub(self.value(&self.total, true)?)?;
+        if stressed.sign() == 0 {
+            stats.rounding_dependent += 1;
+            assumptions.push(facet::ROUNDING_ASSUMPTION.into());
+        }
+        if assumptions.len() > 1 {
+            stats.multi_assumption_suppressed += 1;
+            return Ok(());
+        }
+        const SHOWN: usize = 8;
+        let sum = account.sum.mid()?;
+        let left = if self.legs.len() <= SHOWN {
+            let scale = unit_scale(&self.unit)?;
+            let terms = self
+                .legs
+                .iter()
+                .map(|l| Ok(l.fine.mid()?.div(scale)?.to_string()))
+                .collect::<Checked<Vec<_>>>()?;
+            format!("{} = {sum}", terms.join(" + "))
+        } else {
+            format!("sum of {} parts = {sum}", self.legs.len())
+        };
+        let cmp = if account.state == RollupState::ViolationOverflow {
+            ">"
+        } else {
+            "!="
+        };
+        out.checked += 1;
+        out.findings.push(Finding {
+            passport: None,
+            title: self.title.clone(),
+            arithmetic: format!("{left} {cmp} {} {}", account.total.mid()?, self.unit),
+            measurements: self
+                .legs
+                .iter()
+                .chain([&self.total])
+                .flat_map(|l| l.measurements.iter().cloned())
+                .collect(),
+            statements: self.statements(),
+            assumption_cost: u8::from(!assumptions.is_empty()),
+            proof: self.certificate(assumptions.first()),
+            assumptions,
+        });
+        Ok(())
+    }
+
+    /// A replayable certificate over the printed boxes, when it fits the proof limits. Without
+    /// one the finding rests on the interval sum shown in its arithmetic.
+    fn certificate(&self, premise: Option<&String>) -> Option<LinearProof> {
+        let vars = self.legs.len() + 1;
+        if !self.certify || self.closed || vars >= certify::MAX_PROOF_GROUPS {
+            return None;
+        }
+        let legs: Vec<&Leg> = std::iter::once(&self.total).chain(&self.legs).collect();
+        let quotes: BTreeSet<_> = legs.iter().filter_map(|l| l.statements.first()).collect();
+        let quotes: Vec<_> = quotes.into_iter().cloned().collect();
+        let mut rows = Vec::new();
+        let mut terms = Vec::new();
+        for (j, leg) in legs.iter().enumerate() {
+            let group = quotes.binary_search(leg.statements.first()?).ok()?;
+            rows.extend(Row::bounds(j, leg.fine, group).ok()?);
+            terms.push((j, if j == 0 { Rat::NEG_ONE } else { Rat::ONE }));
+        }
+        rows.push(Row::new(terms, Rat::ZERO, quotes.len()));
+        let Phase::Empty(dual) = certify::solve_support(vars, &rows) else {
+            return None;
+        };
+        let iis = certify::minimize_iis(vars, &rows, &dual).ok()?;
+        let proof = LinearProof {
+            variables: legs
+                .iter()
+                .map(|l| l.measurements.first().cloned())
+                .collect::<Option<_>>()?,
+            witnesses: legs
+                .iter()
+                .map(|l| l.statements.iter().cloned().collect())
+                .collect(),
+            laws: vec![ProofLaw {
+                group: quotes.len(),
+                title: self.title.clone(),
+                result: 0,
+                passport: None,
+                premise: premise.cloned(),
+            }],
+            nonnegative: (0..vars).collect(),
+            quotes,
+            rows,
+            iis,
+        };
+        proof.verify().then_some(proof)
+    }
+}
+
+/// One document's readings of a quantity and the record keys printed near them.
+#[derive(Default)]
+struct RecordDoc<'a> {
+    readings: Vec<&'a Reading<'a>>,
+    entities: BTreeSet<&'a EntityId>,
+    /// Keys in the passages that state the amount.
+    quoted: BTreeSet<String>,
+    /// Keys in the title, the file name or the first line.
+    heading: BTreeSet<String>,
+    all: BTreeSet<String>,
+    summary: bool,
+}
+
+impl RecordDoc<'_> {
+    /// The only key of a family, and whether it stands next to the amount.
+    fn key(&self, family: &str) -> Option<(&String, bool)> {
+        let only = |keys: &'_ BTreeSet<String>| -> Option<String> {
+            let mut hits = keys.iter().filter(|k| key_family(k) == family);
+            let first = hits.next()?;
+            hits.next().is_none().then(|| first.clone())
+        };
+        let near = self.quoted.iter().any(|k| key_family(k) == family);
+        let keys = if near { &self.quoted } else { &self.heading };
+        let key = only(keys)?;
+        keys.get(&key).map(|k| (k, near))
+    }
+}
+
+/// Sums of single records against a separate summary. The licence comes from record keys and
+/// document roles. Values are never consulted to grant it; they can only withdraw it, when a
+/// supposed record repeats the total or all loosely keyed documents repeat one figure.
+fn record_plans(
+    s: &State,
+    scope: Option<&InquiryId>,
+    index: &Index<'_>,
+    texts: &BTreeMap<SourceId, String>,
+    links: &Links<'_>,
+) -> Vec<Plan> {
+    let docs = crate::conservation::census_sources(s, scope);
+    let mut groups = BTreeMap::<Slot, BTreeMap<&str, RecordDoc<'_>>>::new();
+    let mut headings = BTreeMap::<&SourceId, (BTreeSet<String>, BTreeSet<String>)>::new();
+    let mut heading = |id: &SourceId| -> (BTreeSet<String>, BTreeSet<String>) {
+        let Some((id, src)) = s.sources.get_key_value(id) else {
+            return Default::default();
+        };
+        headings
+            .entry(id)
+            .or_insert_with(|| {
+                let text = texts.get(id).map_or("", String::as_str);
+                let first = text.lines().find(|l| !l.trim().is_empty());
+                let file = src.uri.rsplit(['/', '\\']).next().unwrap_or_default();
+                let head = format!("{}\n{file}\n{}", src.title, first.unwrap_or_default());
+                (record_keys(&head), record_keys(text))
+            })
+            .clone()
+    };
+    for (k, readings) in &index.slots {
+        if k.period.is_empty()
+            || !matches!(k.kind, "stock" | "flow")
+            || !k.per.is_empty()
+            || !k.net_of.is_empty()
+        {
+            continue;
+        }
+        let shared = Slot {
+            entity: links.of(&k.entity).clone(),
+            metric: summed_metric(&k.metric),
+            ..k.clone()
+        };
+        for r in readings {
+            let Some((st, source)) = s
+                .statements
+                .get(&r.m.statement)
+                .and_then(|st| Some((st, only_source(st)?)))
+            else {
+                continue;
+            };
+            let Some(doc) = docs.get(source) else {
+                continue;
+            };
+            if !extensive(index.quotient.effective_unit(r.m))
+                || r.exact.is_none()
+                || r.coarse.is_none()
+            {
+                continue;
+            }
+            let entry = groups
+                .entry(shared.clone())
+                .or_default()
+                .entry(doc)
+                .or_default();
+            entry.readings.push(r);
+            entry.entities.insert(&k.entity);
+            entry.summary |= shared.metric != k.metric;
+            for ev in st.evidence.iter().filter(|e| e.stance == Stance::Supports) {
+                entry.quoted.extend(record_keys(&ev.quote));
+                entry.summary |= aggregate(&ev.quote);
+            }
+            let (head, all) = heading(source);
+            entry.heading.extend(head);
+            entry.all.extend(all);
+        }
+    }
+    let mut out = Vec::new();
+    for (slot, mut docs_here) in groups {
+        if docs_here.len() < 3 {
+            continue;
+        }
+        // An identifier of the subject itself is not a record key.
+        let own: BTreeSet<_> = links
+            .members(&slot.entity)
+            .flat_map(|id| record_keys(crate::causal::name(s, id)))
+            .collect();
+        for d in docs_here.values_mut() {
+            for keys in [&mut d.quoted, &mut d.heading, &mut d.all] {
+                keys.retain(|k| !own.contains(k));
+            }
+        }
+        if let Some(plan) = record_plan(s, index, links, &slot, &docs_here, &mut heading) {
+            out.push(plan);
+        }
+    }
+    out
+}
+
+fn record_plan(
+    s: &State,
+    index: &Index<'_>,
+    links: &Links<'_>,
+    slot: &Slot,
+    docs: &BTreeMap<&str, RecordDoc<'_>>,
+    heading: &mut impl FnMut(&SourceId) -> (BTreeSet<String>, BTreeSet<String>),
+) -> Option<Plan> {
+    let families: BTreeSet<&str> = docs
+        .values()
+        .flat_map(|d| d.quoted.iter().chain(&d.heading))
+        .map(|k| key_family(k))
+        .collect();
+    // The family that gives the most documents a key of their own.
+    let mut best: Option<(usize, &str, BTreeSet<&str>)> = None;
+    let mut tied = false;
+    for family in families {
+        let keyed: BTreeMap<&str, (&String, bool)> = docs
+            .iter()
+            .filter(|(_, d)| !d.summary)
+            .filter_map(|(id, d)| Some((*id, d.key(family)?)))
+            .collect();
+        let mut summary_listed = BTreeSet::new();
+        let mut has_summary = false;
+        for (id, d) in docs {
+            if keyed.contains_key(*id) {
+                continue;
+            }
+            let keys: BTreeSet<&String> = d
+                .all
+                .iter()
+                .chain(&d.quoted)
+                .filter(|k| key_family(k) == family)
+                .collect();
+            if d.summary || keys.len() >= 2 {
+                has_summary = true;
+                summary_listed.extend(keys);
+            }
+        }
+        if !has_summary {
+            continue;
+        }
+        let all_near_fam = keyed.values().all(|(_, near)| *near);
+        let keyed_keys: BTreeSet<&String> = keyed.values().map(|(k, _)| *k).collect();
+        // Skip filename-only families (`doc000..doc002`) unless the summary explicitly names
+        // every member key, so bare file names never shadow genuine quoted record keys.
+        if !all_near_fam && (summary_listed.is_empty() || !keyed_keys.is_subset(&summary_listed)) {
+            continue;
+        }
+        let distinct = keyed_keys.len();
+        let members: BTreeSet<&str> = keyed.into_keys().collect();
+        match &best {
+            Some((n, _, _)) if *n > distinct => {}
+            Some((n, _, old)) if *n == distinct => tied |= *old != members,
+            _ => {
+                best = Some((distinct, family, members));
+                tied = false;
+            }
+        }
+    }
+    let (count, family, _) = best?;
+    if tied || count < 2 {
+        return None;
+    }
+    let mut records = BTreeMap::<&String, Vec<&Reading<'_>>>::new();
+    let mut all_near = true;
+    let mut summaries = Vec::new();
+    let mut listed = BTreeSet::new();
+    for d in docs.values() {
+        // Check `d.summary` BEFORE `d.key(family)` so keyed subtotals (`Subtotal (VCH-03)`)
+        // never enter `records` and double-count their components.
+        if !d.summary
+            && let Some((key, near)) = d.key(family)
+        {
+            records.entry(key).or_default().extend(&d.readings);
+            all_near &= near;
+            continue;
+        }
+        let keys: BTreeSet<_> = d
+            .all
+            .iter()
+            .chain(&d.quoted)
+            .filter(|k| key_family(k) == family)
+            .cloned()
+            .collect();
+        if d.summary || keys.len() >= 2 {
+            summaries.extend(&d.readings);
+            listed.extend(keys);
+        }
+    }
+    let total = Leg::hull(&summaries).ok()?;
+    if total.fine.lo.n < 0 {
+        return None;
+    }
+    let agree = summaries
+        .iter()
+        .try_fold(summaries.first()?.exact?, |v, r| v.meet(r.exact?).ok()?)
+        .is_some();
+    if !agree {
+        return None;
+    }
+    let legs: Vec<Leg> = records
+        .values()
+        .map(|r| Leg::hull(r))
+        .collect::<Checked<_>>()
+        .ok()?;
+    let repeats_total = legs
+        .iter()
+        .any(|l| l.fine.meet(total.fine).ok().flatten().is_some());
+    let one_figure = legs
+        .iter()
+        .try_fold(legs.first()?.fine, |v, l| v.meet(l.fine).ok()?)
+        .is_some();
+    let checked: BTreeSet<String> = records.keys().map(|k| (*k).clone()).collect();
+    // Never form a RecordKeys rollup solely from bare file names unless the summary explicitly
+    // references the record keys; also block identical-figure restatements when unlisted.
+    if (!all_near && (listed.is_empty() || !checked.is_subset(&listed)))
+        || repeats_total
+        || (one_figure && listed.is_empty())
+    {
+        return None;
+    }
+    // Records that name this quantity but have no usable period are expected and unchecked.
+    let mut expected = checked.clone();
+    for (id, p) in &index.placed {
+        if matches!(p.place, quantity::Place::Dated(_))
+            || links.of(&p.home.entity) != &slot.entity
+            || summed_metric(&p.home.metric) != slot.metric
+        {
+            continue;
+        }
+        let Some(source) = s
+            .measurements
+            .get(*id)
+            .and_then(|m| s.statements.get(&m.statement))
+            .and_then(only_source)
+        else {
+            continue;
+        };
+        let mut keys = heading(source).0;
+        keys.retain(|k| key_family(k) == family);
+        if keys.len() == 1 {
+            expected.extend(keys);
+        }
+    }
+    // Free-text mentions of example keys in a summary never prove a closed world.
+    let closed = false;
+    expected.extend(listed);
+    let unit = index
+        .quotient
+        .effective_unit(summaries.first()?.m)
+        .to_owned();
+    let used: BTreeSet<EntityId> = docs
+        .values()
+        .flat_map(|d| d.entities.iter().map(|id| (*id).clone()))
+        .collect();
+    let mut premises = vec![format!(
+        "the records {} are separate non-negative parts of the stated total",
+        checked.iter().cloned().collect::<Vec<_>>().join(", ")
+    )];
+    premises.extend(links.premise(&used));
+    let whole = records.values().flatten().chain(&summaries).all(|r| {
+        (r.m.lo - r.m.hi).abs() < 1e-12
+            && r.m.lo.fract().abs() < 1e-9
+            && r.m.hi.fract().abs() < 1e-9
+    });
+    Some(Plan {
+        title: format!("Records of {}", quantity::label(s, slot)),
+        licence: RollupLicence::RecordKeys,
+        total,
+        legs,
+        expected: expected.len(),
+        closed,
+        exact: whole && (bare_count(&unit) || count_noun(&unit)),
+        unit,
+        premises,
+        record_keys: checked.into_iter().collect(),
+        solved: false,
+        certify: false,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -254,21 +1211,252 @@ impl<'a> Frame<'a> {
             .collect()
     }
 
+    fn whole_counts(&self, index: &Index<'_>, parts: &BTreeSet<usize>, total: usize) -> bool {
+        parts.iter().chain([&total]).all(|&j| {
+            self.nodes[j].support.iter().all(|r| {
+                let unit = index.quotient.effective_unit(r.m);
+                (bare_count(unit) || count_noun(unit))
+                    && (r.m.lo - r.m.hi).abs() < 1e-12
+                    && r.m.lo.fract().abs() < 1e-9
+                    && r.m.hi.fract().abs() < 1e-9
+            })
+        })
+    }
+
+    /// The rollup of one whole after identifier anchors and bare counts are read with it.
+    #[allow(clippy::too_many_arguments)]
+    fn linked_rollup(
+        &self,
+        s: &State,
+        scope: Option<&InquiryId>,
+        total: usize,
+        index: &Index<'_>,
+        links: &Links<'_>,
+        linked: &Parts,
+        expected: usize,
+    ) -> Option<(Plan, BTreeSet<usize>)> {
+        let n = &self.nodes[total];
+        let k = n.k;
+        let unit_of = |j: usize| index.quotient.effective_unit(self.nodes[j].m());
+        let unit = unit_of(total);
+        let parts = linked.get(links.of(&k.entity))?;
+        if !extensive(unit) {
+            return None;
+        }
+        // One node per part. Aliases that disagree leave the part unchecked.
+        let pick = |hits: Vec<usize>| -> Option<usize> {
+            let first = *hits.first()?;
+            hits.iter()
+                .try_fold(self.nodes[first].fine, |v, &j| {
+                    v.meet(self.nodes[j].fine).ok().flatten()
+                })
+                .map(|_| first)
+        };
+        let mut found = BTreeMap::<&EntityId, usize>::new();
+        let mut other_unit = BTreeMap::<&EntityId, usize>::new();
+        let countable = bare_count(unit) || count_noun(unit);
+        for part in parts {
+            let same = links
+                .members(part)
+                .filter_map(|e| {
+                    let key = Slot {
+                        entity: e.clone(),
+                        ..k.clone()
+                    };
+                    self.ids.get(&key).copied()
+                })
+                .collect::<Vec<_>>();
+            if !same.is_empty() {
+                found.extend(pick(same).map(|j| (part, j)));
+                continue;
+            }
+            if !countable {
+                continue;
+            }
+            let hits = links
+                .members(part)
+                .flat_map(|e| index.of_entity(e))
+                .filter(|(o, _)| {
+                    o.dim != k.dim
+                        && **o
+                            == Slot {
+                                entity: o.entity.clone(),
+                                dim: o.dim.clone(),
+                                ..k.clone()
+                            }
+                })
+                .filter_map(|(o, _)| self.ids.get(o).copied())
+                .filter(|&j| {
+                    bare_count(unit_of(j)) != bare_count(unit) && {
+                        bare_count(unit_of(j)) || count_noun(unit_of(j))
+                    }
+                })
+                .collect::<Vec<_>>();
+            other_unit.extend(pick(hits).map(|j| (part, j)));
+        }
+        let noun = if other_unit.is_empty() {
+            None
+        } else {
+            let all: Vec<usize> = found
+                .values()
+                .chain(other_unit.values())
+                .copied()
+                .chain([total])
+                .collect();
+            unify_counts(
+                all.iter().flat_map(|&j| {
+                    self.nodes[j]
+                        .support
+                        .iter()
+                        .map(|r| index.quotient.effective_unit(r.m))
+                }),
+                all.iter()
+                    .flat_map(|&j| self.nodes[j].support.iter().flat_map(|r| [r.m.lo, r.m.hi])),
+            )
+        };
+        if noun.is_some() {
+            found.extend(other_unit);
+        }
+        let ids: BTreeSet<usize> = found
+            .iter()
+            .filter(|(e, _)| !found.keys().any(|o| o != *e && nested(linked, e, o)))
+            .map(|(_, &j)| j)
+            .collect();
+        if ids.is_empty() {
+            return None;
+        }
+        let exact = self.whole_counts(index, &ids, total);
+        if !exact
+            && ids
+                .iter()
+                .chain([&total])
+                .any(|&j| self.nodes[j].fine.lo.n < 0)
+            || ids
+                .iter()
+                .chain([&total])
+                .any(|&j| self.nodes[j].m().lo < 0.0)
+        {
+            return None;
+        }
+        let mut premises = Vec::new();
+        let part_entities: BTreeMap<&EntityId, &EntityId> = ids
+            .iter()
+            .map(|&j| (links.of(&self.nodes[j].k.entity), &self.nodes[j].k.entity))
+            .collect();
+        let used = ids
+            .iter()
+            .chain([&total])
+            .map(|&j| self.nodes[j].k.entity.clone())
+            .chain(self.link_ends(s, scope, index, links, k, &part_entities))
+            .collect();
+        premises.extend(links.premise(&used));
+        if let Some(noun) = noun {
+            premises.push(format!("the counts without a unit are {noun}"));
+        }
+        let counted = noun.is_some() || count_noun(unit);
+        let currency = |u: &str| units::iso_currency(u);
+        if !counted
+            && (!k.net_of.is_empty()
+                || currency(unit)
+                || k.dim.custom.keys().any(|c| currency(c))
+                || k.dim == Dim::default())
+        {
+            premises.push("unobserved parts are assumed non-negative".into());
+        }
+        let plan = Plan {
+            title: format!(
+                "Parts of {} {}",
+                crate::causal::name(s, &k.entity),
+                k.metric
+            ),
+            licence: RollupLicence::PartOf,
+            total: Leg::node(n),
+            legs: ids.iter().map(|&j| Leg::node(&self.nodes[j])).collect(),
+            expected: expected.max(ids.len()),
+            closed: false,
+            exact,
+            unit: noun.unwrap_or(unit).to_owned(),
+            premises,
+            record_keys: Vec::new(),
+            solved: false,
+            certify: true,
+        };
+        Some((plan, ids))
+    }
+
+    /// Entities under which the part-of links of this whole (both `dst` and `src`) were written,
+    /// so every Layer-0 HEIT merge feeding a rollup carries an explicit premise (I1).
+    fn link_ends(
+        &self,
+        s: &State,
+        scope: Option<&InquiryId>,
+        index: &Index<'_>,
+        links: &Links<'_>,
+        k: &Slot,
+        part_entities: &BTreeMap<&EntityId, &EntityId>,
+    ) -> Vec<EntityId> {
+        let whole = links.of(&k.entity);
+        let mut out = Vec::new();
+        for l in s.links.values().filter(|l| {
+            l.family == LinkFamily::PartOf
+                && !crate::state::inactive(s, &l.statement)
+                && crate::horizon::within(s, &l.statement, scope)
+        }) {
+            let dst = index.quotient.entity(&l.dst);
+            if links.of(dst) != whole {
+                continue;
+            }
+            if *dst != k.entity {
+                out.push(dst.clone());
+            }
+            let src = index.quotient.entity(&l.src);
+            if let Some(chosen) = part_entities.get(links.of(src))
+                && *src != **chosen
+            {
+                out.push(src.clone());
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn rollups(
         &self,
         s: &State,
         scope: Option<&InquiryId>,
         index: &Index<'_>,
+        links: &Links<'_>,
         laws: &mut Vec<Law>,
+        plans: &mut Vec<Plan>,
         out: &mut Report,
     ) {
         let partitions = quantity::partitions(s, scope, &index.quotient);
+        let mut linked = Parts::new();
+        for (whole, parts) in &partitions {
+            let whole = links.of(whole);
+            for part in parts.iter().map(|p| links.of(p)).filter(|p| *p != whole) {
+                linked
+                    .entry(whole.clone())
+                    .or_default()
+                    .insert(part.clone());
+            }
+        }
         for (i, n) in self.nodes.iter().enumerate() {
             let k = n.k;
             if !matches!(k.kind, "stock" | "flow") || !k.per.is_empty() {
                 continue;
             }
-            if let Some(parts) = partitions.get(&k.entity)
+            let whole = links.of(&k.entity);
+            let expected = linked.get(whole).map_or(0, |parts| {
+                parts
+                    .iter()
+                    .filter(|e| !parts.iter().any(|o| o != *e && nested(&linked, e, o)))
+                    .count()
+            });
+            let mut direct = BTreeSet::new();
+            let wider = self.linked_rollup(s, scope, i, index, links, &linked, expected);
+            if extensive(index.quotient.effective_unit(n.m()))
+                && let Some(parts) = partitions.get(&k.entity)
                 && n.fine.lo.n >= 0
             {
                 let present: Vec<(EntityId, usize)> = parts
@@ -284,29 +1472,12 @@ impl<'a> Frame<'a> {
                     })
                     .collect();
                 // H3: Drop any part that is transitively part_of another listed part (prevents nested double-counting).
-                let is_nested = |target: &EntityId, ancestor: &EntityId| -> bool {
-                    let mut seen = BTreeSet::new();
-                    let mut stack = vec![ancestor];
-                    while let Some(cur) = stack.pop() {
-                        if let Some(kids) = partitions.get(cur) {
-                            for kid in kids {
-                                if kid == target {
-                                    return true;
-                                }
-                                if seen.insert(kid) {
-                                    stack.push(kid);
-                                }
-                            }
-                        }
-                    }
-                    false
-                };
                 let children: Vec<_> = present
                     .iter()
                     .filter(|(e, _)| {
                         !present
                             .iter()
-                            .any(|(other, _)| other != e && is_nested(e, other))
+                            .any(|(other, _)| other != e && nested(&partitions, e, other))
                     })
                     .map(|&(_, id)| id)
                     .collect();
@@ -332,7 +1503,10 @@ impl<'a> Frame<'a> {
                         premise: (!nonneg_licensed)
                             .then(|| "unobserved parts are assumed non-negative".into()),
                     };
-                    if let Ok(delta) = self.difference(&law, false)
+                    direct = law.terms.iter().map(|&(j, _)| j).collect();
+                    let covered = wider.as_ref().is_some_and(|(_, ids)| *ids != direct);
+                    if !covered
+                        && let Ok(delta) = self.difference(&law, false)
                         && delta.hi.n < 0
                         && delta
                             .hi
@@ -351,8 +1525,33 @@ impl<'a> Frame<'a> {
                             });
                         }
                     }
-                    laws.push(law);
+                    // The simplex cannot hold a wide sum, but its interval sum is exact.
+                    let wide = direct.len() + 1 > certify::MAX_VARS;
+                    if !covered {
+                        plans.push(Plan {
+                            title: law.title.clone(),
+                            licence: RollupLicence::PartOf,
+                            total: Leg::node(n),
+                            legs: direct.iter().map(|&j| Leg::node(&self.nodes[j])).collect(),
+                            expected: expected.max(direct.len()),
+                            closed: false,
+                            exact: wide && self.whole_counts(index, &direct, i),
+                            unit: unit.to_owned(),
+                            premises: law.premise.iter().cloned().collect(),
+                            record_keys: Vec::new(),
+                            solved: !wide,
+                            certify: false,
+                        });
+                    }
+                    if !wide {
+                        laws.push(law);
+                    }
                 }
+            }
+            if let Some((plan, ids)) = wider
+                && ids != direct
+            {
+                plans.push(plan);
             }
             if k.net_of.is_empty() {
                 continue;
@@ -1532,7 +2731,10 @@ pub(crate) fn analyze_subset(
     let mut out = Report::default();
     let frame = Frame::new(index, &mut out);
     let mut laws = Vec::new();
-    frame.rollups(s, scope, index, &mut laws, &mut out);
+    let links = Links::new(s, scope, index);
+    let mut plans = Vec::new();
+    frame.rollups(s, scope, index, &links, &mut laws, &mut plans, &mut out);
+    plans.extend(record_plans(s, scope, index, texts, &links));
     frame.bridges(s, index, &mut laws, stats, &mut out);
     frame.printed(s, scope, index, &mut laws, &mut out, stats);
     frame.live_flips(s, &laws, &mut out);
@@ -1549,9 +2751,17 @@ pub(crate) fn analyze_subset(
                     .any(|r| touched.contains(&r.m.id))
             })
         });
+        plans.retain(|p| p.touches(touched));
     }
-    out.trace.bound_laws = laws.len();
+    out.trace.bound_laws = laws.len() + plans.iter().filter(|p| !p.solved).count();
     frame.run(&laws, index, &mut out, stats);
+    for plan in &plans {
+        if let Err(reason) = plan.settle(&mut out, stats)
+            && !plan.solved
+        {
+            out.stopped(reason);
+        }
+    }
     out.status = if out.checked > 0 {
         crate::conservation::Coverage::Checked
     } else {

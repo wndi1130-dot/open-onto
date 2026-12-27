@@ -147,7 +147,7 @@ fn stored_version_depends_on_events_and_v4_replays_byte_identically() {
     assert_eq!(vault.ledger(), raw);
     assert_eq!(
         String::from_utf8(vault.ok(&["-V"])).unwrap().trim(),
-        "onto 4.0.0"
+        "onto 4.1.0"
     );
 }
 

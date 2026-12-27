@@ -4,6 +4,7 @@ use super::*;
 use onto_core::{
     align,
     conservation::{self, ConservationReport, Coverage},
+    deal::{self, DealRequest},
     expect, extract, frontier, pack, scale,
     store::sha256_hex,
     twins::{OriginalReply, OriginalWindow, TwinManifest, TwinReply, evaluate_twins},
@@ -159,6 +160,75 @@ fn brief(r: &ConservationReport) -> String {
     )
 }
 
+fn resolve_path_following_symlinks(path: &Path, depth: u8) -> Result<PathBuf, String> {
+    if depth > 40 {
+        return Err(format!("symlink depth exceeded: {}", path.display()));
+    }
+    let abs = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut cur = PathBuf::new();
+    let comps: Vec<_> = abs.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        match comp {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                // Pop only AFTER every preceding component has already had symlinks resolved.
+                cur.pop();
+            }
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    let target =
+                        std::fs::read_link(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+                    let mut next = if target.is_absolute() {
+                        target
+                    } else {
+                        cur.parent().unwrap_or_else(|| Path::new("")).join(target)
+                    };
+                    for rest in &comps[idx + 1..] {
+                        next.push(rest.as_os_str());
+                    }
+                    return resolve_path_following_symlinks(&next, depth + 1);
+                }
+            }
+        }
+    }
+    // Canonicalize deepest existing non-symlink ancestor so Windows drive case / `\\?\` prefix
+    // matches `std::fs::canonicalize(vault_dir)`.
+    let mut tail = Vec::new();
+    let mut probe = cur.as_path();
+    while std::fs::symlink_metadata(probe).is_err() {
+        let Some(name) = probe.file_name() else {
+            return Ok(cur);
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = probe.parent() else {
+            return Ok(cur);
+        };
+        probe = parent;
+    }
+    let mut base = std::fs::canonicalize(probe).map_err(|e| format!("{}: {e}", probe.display()))?;
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    Ok(base)
+}
+
+fn ensure_outside_vault(vault_dir: &Path, target: &Path) -> Result<PathBuf, String> {
+    let vault_norm = resolve_path_following_symlinks(vault_dir, 0)?;
+    let target_norm = resolve_path_following_symlinks(target, 0)?;
+    if target_norm == vault_norm || target_norm.starts_with(&vault_norm) {
+        return Err(format!(
+            "refusing to write --key-file inside vault directory: {}",
+            target.display()
+        ));
+    }
+    Ok(target_norm)
+}
+
 fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -234,7 +304,7 @@ fn packet(
     expand: bool,
     complement: Option<&Path>,
 ) -> Result<pack::Packet, String> {
-    let s = store.load_state().map_err(|e| e.to_string())?;
+    let s = store.load_state_readonly().map_err(|e| e.to_string())?;
     let scope = known_scope(&s, inquiry)?;
     let hits = store
         .search_ranked(query, MAX_PASSAGES, false, true)
@@ -307,6 +377,31 @@ fn output(value: impl serde::Serialize, human: String) -> Result<Output, String>
     })
 }
 
+/// Replace entity ID values stored under `"entity"` fields with the name a reader knows.
+/// Never rewrites unrelated enum/metric fields such as `"outcome"` or `"metric"`.
+fn name_entities(s: &State, value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(|v| name_entities(s, v)),
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if k == "entity"
+                    && let Value::String(text) = v
+                {
+                    let id = EntityId(std::mem::take(text));
+                    *text = if s.entities.contains_key(&id) {
+                        s.display_entity_name(&id).to_owned()
+                    } else {
+                        id.0
+                    };
+                } else {
+                    name_entities(s, v);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn pretty(v: &impl serde::Serialize) -> Result<String, String> {
     serde_json::to_string_pretty(v).map_err(|e| e.to_string())
 }
@@ -323,8 +418,8 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
             if !(0.0..=1.0).contains(&alpha) {
                 return Err("alpha must be between zero and one".into());
             }
-            let store = Store::open_existing(dir).map_err(|e| e.to_string())?;
-            let s = store.load_state().map_err(|e| e.to_string())?;
+            let store = Store::open_existing_readonly(dir).map_err(|e| e.to_string())?;
+            let s = store.load_state_readonly().map_err(|e| e.to_string())?;
             let scope = known_scope(&s, inquiry.as_deref())?;
             let texts = source_texts(&store, &s, scope.as_ref())?;
             if let Some(path) = apply {
@@ -379,8 +474,8 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
                 .iter()
                 .map(|t| Threshold::parse(t))
                 .collect::<Result<Vec<_>, _>>()?;
-            let store = Store::open_existing(dir).map_err(|e| e.to_string())?;
-            let s = store.load_state().map_err(|e| e.to_string())?;
+            let store = Store::open_existing_readonly(dir).map_err(|e| e.to_string())?;
+            let s = store.load_state_readonly().map_err(|e| e.to_string())?;
             let scope = known_scope(&s, inquiry.as_deref())?;
             let texts = source_texts(&store, &s, scope.as_ref())?;
             let report = expect::compute(&s, scope.as_ref(), &texts, &thresholds)?;
@@ -403,7 +498,7 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
             for shift in &report.provenance_shifts {
                 lines.push(format!(
                     "{} / {} — {} ({}) → {} ({})",
-                    shift.entity,
+                    s.display_entity_name(&shift.entity),
                     shift.metric,
                     shift.from_note,
                     shift.from_period,
@@ -428,7 +523,9 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
                     target.prompt_hint, target.laws_unlocked
                 ));
             }
-            output(report, lines.join("\n"))
+            let mut value = serde_json::to_value(report).map_err(|e| e.to_string())?;
+            name_entities(&s, &mut value);
+            output(value, lines.join("\n"))
         }
         Cmd::Twins {
             action: TwinsAction::Generate { path, max },
@@ -483,8 +580,8 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
             inquiry,
             brief: short,
         } => {
-            let store = Store::open_existing(dir).map_err(|e| e.to_string())?;
-            let s = store.load_state().map_err(|e| e.to_string())?;
+            let store = Store::open_existing_readonly(dir).map_err(|e| e.to_string())?;
+            let s = store.load_state_readonly().map_err(|e| e.to_string())?;
             let scope = known_scope(&s, inquiry.as_deref())?;
             let r = report(&store, &s, scope.as_ref())?;
             commands::timings(&store);
@@ -526,8 +623,8 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
                 .map(|t| Threshold::parse(t))
                 .collect::<Result<Vec<_>, _>>()?;
             let draft = complement.as_deref().map(read).transpose()?;
-            let store = Store::open_existing(dir).map_err(|e| e.to_string())?;
-            let s = store.load_state().map_err(|e| e.to_string())?;
+            let store = Store::open_existing_readonly(dir).map_err(|e| e.to_string())?;
+            let s = store.load_state_readonly().map_err(|e| e.to_string())?;
             let scope = known_scope(&s, inquiry.as_deref())?;
             let texts = source_texts(&store, &s, scope.as_ref())?;
             let report = vantage::compute(
@@ -548,6 +645,68 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
                 human,
                 code: EXIT_OK,
             })
+        }
+        Cmd::Deal {
+            inquiry,
+            hands,
+            per_hand,
+            seed,
+            key_file,
+            no_equalize,
+        } => {
+            if let Some(ref kp) = key_file {
+                ensure_outside_vault(dir, kp)?;
+            }
+            let store = Store::open_existing_readonly(dir).map_err(|e| e.to_string())?;
+            let s = store.load_state_readonly().map_err(|e| e.to_string())?;
+            let scope = known_scope(&s, inquiry.as_deref())?;
+            let texts = source_texts(&store, &s, scope.as_ref())?;
+            let outcome = deal::deal(
+                &s,
+                &texts,
+                DealRequest {
+                    scope: scope.as_ref(),
+                    hands,
+                    per_hand,
+                    seed: &seed,
+                    equalize_format: !no_equalize,
+                },
+            )?;
+            if let Some(ref kp) = key_file {
+                let json_key = serde_json::to_string_pretty(&outcome.key)
+                    .map_err(|e| format!("key json: {e}"))?;
+                let abs_kp =
+                    std::path::absolute(kp).map_err(|e| format!("{}: {e}", kp.display()))?;
+                if let Some(parent) = abs_kp.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    ensure_outside_vault(dir, parent)?;
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("{}: {e}", parent.display()))?;
+                }
+                if let Ok(meta) = std::fs::symlink_metadata(&abs_kp)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(format!(
+                        "refusing to write --key-file through symlink: {}",
+                        kp.display()
+                    ));
+                }
+                let final_path = ensure_outside_vault(dir, &abs_kp)?;
+                if let Ok(meta) = std::fs::symlink_metadata(&final_path)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(format!(
+                        "refusing to write --key-file through symlink: {}",
+                        kp.display()
+                    ));
+                }
+                std::fs::write(&final_path, json_key)
+                    .map_err(|e| format!("{}: {e}", kp.display()))?;
+            }
+            commands::timings(&store);
+            let human = outcome.deck.render_plain();
+            output(outcome.deck, human)
         }
         Cmd::Frontier {
             query,
@@ -613,5 +772,207 @@ pub fn run(dir: &Path, json: bool, cmd: Cmd) -> i32 {
             eprintln!("error: {e}");
             EXIT_USAGE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expect_prints_names_instead_of_generated_entity_ids() {
+        let dir = std::env::temp_dir().join(format!("onto-expect-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir).unwrap();
+        for (id, line, fields) in [
+            (
+                "st_01A",
+                "Boreal reported inventory of 240 MWh at end-2024.",
+                "Boreal|inventory|stock|end-2024|240 MWh|independently verified|none|none|inventory",
+            ),
+            (
+                "st_01B",
+                "Boreal reported inventory of 345 MWh at end-2025.",
+                "Boreal|inventory|stock|end-2025|345 MWh|reported|none|none|inventory",
+            ),
+        ] {
+            let (raw_sha256, text_sha256) = store.write_raw(line.as_bytes(), line).unwrap();
+            let src = Source {
+                id: SourceId(format!("src{id}")),
+                origin: Origin::File,
+                uri: format!("file:///{id}"),
+                title: id.into(),
+                published: None,
+                retrieved_at: Ts(1),
+                raw_sha256,
+                text_sha256,
+                extractor: "test".into(),
+                supersedes: None,
+            };
+            let reply = format!("C|1|asserted|unknown|{line}\nM|{fields}");
+            let (facts, bad) = extract::parse_lines(&reply, &text::sentences(line), &src, line, id);
+            assert!(bad.is_empty(), "{bad:?}");
+            let mut events = vec![Event::Source(src)];
+            events.extend(facts);
+            store
+                .append_fast(&[Batch {
+                    v: LEDGER_VERSION,
+                    id: BatchId(id.into()),
+                    at: Ts(1),
+                    actor: Actor::Human,
+                    events,
+                }])
+                .unwrap();
+        }
+        let s = store.load_state().unwrap();
+        assert!(s.entities.keys().any(|id| id.as_str() == "st_01A_e1"));
+        let out = execute(
+            &dir,
+            Cmd::Expect {
+                spec: None,
+                inquiry: None,
+                thresholds: vec![],
+                kind: None,
+                p: None,
+                horizon: None,
+                finding: None,
+                source_cluster: vec![],
+            },
+        )
+        .unwrap();
+        assert!(out.human.contains("Boreal / inventory"), "{}", out.human);
+        let json = pretty(&out.value).unwrap();
+        assert!(json.contains("\"entity\": \"Boreal\""), "{json}");
+        for id in s.entities.keys() {
+            assert!(!out.human.contains(id.as_str()), "{id} in {}", out.human);
+            assert!(!json.contains(id.as_str()), "{id} in {json}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deal_refuses_key_file_inside_vault_and_leaves_vault_readonly() {
+        let dir = std::env::temp_dir().join(format!("onto-deal-vault-{}", std::process::id()));
+        let key_out =
+            std::env::temp_dir().join(format!("onto-deal-key-{}.json", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&key_out);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir).unwrap();
+        let line = "Kiln Alpha efficiency measured 78% in 2025.";
+        let (raw_sha256, text_sha256) = store.write_raw(line.as_bytes(), line).unwrap();
+        let src = Source {
+            id: SourceId("src1".into()),
+            origin: Origin::File,
+            uri: "file:///src1.md".into(),
+            title: "Kiln log".into(),
+            published: None,
+            retrieved_at: Ts(1),
+            raw_sha256,
+            text_sha256,
+            extractor: "test".into(),
+            supersedes: None,
+        };
+        let reply = format!("C|1|asserted|unknown|{line}");
+        let (facts, bad) = extract::parse_lines(&reply, &text::sentences(line), &src, line, "st1");
+        assert!(bad.is_empty(), "{bad:?}");
+        let mut events = vec![Event::Source(src)];
+        events.extend(facts);
+        store
+            .append_fast(&[Batch {
+                v: LEDGER_VERSION,
+                id: BatchId("b1".into()),
+                at: Ts(1),
+                actor: Actor::Human,
+                events,
+            }])
+            .unwrap();
+        let inside = dir.join("audit_key.json");
+        let err = execute(
+            &dir,
+            Cmd::Deal {
+                inquiry: None,
+                hands: 2,
+                per_hand: 1,
+                seed: "s1".into(),
+                key_file: Some(inside.clone()),
+                no_equalize: false,
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.contains("refusing to write --key-file inside vault"),
+            "{err}"
+        );
+        assert!(!inside.exists());
+
+        let ledger_before = std::fs::read(dir.join("ledger/events.jsonl")).unwrap();
+        let out = execute(
+            &dir,
+            Cmd::Deal {
+                inquiry: None,
+                hands: 1,
+                per_hand: 1,
+                seed: "s1".into(),
+                key_file: Some(key_out.clone()),
+                no_equalize: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(out.code, EXIT_OK);
+        assert!(key_out.exists());
+        assert_eq!(
+            ledger_before,
+            std::fs::read(dir.join("ledger/events.jsonl")).unwrap()
+        );
+        let _ = std::fs::remove_file(&key_out);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn name_entities_preserves_non_entity_fields_on_id_collision() {
+        let mut s = State::default();
+        s.entities.insert(
+            EntityId("open".into()),
+            Entity {
+                id: EntityId("open".into()),
+                name: "OpenAI".into(),
+                kind: "org".into(),
+                context: None,
+                aliases: vec![],
+                external_ids: BTreeMap::new(),
+            },
+        );
+        let mut v = json!({
+            "outcome": "open",
+            "metric": "open",
+            "entity": "open",
+            "nested": [{"entity": "open", "status": "open"}]
+        });
+        name_entities(&s, &mut v);
+        assert_eq!(v["outcome"], "open");
+        assert_eq!(v["metric"], "open");
+        assert_eq!(v["entity"], "OpenAI");
+        assert_eq!(v["nested"][0]["entity"], "OpenAI");
+        assert_eq!(v["nested"][0]["status"], "open");
+    }
+
+    #[test]
+    fn ensure_outside_vault_rejects_parent_traversal_into_vault() {
+        let base = std::env::temp_dir().join(format!("onto-key-guard-{}", std::process::id()));
+        let vault = base.join("vault");
+        let outside = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let escape = outside.join("..").join("vault").join("leak.json");
+        assert!(ensure_outside_vault(&vault, &escape).is_err());
+        let ok = outside.join("safe.json");
+        assert!(ensure_outside_vault(&vault, &ok).is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

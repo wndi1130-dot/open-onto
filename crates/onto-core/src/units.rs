@@ -177,6 +177,8 @@ fn atom(name: &str) -> Unit {
                 "€" | "유로" => "EUR",
                 "¥" | "엔" => "JPY",
                 "위안" => "CNY",
+                // A scale with its own zero: never convertible to kelvin by a factor.
+                "C" | "℃" => "°C",
                 _ => x,
             };
             dim.custom.insert(key.into(), 1);
@@ -440,6 +442,16 @@ pub(crate) fn decimal_token(raw: &str) -> Option<(&str, i32, bool)> {
     }
     let (first_val, end) = number_prefix(rest)?;
     let tail = &rest[end..];
+    // One mantissa cannot stand for a range, an integer ratio, or a value rescaled by its denominator.
+    if separator(rest, end).is_some()
+        || tail
+            .trim_start()
+            .strip_prefix('/')
+            .is_some_and(|r| r.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+        || canonical_unit(tail).is_some_and(|(_, d)| d != 1.0)
+    {
+        return None;
+    }
     if korean_compound_currency(first_val, tail).is_some() {
         return None;
     }
@@ -717,6 +729,7 @@ pub fn parse_measure(raw: &str) -> Result<crate::model::CellValue, UnitError> {
         let inner = inner.trim();
         if !inner.contains(['(', ')', '+', '-'])
             && let crate::model::CellValue::Measure { lo, hi, unit } = parse_measure(inner)?
+            && lo == hi
             && lo >= 0.
             && (unit.as_deref().and_then(currency_word_code).is_some()
                 || unit.is_none()
@@ -755,6 +768,41 @@ pub fn parse_measure(raw: &str) -> Result<crate::model::CellValue, UnitError> {
         });
     }
 
+    let measure = |v: Interval, unit| crate::model::CellValue::Measure {
+        lo: v.lo,
+        hi: v.hi,
+        unit,
+    };
+    // `~72%`: every value that rounds to the printed digits.
+    if let Some(rest) = trimmed.strip_prefix(APPROX) {
+        let rest = rest.trim_start();
+        let p = parse_point(rest)?;
+        if p.compound {
+            return Err(UnitError::Parse(raw.into()));
+        }
+        return Ok(measure(literal_interval(rest, p.value)?, p.unit));
+    }
+    if let Some((v, unit)) = parse_range(trimmed)? {
+        return Ok(measure(v, unit));
+    }
+    let p = parse_point(trimmed)?;
+    Ok(measure(Interval::new(p.value, p.value)?, p.unit))
+}
+
+/// Marks in front of a number that is rounded to the digits shown. `<` and `>` are bounds, not
+/// approximations, and are never read as one.
+pub(crate) const APPROX: [char; 4] = ['~', '≈', '≃', '∼'];
+
+/// One printed number with its multiplier applied.
+struct Point {
+    value: f64,
+    unit: Option<String>,
+    /// A chain of amounts (`3조 2,000억원`), whose last digit is not that of one mantissa.
+    compound: bool,
+}
+
+fn parse_point(raw: &str) -> Result<Point, UnitError> {
+    let trimmed = raw.trim();
     // Handle leading currency symbol (e.g. "$815B", "$12/MWh", "-$55.7M")
     let mut sign = 1.0;
     let mut rest = trimmed;
@@ -785,10 +833,10 @@ pub fn parse_measure(raw: &str) -> Result<crate::model::CellValue, UnitError> {
     {
         let scaled = sign * total;
         Interval::new(scaled, scaled)?;
-        return Ok(crate::model::CellValue::Measure {
-            lo: scaled,
-            hi: scaled,
+        return Ok(Point {
+            value: scaled,
             unit: Some(unit_str),
+            compound: true,
         });
     }
 
@@ -802,10 +850,10 @@ pub fn parse_measure(raw: &str) -> Result<crate::model::CellValue, UnitError> {
             };
             Interval::new(scaled, scaled)?;
             parse_unit(&unit_str)?;
-            return Ok(crate::model::CellValue::Measure {
-                lo: scaled,
-                hi: scaled,
+            return Ok(Point {
+                value: scaled,
                 unit: Some(unit_str),
+                compound: false,
             });
         }
         if pref_cur.is_some() {
@@ -817,18 +865,454 @@ pub fn parse_measure(raw: &str) -> Result<crate::model::CellValue, UnitError> {
     // Glued suffixes must be known physical/currency/ratio units so arbitrary strings
     // like `500glorp` or `2024-05-01` are rejected instead of inventing custom units.
     let glued = !after.is_empty() && !after.starts_with(char::is_whitespace);
-    let u_raw = after.trim();
-    let u_norm = normalize_denom(u_raw);
-    if glued && !prose_unit(&u_norm) {
-        return Err(UnitError::Parse(raw.into()));
+    let bad = || UnitError::Parse(raw.into());
+    let (unit, divisor) = canonical_unit(after).ok_or_else(bad)?;
+    if glued && !prose_unit(&unit) {
+        return Err(bad());
     }
-    Interval::new(val, val)?;
-    parse_unit(&u_norm)?;
-    Ok(crate::model::CellValue::Measure {
-        lo: val,
-        hi: val,
-        unit: (!u_norm.is_empty()).then_some(u_norm),
+    let value = val / divisor;
+    Interval::new(value, value)?;
+    parse_unit(&unit)?;
+    Ok(Point {
+        value,
+        unit: (!unit.is_empty()).then_some(unit),
+        compound: false,
     })
+}
+
+/// The signed number that opens a text, with the currency written before it.
+struct Lead<'a> {
+    negative: bool,
+    /// `$`, or an ISO code with its space.
+    currency: &'a str,
+    number: &'a str,
+    value: f64,
+    end: usize,
+}
+
+impl Lead<'_> {
+    /// Digits only: no grouping, decimals or exponent.
+    fn bare(&self) -> bool {
+        self.number.bytes().all(|b| b.is_ascii_digit())
+    }
+    fn whole(&self) -> bool {
+        self.number.bytes().all(|b| b.is_ascii_digit() || b == b',')
+    }
+    /// `03`, as dates and codes write it.
+    fn padded(&self) -> bool {
+        self.bare() && self.number.len() > 1 && self.number.starts_with('0')
+    }
+    fn year(&self) -> bool {
+        self.currency.is_empty() && calendar_year(self.number)
+    }
+    fn with(&self, currency: &str, tail: &str) -> String {
+        let sign = if self.negative { "-" } else { "" };
+        format!("{sign}{currency}{}{tail}", self.number)
+    }
+}
+
+pub(crate) fn calendar_year(number: &str) -> bool {
+    number.len() == 4
+        && number
+            .parse::<u16>()
+            .is_ok_and(|y| (1900..=2100).contains(&y))
+}
+
+fn lead(text: &str) -> Option<Lead<'_>> {
+    let unsigned = text.strip_prefix(['+', '-']);
+    let mut negative = unsigned.is_some() && text.starts_with('-');
+    let mut rest = unsigned.map_or(text, str::trim_start);
+    let mut currency = "";
+    if let Some(c) = rest
+        .chars()
+        .next()
+        .filter(|c| prefix_currency_code(*c).is_some())
+    {
+        (currency, rest) = rest.split_at(c.len_utf8());
+    } else if let Some((_, tail)) = strip_code_prefix("", rest) {
+        (currency, rest) = rest.split_at(rest.len() - tail.len());
+    }
+    let (value, len) = number_prefix(rest)?;
+    let mut number = &rest[..len];
+    if let Some(digits) = number.strip_prefix(['+', '-']) {
+        // Two signs are not one number.
+        if unsigned.is_some() {
+            return None;
+        }
+        negative = number.starts_with('-');
+        number = digits;
+    }
+    let value = if negative { -value.abs() } else { value };
+    Some(Lead {
+        negative,
+        currency,
+        number,
+        value,
+        end: text.len() - rest.len() + len,
+    })
+}
+
+struct Separator {
+    start: usize,
+    end: usize,
+    /// The word `to`, which no date, code or subtraction uses.
+    word: bool,
+}
+
+/// The first range separator at or after `from`: a dash, `..` or a free-standing `to`, each with a
+/// number behind it. The hyphens of `MW-day` and `3-to-5` separate nothing.
+fn separator(text: &str, from: usize) -> Option<Separator> {
+    let number = |s: &str| lead(s.trim_start()).is_some();
+    text.get(from..)?.char_indices().find_map(|(i, c)| {
+        let start = from + i;
+        let rest = &text[start..];
+        let (len, word) = match c {
+            '.' if rest.starts_with("..") && !rest[2..].starts_with('.') => (2, false),
+            '-' | '–' | '—' => {
+                let after = &rest[c.len_utf8()..];
+                let spaced = after.starts_with(char::is_whitespace);
+                // `10 m^-2` has a negative exponent; `5 -3` may be a negative number, `5 - -3` a subtraction.
+                if text[..start].ends_with('^')
+                    || spaced != text[..start].ends_with(char::is_whitespace)
+                    || after.trim_start().starts_with(['+', '-'])
+                {
+                    return None;
+                }
+                (c.len_utf8(), false)
+            }
+            't' if text[..start].ends_with(char::is_whitespace)
+                && rest
+                    .strip_prefix("to")
+                    .is_some_and(|r| r.starts_with(char::is_whitespace)) =>
+            {
+                (2, true)
+            }
+            _ => return None,
+        };
+        number(&rest[len..]).then_some(Separator {
+            start,
+            end: start + len,
+            word,
+        })
+    })
+}
+
+/// `lo - hi unit`. `Ok(None)` when the text holds no separator; an error when it holds one but is
+/// a date, a code, a reversed pair or two different quantities.
+fn parse_range(raw: &str) -> Result<Option<(Interval, Option<String>)>, UnitError> {
+    let bad = || UnitError::Parse(raw.into());
+    let Some(a) = lead(raw) else {
+        return Ok(None);
+    };
+    let Some(sep) = separator(raw, a.end) else {
+        return Ok(None);
+    };
+    let right = raw[sep.end..].trim_start();
+    let b = lead(right).ok_or_else(bad)?;
+    let (own, tail) = (raw[a.end..sep.start].trim_end(), &right[b.end..]);
+    let unitless =
+        own.is_empty() && tail.trim().is_empty() && a.currency.is_empty() && b.currency.is_empty();
+    let calendar_month = own.is_empty()
+        && a.currency.is_empty()
+        && b.currency.is_empty()
+        && a.whole()
+        && b.whole()
+        && matches!(
+            tail.trim().to_ascii_lowercase().as_str(),
+            "jan"
+                | "january"
+                | "feb"
+                | "february"
+                | "mar"
+                | "march"
+                | "apr"
+                | "april"
+                | "may"
+                | "jun"
+                | "june"
+                | "jul"
+                | "july"
+                | "aug"
+                | "august"
+                | "sep"
+                | "sept"
+                | "september"
+                | "oct"
+                | "october"
+                | "nov"
+                | "november"
+                | "dec"
+                | "december"
+        );
+    if separator(right, b.end).is_some()
+        || a.padded()
+        || b.padded()
+        || a.year() && b.year()
+        || calendar_month
+        || unitless && !sep.word && a.whole() && b.whole()
+        // `3.5 kg - 5` leaves open what the second number counts.
+        || !own.is_empty() && tail.trim().is_empty()
+    {
+        return Err(bad());
+    }
+    let first = |x: &'_ str, y: &'_ str| {
+        if x.is_empty() {
+            y.to_owned()
+        } else {
+            x.to_owned()
+        }
+    };
+    let hi = parse_point(&b.with(&first(b.currency, a.currency), tail))?;
+    // Do not steal a trailing currency/scale multiplier (e.g. `-$500 to $1.2M`) onto a negative
+    // unscaled lower bound whose sign or magnitude disagrees with the scaled upper bound.
+    if own.is_empty()
+        && hi.value.abs() > b.value.abs() * 1.5
+        && a.negative
+        && (!b.currency.is_empty()
+            || a.value.abs() >= 100.0 * b.value.abs()
+            || (b.negative && a.value.abs() >= 10.0 * b.value.abs()))
+    {
+        return Err(bad());
+    }
+    // What is printed once belongs to both ends. A shared multiplier keeps `$500 - 1.2M` reversed,
+    // so it is refused below.
+    let lo = parse_point(&if own.is_empty() {
+        a.with(&first(a.currency, b.currency), tail)
+    } else {
+        a.with(a.currency, own)
+    })?;
+    let from = if lo.unit == hi.unit {
+        lo.value
+    } else {
+        let unit = |p: &Point| parse_unit(p.unit.as_deref().unwrap_or(""));
+        convert(Interval::new(lo.value, lo.value)?, &unit(&lo)?, &unit(&hi)?)?.lo
+    };
+    if from >= hi.value {
+        return Err(bad());
+    }
+    Ok(Some((Interval::new(from, hi.value)?, hi.unit)))
+}
+
+/// The printed number that opens a literal, without its multiplier.
+pub(crate) fn mantissa(literal: &str) -> Option<f64> {
+    let trimmed = literal.trim_start_matches(APPROX).trim();
+    if let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        return lead(inner.trim()).map(|l| -l.value.abs());
+    }
+    lead(trimmed).map(|l| l.value)
+}
+
+fn dispersion_prefix(prefix: &str) -> bool {
+    let p = prefix.trim();
+    if p.is_empty() {
+        return true;
+    }
+    p.split(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | '=' | '(' | ')' | '[' | ']'))
+        .filter(|w| !w.is_empty())
+        .all(|w| {
+            let low = w.to_ascii_lowercase();
+            matches!(
+                low.as_str(),
+                "ci" | "iqr"
+                    | "sd"
+                    | "se"
+                    | "pi"
+                    | "range"
+                    | "interquartile"
+                    | "confidence"
+                    | "interval"
+                    | "spread"
+                    | "min"
+                    | "max"
+                    | "min-max"
+                    | "q1"
+                    | "q3"
+                    | "p5"
+                    | "p10"
+                    | "p90"
+                    | "p95"
+                    | "bounds"
+                    | "bound"
+            ) || low
+                .strip_suffix('%')
+                .is_some_and(|n| number_prefix(n).is_some_and(|(_, end)| end == n.len()))
+        })
+}
+
+/// Does `text` print a numeric dispersion interval around `(mantissa, scaled, head_unit)`?
+/// Dates, code numbers, operating conditions (`PD-L1 1-49%`), age cohorts (`ages 18-65`),
+/// and foreign-unit horizons (`1-5 years` on `$3.5M`) are never dispersion intervals.
+pub(crate) fn interval_around(text: &str, mantissa: f64, scaled: f64, head_unit: &str) -> bool {
+    let joined = |l: &Lead<'_>, s: &str| {
+        separator(s, l.end).filter(|sep| {
+            let unit = s[l.end..sep.start].trim();
+            unit.chars().count() <= 8 && !unit.contains(char::is_whitespace)
+        })
+    };
+    let mut done = 0;
+    for (i, c) in text.char_indices() {
+        if i < done
+            || text[..i].ends_with(|p: char| p.is_alphanumeric() || matches!(p, '.' | ',' | '/'))
+        {
+            continue;
+        }
+        let s = &text[i..];
+        // A sign opens a number only where no other number stands before it.
+        if matches!(c, '+' | '-')
+            && !text[..i]
+                .trim_end_matches(['(', '['])
+                .ends_with(char::is_whitespace)
+            && i > 0
+        {
+            continue;
+        }
+        let Some(a) = lead(s) else { continue };
+        let Some(sep) = joined(&a, s) else {
+            done = i + a.end;
+            continue;
+        };
+        let right = s[sep.end..].trim_start();
+        let Some(b) = lead(right) else { continue };
+        done = text.len() - right.len() + b.end;
+        let dated = joined(&b, right).is_some() || a.padded() || b.padded() || a.year() || b.year();
+        if dated || !dispersion_prefix(&text[..i]) {
+            continue;
+        }
+        let own = s[a.end..sep.start].trim();
+        let after_b = right[b.end..].trim();
+        let has_unit_or_cur = !own.is_empty()
+            || !after_b.is_empty()
+            || !a.currency.is_empty()
+            || !b.currency.is_empty();
+        if !has_unit_or_cur {
+            let head_cur = iso_currency(head_unit.split('/').next().unwrap_or_default());
+            let rescaled = (scaled - mantissa).abs() > 1e-6 * scaled.abs().max(1.0);
+            if head_cur && rescaled && text[..i].trim().is_empty() {
+                continue;
+            }
+            if a.value < b.value && a.value <= mantissa && mantissa <= b.value {
+                return true;
+            }
+        } else if let Ok(crate::model::CellValue::Measure { lo, hi, unit }) =
+            parse_measure(s.trim())
+        {
+            let hu_str = if head_unit == "1" { "" } else { head_unit };
+            if let (Ok(hu), Ok(iu)) = (
+                parse_unit(hu_str),
+                parse_unit(unit.as_deref().unwrap_or("")),
+            ) && hu.dim == iu.dim
+                && let Ok(iv) = Interval::new(lo, hi).and_then(|v| convert(v, &iu, &hu))
+                && iv.lo < iv.hi
+                && iv.lo <= scaled
+                && scaled <= iv.hi
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// A word that multiplies the number before it, in any number or case.
+pub(crate) fn scale_word(word: &str) -> bool {
+    let low = word.to_ascii_lowercase();
+    let extra = matches!(
+        low.as_str(),
+        "mio" | "mil" | "mrd" | "mia" | "bil" | "trn" | "tsd" | "hundred" | "hundreds"
+    );
+    extra
+        || currency_multiplier(word)
+            .or_else(|| currency_multiplier(&low))
+            .or_else(|| currency_multiplier(low.strip_suffix('s')?))
+            .is_some()
+}
+
+/// Rewrite a printed unit into the grammar of [`parse_unit`]: `mg/m2` and `mg/m²` become `mg/m^2`,
+/// `ng·h/mL` becomes `ng*h/mL`. The number is what the denominators are counted in, so
+/// `days/10 yr` is `days/yr` with 10.
+///
+/// This runs only on literals. [`parse_unit`] keeps reading stored units letter by letter, because
+/// the exact multipliers in `rat` are built from the same spelling.
+fn canonical_unit(raw: &str) -> Option<(String, f64)> {
+    let mut text = String::with_capacity(raw.len());
+    for c in raw.trim().chars() {
+        match c {
+            '-' if text.ends_with('^') => text.push(c),
+            '-' | '–' | '·' | '⋅' | '×' => text.push('*'),
+            '²' => text.push_str("^2"),
+            '³' => text.push_str("^3"),
+            // Greek mu for the micro sign that the prefix tables use.
+            'μ' => text.push('µ'),
+            c => text.push(c),
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut divisor = 1.0;
+    if text.is_empty() {
+        return Some((out, divisor));
+    }
+    if text.starts_with('/') {
+        text.insert(0, '1');
+    }
+    let mut below = false;
+    for term in text.split_inclusive(['*', '/']) {
+        let mut token = term.trim_end_matches(['*', '/']).trim();
+        if below && let Some((count, rest)) = counted_denominator(token) {
+            divisor *= count;
+            token = rest;
+        }
+        out.push_str(&canonical_atom(token, below)?);
+        below = term.ends_with('/');
+        if below {
+            out.push('/');
+        } else if term.ends_with('*') {
+            out.push('*');
+        }
+    }
+    Some((out, divisor))
+}
+
+/// `10 yr` is ten of a known unit. `28*day cycle` and `640 people` stay what they are.
+fn counted_denominator(token: &str) -> Option<(f64, &str)> {
+    let l = lead(token).filter(|l| l.whole() && !l.number.starts_with('0'))?;
+    let rest = token[l.end..].trim_start();
+    (l.currency.is_empty()
+        && token.starts_with(|c: char| c.is_ascii_digit())
+        && rest.starts_with(char::is_alphabetic)
+        && names_unit(rest))
+    .then_some((l.value, rest))
+}
+
+fn canonical_atom(token: &str, below: bool) -> Option<String> {
+    // The digits of `5 100` or of `m*2` are no unit.
+    if token.is_empty() || token != "1" && token.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let si = |name: &str| {
+        Some(atom(name).dim)
+            .filter(|d| d.custom.is_empty())
+            .map(|d| d.si)
+    };
+    const LENGTH: [i8; 7] = [1, 0, 0, 0, 0, 0, 0];
+    const TIME: [i8; 7] = [0, 0, 1, 0, 0, 0, 0];
+    if token.contains(char::is_whitespace) {
+        // `weather year`: a year of some kind, and so not a calendar year.
+        let mut words = token.split_whitespace();
+        let (kind, unit) = (words.next()?, words.next()?);
+        return (below
+            && words.next().is_none()
+            && kind.chars().count() > 1
+            && kind.chars().all(char::is_alphabetic)
+            && !prose_unit(kind)
+            && si(unit) == Some(TIME))
+        .then(|| format!("{kind}_{unit}"));
+    }
+    if let Some(name) = token.strip_suffix(['2', '3'])
+        && (si(name) == Some(LENGTH) || name == "s")
+    {
+        return Some(format!("{name}^{}", &token[name.len()..]));
+    }
+    Some(token.to_owned())
 }
 
 /// A finite decimal/scientific prefix. Commas are accepted only in
@@ -927,6 +1411,9 @@ pub(crate) fn prose_unit(raw: &str) -> bool {
                             | "tok"
                             | "TFLOPS"
                             | "PFLOPS"
+                            | "°C"
+                            | "℃"
+                            | "°F"
                     ))
         })
 }
@@ -1087,7 +1574,7 @@ pub fn extract_measures_spanned(text: &str) -> Vec<SpannedMeasure> {
         let ws = after.len() - after.trim_start().len();
         let rest = &after[ws..];
         let end = rest
-            .find(|c: char| !(c.is_alphabetic() || matches!(c, '%' | '/' | '·' | '₩' | '€' | '$')))
+            .find(|c: char| !(c.is_alphabetic() || matches!(c, '%' | '/' | '₩' | '€' | '$')))
             .unwrap_or(rest.len());
         let suffix = rest[..end].trim_end_matches('/');
         if suffix == "프로" && ws > 0 {
@@ -1099,6 +1586,32 @@ pub fn extract_measures_spanned(text: &str) -> Vec<SpannedMeasure> {
         if matches!(suffix, "조" | "만" | "억") {
             // Bare Korean multiplier without currency word is not a standalone money unit (H3).
             continue;
+        }
+        // `75 mg/m2`, `14 ng*h/mL`, `14 ng·h/mL`, and `14 ng×h/mL` go on past the letters.
+        if rest[end..].starts_with(|c: char| {
+            c.is_ascii_digit() || matches!(c, '²' | '³' | '^' | '*' | '⋅' | '·' | '×')
+        }) {
+            let stop = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '|' | '(' | ')'))
+                .unwrap_or(rest.len());
+            let printed = rest[..stop].trim_end_matches(|c: char| c.is_ascii_punctuation());
+            if printed.len() > suffix.len()
+                && let Some((unit, divisor)) = canonical_unit(printed)
+                && divisor == 1.0
+                && prose_unit(&unit)
+                && parse_unit(&unit).is_ok()
+            {
+                let end_byte = num_end + ws + printed.len();
+                consumed = end_byte;
+                out.push(SpannedMeasure {
+                    value,
+                    unit,
+                    raw: text[start..end_byte].to_owned(),
+                    start,
+                    end: end_byte,
+                });
+                continue;
+            }
         }
         if prose_unit(suffix) && parse_unit(suffix).is_ok() {
             let end_byte = num_end + ws + suffix.len();

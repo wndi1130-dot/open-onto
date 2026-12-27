@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const DEFAULT_ALPHA: f64 = 0.10;
+/// Proven negatives asked per class when real candidates are scarce.
+pub const MIN_HARD_DECOYS: usize = 20;
+pub const MAX_HARD_DECOYS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -561,20 +564,403 @@ pub struct Audit {
     pub claims: Vec<BridgeClaim>,
     pub accepted_decoys: Vec<String>,
     pub abstained: usize,
+    /// Finite-sample decoy gate for each relation asked about in this vault.
+    pub gates: BTreeMap<BridgeRelation, DecoyGate>,
+    pub layer0_anchors_count: usize,
+}
+
+/// Multiple-decoy knockoff+ estimate of one relation inside one vault. Counts
+/// from other vaults never enter it: an easy vault would hide a hard one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct DecoyGate {
+    /// Real candidates answered (`M`) and accepted (`R`).
+    pub candidates: usize,
+    pub accepted: usize,
+    /// Hard proven negatives issued and answered (`D`).
+    pub decoys_issued: usize,
+    pub decoys: usize,
+    /// Every wrong acceptance of the class, including the control beside a real candidate (`V`).
+    pub false_accepts: usize,
+    pub fdp_hat: Option<f64>,
+    pub hard_decoy_audit_passed: bool,
+    pub decoy_difficulty_median: Option<f64>,
+    pub candidate_difficulty_median: Option<f64>,
+}
+
+impl DecoyGate {
+    pub fn admits(&self, alpha: f64) -> bool {
+        self.accepted >= 1
+            && self.decoys >= 1
+            && self.decoys == self.decoys_issued
+            && self.hard_decoy_audit_passed
+            && self.fdp_hat.is_some_and(|v| v <= alpha)
+    }
+}
+
+/// `(V + 1) / (k max(R, 1))` with `k = D / M`. `None` when no decoy or no candidate was answered.
+pub fn knockoff_fdp(
+    false_accepts: usize,
+    accepted: usize,
+    decoys: usize,
+    candidates: usize,
+) -> Option<f64> {
+    (decoys > 0 && candidates > 0).then(|| {
+        let k = decoys as f64 / candidates as f64;
+        (false_accepts as f64 + 1.0) / (k * accepted.max(1) as f64)
+    })
+}
+
+/// Decoys for `m` real candidates: a whole multiple of `m` that reaches the minimum.
+pub fn decoy_quota(m: usize) -> usize {
+    if m == 0 {
+        0
+    } else {
+        (m * MIN_HARD_DECOYS.div_ceil(m)).min(MAX_HARD_DECOYS)
+    }
+}
+
+fn jaccard<T: Ord>(a: &BTreeSet<T>, b: &BTreeSet<T>) -> f64 {
+    let shared = a.intersection(b).count();
+    let all = a.len() + b.len() - shared;
+    if all == 0 {
+        0.0
+    } else {
+        shared as f64 / all as f64
+    }
+}
+
+/// Mean Jaccard overlap of character trigrams and of words.
+pub fn lexical_similarity(a: &str, b: &str) -> f64 {
+    let parts = |text: &str| {
+        let low = text.to_lowercase();
+        let chars: Vec<char> = low.chars().collect();
+        let grams: BTreeSet<Vec<char>> = chars.windows(3).map(<[char]>::to_vec).collect();
+        let words: BTreeSet<String> = low
+            .split(|c: char| !c.is_alphanumeric() && c != '▢')
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect();
+        (grams, words)
+    };
+    let ((ga, wa), (gb, wb)) = (parts(a), parts(b));
+    (jaccard(&ga, &gb) + jaccard(&wa, &wb)) / 2.0
+}
+
+fn median(mut v: Vec<f64>) -> Option<f64> {
+    v.sort_by(f64::total_cmp);
+    let hi = *v.get(v.len() / 2)?;
+    let lo = v[(v.len() - 1) / 2];
+    Some((lo + hi) / 2.0)
+}
+
+fn decoy_gate(
+    relation: BridgeRelation,
+    tasks: &[Task],
+    responses: &[BridgeResponse],
+    false_accepts: usize,
+) -> DecoyGate {
+    let answers: BTreeMap<_, _> = responses.iter().map(|r| (&r.task_id, r)).collect();
+    let mut out = DecoyGate {
+        false_accepts,
+        ..Default::default()
+    };
+    let (mut hard, mut real_issued) = (Vec::new(), Vec::new());
+    for t in tasks.iter().filter(|t| t.prompt.relation == relation) {
+        out.decoys_issued += usize::from(t.hard);
+        if !t.hard && t.is_real() {
+            real_issued.push(t.difficulty);
+        }
+        let Some(answer) = answers.get(&t.prompt.task_id) else {
+            continue;
+        };
+        if t.hard {
+            hard.push(t.difficulty);
+        } else if t.is_real() {
+            out.accepted += usize::from(
+                !answer.retracted
+                    && answer
+                        .candidate_id
+                        .as_ref()
+                        .is_some_and(|id| !t.prompt.decoy_ids.contains(id)),
+            );
+        }
+    }
+    // Count M over all issued real tasks so omitting real candidates cannot shrink M,
+    // inflate k = D / M, lower candidate_difficulty_median, or bypass MAX_HARD_DECOYS.
+    (out.decoys, out.candidates) = (hard.len(), real_issued.len());
+    out.fdp_hat = knockoff_fdp(false_accepts, out.accepted, out.decoys, out.candidates);
+    out.decoy_difficulty_median = median(hard);
+    out.candidate_difficulty_median = median(real_issued);
+    out.hard_decoy_audit_passed = matches!(
+        (out.decoy_difficulty_median, out.candidate_difficulty_median),
+        (Some(d), Some(c)) if d >= c
+    );
+    out
 }
 
 struct Task {
     prompt: MaskedPrompt,
     claim: BridgeClaim,
+    /// A proven negative that passed the difficulty audit of its class.
+    hard: bool,
+    /// Similarity of the masked passages the proposer has to tell apart.
+    difficulty: f64,
     // A statement may quote several unrelated measurements. Retain the
     // exact witnesses selected for this choice outside the blind input.
     witnesses: BTreeSet<MeasurementId>,
+}
+
+impl Task {
+    fn is_real(&self) -> bool {
+        let p = &self.prompt;
+        p.candidates.iter().any(|c| !p.decoy_ids.contains(&c.id))
+    }
+}
+
+fn ordered(a: &EntityId, b: &EntityId) -> (EntityId, EntityId) {
+    (a.min(b).clone(), a.max(b).clone())
+}
+
+fn disjoint(a: &Entry<'_>, b: &Entry<'_>) -> bool {
+    matches!((a.exact, b.exact), (Some(x), Some(y)) if x.meet(y) == Ok(None))
+}
+
+/// Entity pairs that this vault itself shows to be different: recorded as distinct, linked as
+/// parent and part, listed as parts of one whole, or given different values for one quantity
+/// by one document.
+fn distinct_entities(
+    s: &State,
+    scope: Option<&InquiryId>,
+    a: &Analysis<'_>,
+    entries: &[Entry<'_>],
+) -> BTreeSet<(EntityId, EntityId)> {
+    let q = &a.index.quotient;
+    let mut out = BTreeSet::new();
+    let mut add = |x: &EntityId, y: &EntityId| {
+        if x != y {
+            out.insert(ordered(x, y));
+        }
+    };
+    for i in s.identities.values() {
+        if i.relation == IdentityRelation::DistinctFrom {
+            add(q.entity(&i.a), q.entity(&i.b));
+        }
+    }
+    for l in s.links.values() {
+        if matches!(
+            l.family,
+            LinkFamily::PartOf | LinkFamily::IsA | LinkFamily::Contrasts
+        ) && crate::horizon::within(s, &l.statement, scope)
+        {
+            add(q.entity(&l.src), q.entity(&l.dst));
+        }
+    }
+    for parts in quantity::partitions(s, scope, q).values() {
+        let parts: Vec<_> = parts.iter().collect();
+        for (i, x) in parts.iter().enumerate() {
+            for y in &parts[i + 1..] {
+                add(x, y);
+            }
+        }
+    }
+    let mut rows = BTreeMap::<_, Vec<&Entry<'_>>>::new();
+    for e in entries {
+        let k = e.slot;
+        if k.period.is_empty() {
+            continue;
+        }
+        rows.entry((
+            e.source, &k.metric, &k.period, k.kind, &k.dim, &k.basis, &k.net_of, &k.per,
+        ))
+        .or_default()
+        .push(e);
+    }
+    for group in rows.values() {
+        for (i, x) in group.iter().enumerate() {
+            for y in &group[i + 1..] {
+                if disjoint(x, y) {
+                    add(&x.slot.entity, &y.slot.entity);
+                }
+            }
+        }
+    }
+    let same: BTreeSet<_> = entity_anchors(s, scope, &a.index)
+        .iter()
+        .map(|e| ordered(&e.left, &e.right))
+        .collect();
+    out.retain(|pair| !same.contains(pair));
+    out
+}
+
+fn entity_decoys<'a>(
+    distinct: &BTreeSet<(EntityId, EntityId)>,
+    entries: &'a [Entry<'a>],
+) -> Vec<Pair<'a>> {
+    let mut by_entity = BTreeMap::<&EntityId, Vec<&Entry<'_>>>::new();
+    for e in entries {
+        by_entity.entry(&e.slot.entity).or_default().push(e);
+    }
+    distinct
+        .iter()
+        .filter_map(|(a, b)| {
+            let (left, right) = (by_entity.get(a)?, by_entity.get(b)?);
+            let (target, other) = left
+                .iter()
+                .flat_map(|x| right.iter().map(move |y| (*x, *y)))
+                .filter(|(x, y)| x.slot.dim == y.slot.dim && x.statement != y.statement)
+                .min_by_key(|(x, y)| {
+                    (
+                        x.slot.metric != y.slot.metric,
+                        x.slot.period != y.slot.period,
+                    )
+                })?;
+            Some(Pair {
+                relation: SameEntity,
+                left: a.0.clone(),
+                right: b.0.clone(),
+                target,
+                others: vec![other],
+                negative_control: true,
+            })
+        })
+        .collect()
+}
+
+/// Two metrics of one entity, period, dimension, kind, and basis printed side by side
+/// with disjoint values in one document. Keeping equal dimensions prevents trivial unit-check
+/// shortcuts from defeating the decoy difficulty audit.
+fn measure_decoys<'a>(entries: &'a [Entry<'a>]) -> Vec<Pair<'a>> {
+    let mut groups = BTreeMap::<_, BTreeMap<&str, Vec<&Entry<'_>>>>::new();
+    for e in entries.iter().filter(|e| !e.slot.period.is_empty()) {
+        groups
+            .entry((
+                &e.slot.entity,
+                &e.slot.period,
+                e.slot.kind,
+                &e.slot.dim,
+                &e.slot.basis,
+                &e.slot.net_of,
+                &e.slot.per,
+            ))
+            .or_default()
+            .entry(&e.slot.metric)
+            .or_default()
+            .push(e);
+    }
+    let mut out = Vec::new();
+    for metrics in groups.values() {
+        let metrics: Vec<_> = metrics.iter().collect();
+        for (i, (left, xs)) in metrics.iter().enumerate() {
+            for (right, ys) in &metrics[i + 1..] {
+                if left == right {
+                    continue;
+                }
+                let found = xs
+                    .iter()
+                    .flat_map(|x| ys.iter().map(move |y| (*x, *y)))
+                    .find(|(x, y)| {
+                        x.statement != y.statement && x.source == y.source && disjoint(x, y)
+                    });
+                if let Some((target, other)) = found {
+                    out.push(Pair {
+                        relation: SameMeasure,
+                        left: (**left).to_owned(),
+                        right: (**right).to_owned(),
+                        target,
+                        others: vec![other],
+                        negative_control: true,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The same bridge with one leg taken from an unrelated entity. It keeps the shape and the
+/// number of passages of the genuine question.
+fn provenance_decoys<'a>(
+    s: &State,
+    genuine: &[Pair<'a>],
+    entries: &'a [Entry<'a>],
+) -> Vec<Pair<'a>> {
+    let mut out = Vec::new();
+    for p in genuine {
+        for (at, leg) in p.others.iter().enumerate() {
+            for e in entries.iter().filter(|e| {
+                e.slot.dim == leg.slot.dim
+                    && e.slot.kind == leg.slot.kind
+                    && e.slot.entity != p.target.slot.entity
+                    && !identity_candidate(s, &e.slot.entity, &p.target.slot.entity)
+            }) {
+                let mut others = p.others.clone();
+                others[at] = e;
+                out.push(Pair {
+                    relation: BasisIsProvenance,
+                    left: p.left.clone(),
+                    right: p.right.clone(),
+                    target: p.target,
+                    others,
+                    negative_control: true,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Ask the hardest proven negatives first. A class that cannot supply enough of them, or whose
+/// decoys are easier than its real candidates, gets none: padding would lower the estimate.
+fn add_hard_decoys(
+    relation: BridgeRelation,
+    pool: Vec<Pair<'_>>,
+    seed: &str,
+    entries: &[Entry<'_>],
+    out: &mut BTreeMap<String, Task>,
+) -> Result<(), String> {
+    let real: Vec<f64> = out
+        .values()
+        .filter(|t| t.prompt.relation == relation && t.is_real())
+        .map(|t| t.difficulty)
+        .collect();
+    let quota = decoy_quota(real.len());
+    if quota == 0 || pool.len() < quota {
+        return Ok(());
+    }
+    let mut ranked: Vec<_> = pool
+        .iter()
+        .map(|p| {
+            let text: Vec<_> = p.others.iter().map(|e| e.quote.as_str()).collect();
+            (lexical_similarity(&p.target.quote, &text.join("\n")), p)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut chosen = BTreeMap::new();
+    for (_, pair) in ranked {
+        if chosen.len() == quota {
+            break;
+        }
+        if let Some(mut task) = pair.task(seed, entries)?
+            && out.get(&task.prompt.task_id).is_none_or(|t| !t.is_real())
+        {
+            task.hard = true;
+            chosen.insert(task.prompt.task_id.clone(), task);
+        }
+    }
+    let floor = median(real);
+    let level = median(chosen.values().map(|t| t.difficulty).collect());
+    if chosen.len() == quota && matches!((level, floor), (Some(d), Some(c)) if d >= c) {
+        out.extend(chosen);
+    }
+    Ok(())
 }
 
 struct Entry<'a> {
     slot: &'a Slot,
     measurement: &'a MeasurementId,
     statement: &'a StatementId,
+    source: &'a SourceId,
+    exact: Option<crate::rat::BoxQ>,
     quote: String,
 }
 
@@ -690,6 +1076,7 @@ impl Pair<'_> {
         choices.retain(|(key, _)| *key == best);
         let n = usize::from_str_radix(&id[..8], 16).map_err(|e| e.to_string())?;
         let other = choices[n % choices.len()].1;
+        let difficulty = lexical_similarity(&self.target.quote, &candidate);
         let alt_decoy = std::iter::once(other.quote.as_str())
             .chain(self.others.iter().skip(1).map(|e| e.quote.as_str()))
             .collect::<Vec<_>>()
@@ -741,6 +1128,8 @@ impl Pair<'_> {
         Ok(Some(Task {
             prompt,
             claim,
+            hard: false,
+            difficulty,
             witnesses,
         }))
     }
@@ -784,11 +1173,15 @@ fn tasks(s: &State, scope: Option<&InquiryId>, a: &Analysis<'_>) -> Result<Vec<T
                 slot,
                 measurement: &row.m.id,
                 statement,
+                source: &ev.source,
+                exact: row.exact,
                 quote,
             });
         }
     }
     let mut out = BTreeMap::new();
+    let distinct = distinct_entities(s, scope, a, &entries);
+    let mut composite = Vec::new();
     let bridges = quantity::bridge_candidates(index, true);
     for item in report.items {
         let pair = match item {
@@ -915,14 +1308,28 @@ fn tasks(s: &State, scope: Option<&InquiryId>, a: &Analysis<'_>) -> Result<Vec<T
                     right: entity_b.0.clone(),
                     target,
                     others: vec![other],
-                    negative_control: !identity_candidate(s, &entity_a, &entity_b),
+                    negative_control: !identity_candidate(s, &entity_a, &entity_b)
+                        || distinct.contains(&ordered(&entity_a, &entity_b)),
                 }
             }
             _ => continue,
         };
         if let Some(task) = pair.task(&seed, &entries)? {
             out.insert(task.prompt.task_id.clone(), task);
+            if pair.relation == BasisIsProvenance {
+                composite.push(pair);
+            }
         }
+    }
+    for (relation, pool) in [
+        (SameEntity, entity_decoys(&distinct, &entries)),
+        (SameMeasure, measure_decoys(&entries)),
+        (
+            BasisIsProvenance,
+            provenance_decoys(s, &composite, &entries),
+        ),
+    ] {
+        add_hard_decoys(relation, pool, &seed, &entries, &mut out)?;
     }
     Ok(out.into_values().collect())
 }
@@ -969,8 +1376,12 @@ fn audit_tasks(tasks: &[Task], responses: &[BridgeResponse]) -> Result<Audit, St
         }
     }
     for relation in [SameEntity, SameMeasure, BasisIsProvenance] {
-        out.upper_bounds_95
-            .insert(relation, out.calibration.get(relation).upper_bound());
+        let sample = out.calibration.get(relation);
+        out.upper_bounds_95.insert(relation, sample.upper_bound());
+        if tasks.iter().any(|t| t.prompt.relation == relation) {
+            let gate = decoy_gate(relation, tasks, responses, sample.false_accepts);
+            out.gates.insert(relation, gate);
+        }
     }
     Ok(out)
 }
@@ -982,7 +1393,632 @@ pub fn audit(
     responses: &[BridgeResponse],
 ) -> Result<Audit, String> {
     let a = crate::gates::analysis(s, scope, texts)?;
-    audit_tasks(&tasks(s, scope, &a)?, responses)
+    let mut out = audit_tasks(&tasks(s, scope, &a)?, responses)?;
+    out.layer0_anchors_count = layer_zero(s, scope, &a).len();
+    Ok(out)
+}
+
+// ───────────────────────── Layer 0: deterministic anchors ─────────────────────────
+
+/// Identifier tokens such as `ABCD-4` or `12-QX`: letters and digits, at least four characters.
+/// Periods, measured amounts and currency amounts identify nothing.
+pub fn high_entropy_tokens(name: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for word in name.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';')) {
+        if word.is_empty()
+            || crate::period::parse_stated(word).is_some_and(|p| p.rest.is_empty())
+            || crate::units::parse_measure(word).is_ok()
+        {
+            continue;
+        }
+        type BytePred = fn(&u8) -> bool;
+        let b = word.as_bytes();
+        let run = |from: usize, accept: BytePred| {
+            from + b[from..].iter().take_while(|c| accept(c)).count()
+        };
+        let mut i = 0;
+        while i < b.len() {
+            let (first, second): (BytePred, BytePred) = if b[i].is_ascii_alphabetic() {
+                (u8::is_ascii_alphabetic, u8::is_ascii_digit)
+            } else if b[i].is_ascii_digit() {
+                (u8::is_ascii_digit, u8::is_ascii_alphabetic)
+            } else {
+                i += 1;
+                continue;
+            };
+            let mid = run(i, first);
+            let at = mid + usize::from(matches!(b.get(mid), Some(b'-' | b'_')));
+            let mut end = run(at, second);
+            if end == at {
+                i = mid;
+                continue;
+            }
+            // Consume the full trailing alphanumeric/hyphen code so `BR-100A` and `BR-100B`
+            // never truncate to the same prefix `br-100`.
+            while end < b.len() {
+                if b[end].is_ascii_alphanumeric() {
+                    end += 1;
+                } else if matches!(b[end], b'-' | b'_')
+                    && b.get(end + 1).is_some_and(u8::is_ascii_alphanumeric)
+                {
+                    end += 2;
+                } else {
+                    break;
+                }
+            }
+            if end - i >= 4 {
+                out.insert(word[i..end].to_ascii_lowercase());
+            }
+            i = end;
+        }
+    }
+    out
+}
+
+/// Scope, arm, negation, or geographic modifiers that never auto-merge with a bare identifier.
+fn qualifier_word(word: &str) -> bool {
+    matches!(
+        word,
+        "non"
+            | "ex"
+            | "anti"
+            | "pre"
+            | "post"
+            | "sub"
+            | "placebo"
+            | "control"
+            | "sham"
+            | "vehicle"
+            | "subsidiary"
+            | "parent"
+            | "standalone"
+            | "consolidated"
+            | "europe"
+            | "asia"
+            | "americas"
+            | "america"
+            | "usa"
+            | "emea"
+            | "apac"
+            | "latam"
+            | "north"
+            | "south"
+            | "east"
+            | "west"
+            | "arm"
+            | "cohort"
+            | "group"
+            | "branch"
+            | "division"
+            | "unit"
+            | "site"
+            | "phase"
+            | "stage"
+            | "tier"
+    )
+}
+
+/// `prefix CORE (group)`. The core runs from the first to the last word with an identifier.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct NameForm {
+    prefix: Vec<String>,
+    core: Vec<String>,
+    group: Vec<String>,
+    /// True only when the raw parenthetical is a single all-uppercase 3..=8-letter acronym code
+    /// such as `(SEAD)`, never a mixed-case modifier `(Placebo)`/`(Europe)` or 2-letter region `(US)`.
+    group_is_acronym: bool,
+}
+
+impl NameForm {
+    /// `None` when words follow the identifier outside a final bracket: such a word may name an
+    /// arm, a region or another part.
+    fn parse(name: &str) -> Option<Self> {
+        let words = |text: &str| -> Vec<String> {
+            text.split_whitespace()
+                .map(|w| w.trim_matches([',', ';', ':']).to_lowercase())
+                .filter(|w| !w.is_empty())
+                .collect()
+        };
+        let name = name.trim();
+        let (head, group, group_is_acronym) = match name.strip_suffix(')') {
+            Some(rest) => {
+                let (head, raw_group) = rest.split_once('(')?;
+                let trimmed = raw_group.trim();
+                let acronym = (3..=8).contains(&trimmed.len())
+                    && trimmed.bytes().all(|b| b.is_ascii_uppercase());
+                (head, words(raw_group), acronym)
+            }
+            None => (name, Vec::new(), false),
+        };
+        if head.contains(['(', ')']) || group.iter().any(|w| w.contains(['(', ')'])) {
+            return None;
+        }
+        let mut prefix = words(head);
+        let named = |w: &String| !high_entropy_tokens(w).is_empty();
+        let first = prefix.iter().position(named)?;
+        if prefix.iter().rposition(named) != Some(prefix.len() - 1) {
+            return None;
+        }
+        let core = prefix.split_off(first);
+        if prefix.first().is_some_and(|w| w == "the") {
+            prefix.remove(0);
+        }
+        Some(Self {
+            prefix,
+            core,
+            group,
+            group_is_acronym,
+        })
+    }
+
+    /// A number, a single letter, a Roman numeral, or a scope/negation/arm/region modifier
+    /// distinguishes siblings and prevents deterministic auto-merging.
+    fn designated(&self) -> bool {
+        self.prefix.iter().chain(&self.group).any(|w| {
+            w.chars().any(char::is_numeric)
+                || w.chars().filter(|c| c.is_alphanumeric()).count() < 2
+                || w.chars().all(|c| matches!(c, 'i' | 'v' | 'x'))
+                || qualifier_word(w)
+        })
+    }
+
+    fn extends(&self, base: &Self) -> bool {
+        self.core == base.core
+            && (base.prefix.is_empty() || base.prefix == self.prefix)
+            && (base.group == self.group || (base.group.is_empty() && self.group_is_acronym))
+    }
+}
+
+/// Two comparison classes of entities that carry one identifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EntityAnchor {
+    pub left: EntityId,
+    pub right: EntityId,
+    pub evidence: Vec<StatementId>,
+}
+
+/// Link names only when the vault offers no competing reading. Any objection inside a family of
+/// names withdraws the whole family, because links are followed transitively.
+pub(crate) fn entity_anchors(
+    s: &State,
+    scope: Option<&InquiryId>,
+    index: &Index<'_>,
+) -> Vec<EntityAnchor> {
+    let q = &index.quotient;
+    let mut families = BTreeMap::<_, BTreeMap<NameForm, BTreeSet<&EntityId>>>::new();
+    for e in s.entities.values() {
+        let ids = high_entropy_tokens(&e.name);
+        if !ids.is_empty()
+            && let Some(form) = NameForm::parse(&e.name)
+        {
+            families
+                .entry(ids)
+                .or_default()
+                .entry(form)
+                .or_default()
+                .insert(q.entity(&e.id));
+        }
+    }
+    let mut groups = Vec::<Vec<&EntityId>>::new();
+    for forms in families.values().filter(|f| f.len() > 1) {
+        let variants = |part: fn(&NameForm) -> &Vec<String>| {
+            forms
+                .keys()
+                .map(part)
+                .filter(|v| !v.is_empty())
+                .collect::<BTreeSet<_>>()
+                .len()
+        };
+        if variants(|f| &f.prefix) > 1
+            || variants(|f| &f.group) > 1
+            || variants(|f| &f.core) != 1
+            || forms.values().any(|roots| roots.len() != 1)
+        {
+            continue;
+        }
+        let usable: Vec<_> = forms.iter().filter(|(f, _)| !f.designated()).collect();
+        let Some((_, base)) = usable
+            .iter()
+            .find(|(f, _)| usable.iter().all(|(other, _)| other.extends(f)))
+        else {
+            continue;
+        };
+        let mut roots: Vec<&EntityId> = base.iter().copied().collect();
+        for id in usable.iter().flat_map(|(_, ids)| ids.iter().copied()) {
+            if !roots.contains(&id) {
+                roots.push(id);
+            }
+        }
+        if roots.len() > 1 {
+            groups.push(roots);
+        }
+    }
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    let wanted: BTreeSet<&EntityId> = groups.iter().flatten().copied().collect();
+    let apart = recorded_apart(s, index, &wanted);
+    let evidence = first_statements(s, scope, index, &wanted);
+    let mut out = Vec::new();
+    for roots in groups {
+        let clash = roots.iter().enumerate().any(|(i, a)| {
+            roots[i + 1..]
+                .iter()
+                .any(|b| apart.contains(&ordered(a, b)) || !identity_candidate(s, a, b))
+        });
+        if clash {
+            continue;
+        }
+        let left = roots[0];
+        for right in &roots[1..] {
+            if let (Some(a), Some(b)) = (evidence.get(left), evidence.get(right)) {
+                let mut evidence = vec![(*a).clone(), (*b).clone()];
+                evidence.sort();
+                evidence.dedup();
+                out.push(EntityAnchor {
+                    left: left.clone(),
+                    right: (*right).clone(),
+                    evidence,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Pairs that the vault keeps apart: links, part-of chains, and entries of one document that
+/// stand next to each other for one quantity or in table rows of their own.
+fn recorded_apart(
+    s: &State,
+    index: &Index<'_>,
+    wanted: &BTreeSet<&EntityId>,
+) -> BTreeSet<(EntityId, EntityId)> {
+    let q = &index.quotient;
+    let mut out = BTreeSet::new();
+    let recorded = s
+        .identities
+        .values()
+        .filter(|i| i.relation == IdentityRelation::DistinctFrom)
+        .map(|i| (&i.a, &i.b))
+        .chain(
+            s.links
+                .values()
+                .filter(|l| matches!(l.family, LinkFamily::IsA | LinkFamily::Contrasts))
+                .map(|l| (&l.src, &l.dst)),
+        );
+    for (a, b) in recorded {
+        out.insert(ordered(q.entity(a), q.entity(b)));
+    }
+    let parts = quantity::partitions(s, None, q);
+    for &whole in wanted {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![whole];
+        while let Some(at) = stack.pop() {
+            for part in parts.get(at).into_iter().flatten() {
+                if seen.insert(part) {
+                    stack.push(part);
+                    if wanted.contains(part) {
+                        out.insert(ordered(whole, part));
+                    }
+                }
+            }
+        }
+    }
+    let mut entries = BTreeMap::<(&SourceId, String), BTreeSet<&EntityId>>::new();
+    for m in s.measurements.values() {
+        let Some(p) = index.placed.get(&m.id) else {
+            continue;
+        };
+        let root = &p.home.entity;
+        if !wanted.contains(root) {
+            continue;
+        }
+        let Some(st) = s.statements.get(&m.statement) else {
+            continue;
+        };
+        let period = match &p.place {
+            quantity::Place::Dated(key) => key.as_str(),
+            _ => "",
+        };
+        let name = s.entities.get(&m.entity).map(|e| name_key(&e.name));
+        for ev in st.evidence.iter().filter(|e| e.stance == Stance::Supports) {
+            entries
+                .entry((&ev.source, format!("{}\n{period}", p.home.metric)))
+                .or_default()
+                .insert(root);
+            let row = ev
+                .quote
+                .lines()
+                .filter_map(crate::grounding::table_cells)
+                .any(|cells| cells.first().map(|c| name_key(c)) == name);
+            if row {
+                entries
+                    .entry((&ev.source, String::new()))
+                    .or_default()
+                    .insert(root);
+            }
+        }
+    }
+    for group in entries.values() {
+        let group: Vec<_> = group.iter().collect();
+        for (i, a) in group.iter().enumerate() {
+            for b in &group[i + 1..] {
+                out.insert(ordered(a, b));
+            }
+        }
+    }
+    out
+}
+
+/// One statement in scope that uses each entity. An entity without one is not linked.
+fn first_statements<'a>(
+    s: &'a State,
+    scope: Option<&InquiryId>,
+    index: &Index<'_>,
+    wanted: &BTreeSet<&EntityId>,
+) -> BTreeMap<EntityId, &'a StatementId> {
+    let mut out = BTreeMap::<EntityId, &StatementId>::new();
+    let used = s
+        .measurements
+        .values()
+        .map(|m| (&m.entity, &m.statement))
+        .chain(
+            s.links
+                .values()
+                .flat_map(|l| [(&l.src, &l.statement), (&l.dst, &l.statement)]),
+        )
+        .chain(s.mentions.iter().map(|(st, e)| (e, st)));
+    for (entity, statement) in used {
+        let root = index.quotient.entity(entity);
+        if wanted.contains(root) && crate::horizon::within(s, statement, scope) {
+            let first = out.entry(root.clone()).or_insert(statement);
+            *first = statement.min(*first);
+        }
+    }
+    out
+}
+
+struct Anchor {
+    claim: BridgeClaim,
+    witnesses: BTreeSet<MeasurementId>,
+}
+
+impl Anchor {
+    fn new(
+        relation: BridgeRelation,
+        left: String,
+        right: String,
+        entity: Option<EntityId>,
+        evidence: BTreeSet<StatementId>,
+        witnesses: BTreeSet<MeasurementId>,
+    ) -> Self {
+        let id = sha256_hex(format!("{relation:?}\0{left}\0{right}\0{entity:?}").as_bytes());
+        Self {
+            claim: BridgeClaim {
+                id: format!("anchor_{id}"),
+                relation,
+                left,
+                right,
+                entity,
+                evidence_for: evidence.into_iter().collect(),
+                evidence_against: vec![],
+                proposers: vec!["deterministic".into()],
+                masked_input_sha256: String::new(),
+                closed_elsewhere: vec![],
+                retracted: false,
+            },
+            witnesses,
+        }
+    }
+}
+
+/// Ordered words of a metric without a regular plural ending. Preserving order prevents
+/// merging reciprocals such as `debt to equity` vs `equity to debt`.
+fn measure_words(metric: &str) -> Vec<String> {
+    name_key(metric)
+        .split_whitespace()
+        .map(|w| {
+            if !w.is_ascii() || w.len() < 4 || w.ends_with("ss") || w.ends_with("us") {
+                return w.to_owned();
+            }
+            if let Some(stem) = w.strip_suffix("ies") {
+                return format!("{stem}y");
+            }
+            if let Some(stem) = w.strip_suffix("es")
+                && stem.ends_with(['s', 'x', 'z', 'h'])
+            {
+                return stem.to_owned();
+            }
+            match w.strip_suffix('s') {
+                Some(stem) if !w.ends_with("is") => stem.to_owned(),
+                _ => w.to_owned(),
+            }
+        })
+        .collect()
+}
+
+fn measure_anchors(index: &Index<'_>, s: &State, out: &mut Vec<Anchor>) {
+    #[derive(Default)]
+    struct Uses<'a> {
+        docs: BTreeSet<&'a SourceId>,
+        statements: BTreeSet<StatementId>,
+        measurements: BTreeSet<MeasurementId>,
+    }
+    let mut groups = BTreeMap::<_, BTreeMap<&str, Uses<'_>>>::new();
+    for (k, rows) in &index.slots {
+        for r in rows {
+            let ratio = !balance::extensive(index.quotient.effective_unit(r.m));
+            let uses = groups
+                .entry((&k.entity, &k.dim, k.kind, ratio, measure_words(&k.metric)))
+                .or_default()
+                .entry(&k.metric)
+                .or_default();
+            uses.statements.insert(r.m.statement.clone());
+            uses.measurements.insert(r.m.id.clone());
+            if let Some(st) = s.statements.get(&r.m.statement) {
+                uses.docs.extend(
+                    st.evidence
+                        .iter()
+                        .filter(|e| e.stance == Stance::Supports)
+                        .map(|e| &e.source),
+                );
+            }
+        }
+    }
+    for ((entity, ..), metrics) in groups {
+        let mut seen = BTreeSet::new();
+        if metrics.len() < 2
+            || !metrics
+                .values()
+                .flat_map(|u| &u.docs)
+                .all(|d| seen.insert(d))
+        {
+            continue;
+        }
+        let mut metrics = metrics.into_iter();
+        let Some((left, first)) = metrics.next() else {
+            continue;
+        };
+        for (right, other) in metrics {
+            out.push(Anchor::new(
+                SameMeasure,
+                left.into(),
+                right.into(),
+                Some(entity.clone()),
+                first.statements.union(&other.statements).cloned().collect(),
+                first
+                    .measurements
+                    .union(&other.measurements)
+                    .cloned()
+                    .collect(),
+            ));
+        }
+    }
+}
+
+/// A basis that only repeats the title, file name or own printed code of one document says where
+/// a number was read. Short labels are left alone, and embedded codes extracted from a title only
+/// apply to measurements actually supported by that document (never stripping standards such as
+/// `IFRS-16` across unrelated documents).
+fn provenance_anchors(
+    s: &State,
+    scope: Option<&InquiryId>,
+    index: &Index<'_>,
+    out: &mut Vec<Anchor>,
+) {
+    let census = crate::conservation::census_sources(s, scope);
+    let mut full_labels = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut embedded_codes = BTreeMap::<String, BTreeSet<String>>::new();
+    for (id, doc) in &census {
+        let Some(src) = s.sources.get(id) else {
+            continue;
+        };
+        let file = src.uri.rsplit(['/', '\\']).next().unwrap_or_default();
+        let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+        for label in [src.title.as_str(), stem] {
+            let k = name_key(label);
+            if !k.is_empty() {
+                full_labels.entry(k).or_default().insert(doc.clone());
+            }
+        }
+        for code in crate::quotient::printed_identifiers(&src.title) {
+            let k = name_key(&code);
+            if !k.is_empty() {
+                embedded_codes.entry(k).or_default().insert(doc.clone());
+            }
+        }
+    }
+    let supported_only_by = |st_id: &StatementId, doc: &str| -> bool {
+        let Some(st) = s.statements.get(st_id) else {
+            return false;
+        };
+        let mut saw_any = false;
+        for ev in st.evidence.iter().filter(|e| e.stance == Stance::Supports) {
+            saw_any = true;
+            if census.get(&ev.source).map(String::as_str) != Some(doc) {
+                return false;
+            }
+        }
+        saw_any
+    };
+    type Uses = (BTreeSet<StatementId>, BTreeSet<MeasurementId>);
+    let mut found = BTreeMap::<(&EntityId, String, &String), Uses>::new();
+    for (k, rows) in &index.slots {
+        for r in rows {
+            let Some(raw) = r.m.basis.as_deref() else {
+                continue;
+            };
+            let key = name_key(raw);
+            let specific = key.chars().any(char::is_numeric) || key.split_whitespace().count() >= 3;
+            if !specific
+                || k.basis != facet::basis(raw, index.quotient.effective_unit(r.m))
+                || crate::period::parse_stated(raw).is_some_and(|p| p.rest.is_empty())
+            {
+                continue;
+            }
+            let matched = full_labels
+                .get(&key)
+                .filter(|docs| docs.len() == 1)
+                .and_then(|docs| docs.first())
+                .or_else(|| {
+                    embedded_codes
+                        .get(&key)
+                        .filter(|docs| docs.len() == 1)
+                        .and_then(|docs| docs.first())
+                        .filter(|doc| supported_only_by(&r.m.statement, doc))
+                });
+            if let Some(doc) = matched {
+                let uses = found.entry((&k.entity, key, doc)).or_default();
+                uses.0.insert(r.m.statement.clone());
+                uses.1.insert(r.m.id.clone());
+            }
+        }
+    }
+    for ((entity, label, doc), (statements, measurements)) in found {
+        out.push(Anchor::new(
+            BasisIsProvenance,
+            label,
+            doc.clone(),
+            Some(entity.clone()),
+            statements,
+            measurements,
+        ));
+    }
+}
+
+fn layer_zero(s: &State, scope: Option<&InquiryId>, base: &Analysis<'_>) -> Vec<Anchor> {
+    let index = &base.index;
+    let mut out: Vec<_> = entity_anchors(s, scope, index)
+        .into_iter()
+        .map(|e| {
+            Anchor::new(
+                SameEntity,
+                e.left.0.clone(),
+                e.right.0,
+                Some(e.left),
+                e.evidence.into_iter().collect(),
+                BTreeSet::new(),
+            )
+        })
+        .collect();
+    measure_anchors(index, s, &mut out);
+    provenance_anchors(s, scope, index, &mut out);
+    out.sort_by(|a, b| a.claim.id.cmp(&b.claim.id));
+    out
+}
+
+/// Links that follow from the names, metrics and source labels of this snapshot without a model.
+/// They are applied as named premises of conditional findings and never join the hard set.
+pub fn deterministic_anchors(
+    s: &State,
+    scope: Option<&InquiryId>,
+    texts: &BTreeMap<SourceId, String>,
+) -> Result<Vec<BridgeClaim>, String> {
+    let base = crate::gates::analysis(s, scope, texts)?;
+    Ok(layer_zero(s, scope, &base)
+        .into_iter()
+        .map(|a| a.claim)
+        .collect())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -993,7 +2029,13 @@ pub struct OverlayReport {
     pub forks: Vec<pack::WitnessBundle>,
     pub worlds: Vec<Worlds>,
     pub provenance_shifts: Vec<ProvenanceShift>,
+    /// Admitted model choices. Layer-0 anchors are listed separately.
     pub applied: Vec<String>,
+    pub layer0_anchors_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layer0_anchors: Vec<BridgeClaim>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub gates: BTreeMap<BridgeRelation, DecoyGate>,
     pub blocked: BTreeMap<String, String>,
     pub risk_bounds: BTreeMap<String, f64>,
     pub alpha: f64,
@@ -1011,7 +2053,7 @@ fn cost_zero<'a>(
 }
 
 type Premises = BTreeMap<MeasurementId, BTreeSet<String>>;
-type Accepted<'a> = (&'a BridgeClaim, &'a Task);
+type Accepted<'a> = (&'a BridgeClaim, &'a BTreeSet<MeasurementId>);
 
 /// A single projection must never choose a winner by claim ordering. A
 /// chain of aliases needs its own joint evidence rather than an implicit
@@ -1020,9 +2062,7 @@ fn conflicting_choices(s: &State, (a, left): Accepted<'_>, (b, right): Accepted<
     if a.relation != b.relation || a.relation == BasisIsProvenance {
         return false;
     }
-    if a.relation == SameMeasure
-        && (a.entity != b.entity || left.witnesses.is_disjoint(&right.witnesses))
-    {
+    if a.relation == SameMeasure && (a.entity != b.entity || left.is_disjoint(right)) {
         return false;
     }
     if a.relation == SameEntity && a.left == b.left && a.right != b.right {
@@ -1039,9 +2079,8 @@ fn project<'a>(base: &Index<'a>, claims: &[Accepted<'_>]) -> (Index<'a>, Premise
     for (key, rows) in std::mem::take(&mut index.slots) {
         for row in rows {
             let mut dest = key.clone();
-            for &(c, task) in claims {
-                let local =
-                    c.entity.as_ref() == Some(&key.entity) && task.witnesses.contains(&row.m.id);
+            for &(c, witnesses) in claims {
+                let local = c.entity.as_ref() == Some(&key.entity) && witnesses.contains(&row.m.id);
                 let before = dest.clone();
                 match c.relation {
                     SameEntity if c.right == key.entity.0 => dest.entity = EntityId(c.left.clone()),
@@ -1217,7 +2256,7 @@ pub fn apply_overlay(
         &available,
         claims,
         calibration,
-        false,
+        None,
         alpha,
     )
 }
@@ -1237,7 +2276,7 @@ pub fn apply_responses(
 ) -> Result<Application, String> {
     let base = crate::gates::analysis(s, scope, texts)?;
     let available = tasks(s, scope, &base)?;
-    let audit = audit_tasks(&available, responses)?;
+    let mut audit = audit_tasks(&available, responses)?;
     // H2: Leave-one-out calibration prevents a claim from counting as evidence for itself.
     let overlay = overlay(
         s,
@@ -1247,9 +2286,10 @@ pub fn apply_responses(
         &available,
         &audit.claims,
         &audit.calibration,
-        true,
+        Some(&audit.gates),
         alpha,
     )?;
+    audit.layer0_anchors_count = overlay.layer0_anchors_count;
     Ok(Application { audit, overlay })
 }
 
@@ -1262,7 +2302,8 @@ fn overlay(
     tasks: &[Task],
     claims: &[BridgeClaim],
     calibration: &CalibrationTable,
-    exclude_self: bool,
+    // Gates measured on the same responses. An external table has none.
+    gates: Option<&BTreeMap<BridgeRelation, DecoyGate>>,
     alpha: f64,
 ) -> Result<OverlayReport, String> {
     if !(0.0..=1.0).contains(&alpha) {
@@ -1275,6 +2316,7 @@ fn overlay(
     let mut risk_bounds = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut inputs = BTreeSet::new();
+    let mut pooled = BTreeSet::new();
     for c in claims {
         if c.id.trim().is_empty() || !seen.insert(&c.id) {
             return Err("invalid or duplicate bridge id".into());
@@ -1304,8 +2346,23 @@ fn overlay(
             );
             continue;
         };
+        // With at least one proven negative per candidate, the multiple-decoy
+        // bound decides alone. Fewer decoys fall back to the exact binomial tail.
+        if let Some(gate) = gates
+            .and_then(|g| g.get(&c.relation))
+            .filter(|g| g.decoys > 0 && g.decoys >= g.candidates)
+        {
+            risk_bounds.insert(c.id.clone(), gate.fdp_hat.unwrap_or(1.0).min(1.0));
+            if gate.admits(alpha) {
+                pooled.insert(c.relation);
+                active.push((c, &task.witnesses));
+            } else {
+                blocked.insert(c.id.clone(), "decoy gate exceeds alpha".into());
+            }
+            continue;
+        }
         let mut sample = calibration.get(c.relation);
-        if exclude_self {
+        if gates.is_some() {
             sample.trials = sample.trials.saturating_sub(1);
         }
         let eps = sample.upper_bound();
@@ -1314,9 +2371,21 @@ fn overlay(
             blocked.insert(c.id.clone(), "insufficient calibration".into());
             continue;
         }
-        active.push((c, task));
+        active.push((c, &task.witnesses));
     }
     active.sort_by_key(|(c, _)| &c.id);
+    let anchors = layer_zero(s, scope, base);
+    for &choice in &active {
+        if anchors
+            .iter()
+            .any(|a| conflicting_choices(s, choice, (&a.claim, &a.witnesses)))
+        {
+            blocked.insert(
+                choice.0.id.clone(),
+                "contradicts a deterministic anchor".into(),
+            );
+        }
+    }
     for (i, &first) in active.iter().enumerate() {
         for &other in &active[i + 1..] {
             if conflicting_choices(s, first, other) {
@@ -1327,12 +2396,20 @@ fn overlay(
         }
     }
     active.retain(|(c, _)| !blocked.contains_key(&c.id));
-    let bounds: Vec<_> = active.iter().map(|(c, _)| risk_bounds[&c.id]).collect();
+    let mut charged = BTreeSet::new();
+    // A pooled estimate already covers every accepted claim of its class.
+    let bounds: Vec<_> = active
+        .iter()
+        .filter(|(c, _)| !pooled.contains(&c.relation) || charged.insert(c.relation))
+        .map(|(c, _)| risk_bounds[&c.id])
+        .collect();
     if !within_budget(&bounds, alpha) {
         for (c, _) in active.drain(..) {
             blocked.insert(c.id.clone(), "joint risk exceeds alpha".into());
         }
     }
+    let applied = active.iter().map(|(c, _)| c.id.clone()).collect();
+    active.extend(anchors.iter().map(|a| (&a.claim, &a.witnesses)));
     let (checked, findings) = conditional(s, scope, texts, base, &active);
     let forks = findings
         .iter()
@@ -1379,7 +2456,10 @@ fn overlay(
         forks,
         worlds,
         provenance_shifts: shifts(&base.index, Some(&evidence)),
-        applied: active.into_iter().map(|(c, _)| c.id.clone()).collect(),
+        applied,
+        layer0_anchors_count: anchors.len(),
+        layer0_anchors: anchors.into_iter().map(|a| a.claim).collect(),
+        gates: gates.cloned().unwrap_or_default(),
         blocked,
         risk_bounds,
         alpha,

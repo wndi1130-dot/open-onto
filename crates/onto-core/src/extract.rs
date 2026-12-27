@@ -211,12 +211,86 @@ fn contains_whole_word(haystack: &str, needle: &str) -> bool {
 }
 
 /// Check if `lit` occurs verbatim in `quote` with numeric/word boundaries so `5%` cannot match `15%`.
+/// Only typography is folded: kinds of spaces, dashes, multiplication signs and micro signs.
 pub fn contains_bounded_literal(quote: &str, lit: &str) -> bool {
-    if lit.chars().any(char::is_numeric) && !quote.chars().any(char::is_numeric) {
-        return false;
+    find_literal(quote, lit).is_some()
+}
+
+/// The part of `quote` that prints `lit`, in the spelling of the quote.
+fn printed_literal<'q>(quote: &'q str, lit: &str) -> Option<&'q str> {
+    let (from, to) = find_literal(quote, lit)?;
+    let start = surface(quote).nth(from)?.0;
+    let (last, _, c) = surface(quote).nth(to.checked_sub(1)?)?;
+    quote.get(start..last + c.len_utf8())
+}
+
+/// Characters of `s` with typography folded: byte offset, folded and original character. A run of
+/// whitespace is one space, and there is none at the ends.
+fn surface(s: &str) -> impl Iterator<Item = (usize, char, char)> + '_ {
+    let mut blank = true;
+    s.trim_end().char_indices().filter_map(move |(i, c)| {
+        let space = c.is_whitespace();
+        let repeated = space && blank;
+        blank = space;
+        let folded = match c {
+            _ if space => ' ',
+            '–' | '—' | '−' => '-',
+            '×' | '·' | '⋅' => '*',
+            'µ' => 'μ',
+            c => c,
+        };
+        (!repeated).then_some((i, folded, c))
+    })
+}
+
+/// First and one-past-last character of `lit` in the folded `quote`.
+fn find_literal(quote: &str, lit: &str) -> Option<(usize, usize)> {
+    let numeric = lit.chars().any(char::is_numeric);
+    if numeric && !quote.chars().any(char::is_numeric) {
+        return None;
     }
-    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    !bounded_positions(&norm(quote), &norm(lit)).is_empty()
+    let mut q = String::with_capacity(quote.len());
+    // An em dash after a word ends a clause; every other dash before a number belongs to it.
+    // An em dash itself cannot fabricate a leading minus sign (`Target: —500M` != `-500M`).
+    let mut clause_dash = BTreeSet::new();
+    let mut em_dash = BTreeSet::new();
+    for (_, folded, c) in surface(quote) {
+        if c == '—' {
+            em_dash.insert(q.len());
+            if q.ends_with(char::is_alphabetic) {
+                clause_dash.insert(q.len());
+            }
+        }
+        q.push(folded);
+    }
+    let l: String = surface(lit).map(|x| x.1).collect();
+    let joined = |at: usize| {
+        if l.starts_with('-') && em_dash.contains(&at) {
+            return true;
+        }
+        let comma_in_num = q[..at]
+            .strip_suffix(',')
+            .is_some_and(|pre| pre.ends_with(|c: char| c.is_ascii_digit()));
+        let left = (q[..at].ends_with(['.', '+', '-']) || comma_in_num)
+            && !at.checked_sub(1).is_some_and(|i| clause_dash.contains(&i));
+        let rest = &q[at + l.len()..];
+        let pct_slash_num = l.ends_with('%')
+            && rest
+                .strip_prefix('/')
+                .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+        // `5` of `5%`, `25` of `25℃`, `5` of `5‰`, `75 mg` of `75 mg/m2` and `14 ng` of `14 ng*h`
+        // are other quantities. A closing `*` is markup.
+        left || (!pct_slash_num && rest.starts_with(['%', '‰', '/', '^', '°', '℃', '℉', '²', '³']))
+            || (pct_slash_num && rest.starts_with(['%', '‰', '^', '°', '℃', '℉', '²', '³']))
+            || rest
+                .strip_prefix('*')
+                .is_some_and(|r| r.starts_with(char::is_alphanumeric))
+    };
+    let at = bounded_positions(&q, &l)
+        .into_iter()
+        .find(|at| !numeric || !joined(*at))?;
+    let from = q[..at].chars().count();
+    Some((from, from + l.chars().count()))
 }
 
 /// Byte offsets where `l` stands in `q` as a whole number or word, spacing taken literally.
@@ -527,42 +601,449 @@ fn count(s: &str) -> bool {
         && crate::units::number_prefix(s).is_some_and(|(_, end)| end == s.len())
 }
 
+/// What a literal says once its notes are taken off.
+struct Component<'a> {
+    /// Slice that holds the number, from which the rounding quantum is replayed.
+    literal: &'a str,
+    per: Option<&'a str>,
+    /// Bounds and unit of `literal`.
+    measure: (f64, f64, String),
+    /// Printed notes that say what was counted or under which conditions. They belong to the basis.
+    scope: Vec<String>,
+}
+
 /// Interpret the entire, already verified spelling. Return a slice of it so the
 /// rounding quantum can be replayed from the selected component, including zeros.
 pub(crate) fn literal_component(raw: &str, intensive: bool) -> Option<(&str, Option<&str>)> {
+    component(raw, intensive, 0).map(|c| (c.literal, c.per))
+}
+
+/// Notes that one literal may carry behind each other.
+const MAX_NOTES: usize = 4;
+
+/// In order: a negative in parentheses, a counted variable, a note in parentheses, a plain
+/// quantity, a quantity with trailing words.
+fn component(raw: &str, intensive: bool, notes: usize) -> Option<Component<'_>> {
     let raw = raw.trim();
-    if let Some(rest) = raw.strip_prefix(['N', 'n'])
-        && let Some(n) = rest.trim_start().strip_prefix('=')
-    {
-        let n = n.trim();
-        return count(n).then_some((n, None));
+    if notes > MAX_NOTES {
+        return None;
     }
-    if let Some((left, right)) = raw.strip_suffix(')').and_then(|s| s.split_once('('))
-        && !left.trim().is_empty()
+    if let Some((variable, rest)) = variable(raw) {
+        return sample_count(variable, rest, intensive);
+    }
+    if raw.ends_with(')') {
+        let open = opening_paren(raw)?;
+        if open == 0 {
+            return Some(Component {
+                literal: raw,
+                per: component(&raw[1..raw.len() - 1], intensive, notes + 1).and_then(|c| c.per),
+                measure: finite_measure(raw)?,
+                scope: Vec::new(),
+            });
+        }
+        if let Some((literal, per)) = count_and_share(raw, intensive) {
+            return Some(Component {
+                literal,
+                per,
+                measure: finite_measure(literal)?,
+                scope: Vec::new(),
+            });
+        }
+        return with_note(
+            &raw[..open],
+            &raw[open + 1..raw.len() - 1],
+            intensive,
+            notes,
+        );
+    }
+    if let Some((literal, per)) = quantity(raw)
+        && let Some(measure) = finite_measure(literal)
     {
-        let (left, right) = (left.trim(), right.trim());
-        let (pct, counts) = if left.ends_with('%') {
-            (left, right)
-        } else {
-            (right, left)
-        };
-        let numeric = pct.strip_suffix('%')?.trim_end();
-        let (_, end) = crate::units::number_prefix(numeric)?;
-        if end != numeric.len() {
+        return Some(Component {
+            literal,
+            per,
+            measure,
+            scope: Vec::new(),
+        });
+    }
+    with_trailing_words(raw, intensive, notes)
+}
+
+/// Byte of the `(` that the final `)` closes.
+fn opening_paren(raw: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in raw.char_indices().rev() {
+        match c {
+            ')' => depth += 1,
+            '(' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `N = ...` and `n = ...`. The two letters name different samples.
+fn variable(raw: &str) -> Option<(char, &str)> {
+    let name = raw.chars().next().filter(|c| matches!(c, 'N' | 'n'))?;
+    let rest = raw[1..].trim_start().strip_prefix('=')?;
+    Some((name, rest.trim()))
+}
+
+/// `640`, `640 randomized`, `512 / 640` or `512 (80%)` behind a variable name.
+fn sample_count(name: char, rest: &str, intensive: bool) -> Option<Component<'_>> {
+    // Names are compared without case, so the capital has to be spelled out to stay apart.
+    let mut scope = vec![if name == 'N' { "N [upper]" } else { "n" }.to_owned()];
+    if let Some((literal, per)) = count_and_share(rest, intensive) {
+        return Some(Component {
+            literal,
+            per,
+            measure: finite_measure(literal)?,
+            scope,
+        });
+    }
+    let leading = |s: &str| crate::units::number_prefix(s).filter(|(_, end)| count(&s[..*end]));
+    let (num, end) = leading(rest)?;
+    let mut tail = &rest[end..];
+    let mut literal = &rest[..end];
+    let mut measure = (num, num, "1".to_owned());
+    let mut per = None;
+    if let Some(den) = tail.trim_start().strip_prefix('/').map(str::trim_start) {
+        let (total, len) = leading(den).filter(|(total, _)| *total > 0.)?;
+        if crate::units::calendar_year(literal) && crate::units::calendar_year(&den[..len]) {
             return None;
         }
-        let (num, den) = match counts.split_once('/') {
-            Some((num, den))
-                if count(den.trim()) && den.chars().any(|c| matches!(c, '1'..='9')) =>
-            {
-                (num.trim(), Some(den.trim()))
-            }
-            None if pct == right => (counts, None),
-            _ => return None,
-        };
-        return count(num).then_some((if intensive { pct } else { num }, den));
+        per = Some(&den[..len]);
+        tail = &den[len..];
+        if intensive {
+            literal = &rest[..rest.len() - tail.len()];
+            measure = (num / total, num / total, "1".to_owned());
+        }
     }
+    let note = tail.trim();
+    if !note.is_empty() {
+        let inner = match opening_paren(note) {
+            Some(0) if note.ends_with(')') => &note[1..note.len() - 1],
+            _ => note,
+        };
+        if !tail.starts_with(char::is_whitespace) || !describes_count(inner) {
+            return None;
+        }
+        scope.push(spaced(inner));
+    }
+    Some(Component {
+        literal,
+        per,
+        measure,
+        scope,
+    })
+}
+
+/// Do these words say what was counted, without changing the count? `640 million`, `640 kg`,
+/// `640 to 700` and `640 of 700` are other numbers.
+fn describes_count(note: &str) -> bool {
+    let words: Vec<&str> = note
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| matches!(c, ',' | ';' | '.' | '(' | ')')))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let Some(first) = words.first() else {
+        return false;
+    };
+    first.starts_with(char::is_alphabetic)
+        && !operator_word(first)
+        && !measure_word(first)
+        && words.iter().all(|w| {
+            (matches!(*w, "/" | "-") || w.starts_with(char::is_alphabetic))
+                && !(w.len() > 1 && crate::units::scale_word(w))
+        })
+}
+
+fn spaced(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Words that join two numbers or give one a bound.
+fn operator_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "to" | "of" | "or" | "and" | "per" | "vs" | "versus" | "x" | "plus" | "minus" | "times"
+    )
+}
+
+/// A unit, a currency or a multiplier, which would change the number it follows.
+fn measure_word(word: &str) -> bool {
+    crate::units::names_unit(word)
+        || crate::units::prose_unit(word)
+        || crate::units::iso_currency(word)
+        || crate::units::scale_word(word)
+}
+
+/// `512 (80%)` and `80% (512/640)`: one share printed both ways.
+fn count_and_share(raw: &str, intensive: bool) -> Option<(&str, Option<&str>)> {
+    let (left, right) = raw.strip_suffix(')')?.split_once('(')?;
+    if left.trim().is_empty() {
+        return None;
+    }
+    let (left, right) = (left.trim(), right.trim());
+    let (pct, counts) = if left.ends_with('%') {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    let numeric = pct.strip_suffix('%')?.trim_end();
+    let (_, end) = crate::units::number_prefix(numeric)?;
+    if end != numeric.len() {
+        return None;
+    }
+    let (num, den) = match counts.split_once('/') {
+        Some((num, den)) if count(den.trim()) && den.chars().any(|c| matches!(c, '1'..='9')) => {
+            (num.trim(), Some(den.trim()))
+        }
+        None if pct == right => (counts, None),
+        _ => return None,
+    };
+    count(num).then_some((if intensive { pct } else { num }, den))
+}
+
+/// `head (note)`: the note either spreads the number, or says which number it is.
+fn with_note<'a>(
+    head: &'a str,
+    note: &str,
+    intensive: bool,
+    notes: usize,
+) -> Option<Component<'a>> {
+    let (body, note) = (head.trim_end(), note.trim());
+    if body.len() == head.len()
+        || note.is_empty()
+        || body.ends_with(['+', '-', '*', '/', '=', '<', '>', '^', '×', '·', '±', '−'])
+        || multiplies(note)
+    {
+        return None;
+    }
+    let mut c = component(body, intensive, notes + 1)?;
+    let unitless = c.measure.2 == "1";
+    let value = crate::units::mantissa(c.literal)?;
+    let parts = note_parts(note);
+    let (spread, rest): (Vec<&str>, Vec<&str>) = parts
+        .iter()
+        .copied()
+        .partition(|p| dispersion(p, value, c.measure.0, &c.measure.2));
+    // Without a unit the note may be the unit.
+    if unitless && spread.is_empty() && !parts.iter().any(|p| printed_ratio(p)) {
+        return None;
+    }
+    if spread.is_empty() {
+        // `15% (5%)`: two values and nothing that tells which is meant.
+        let unit = |u: &str| crate::units::parse_unit(if u == "1" { "" } else { u }).ok();
+        if let Some((_, _, other)) = finite_measure(note)
+            && unit(&other) == unit(&c.measure.2)
+        {
+            return None;
+        }
+    }
+    let money = crate::units::iso_currency(c.measure.2.split('/').next().unwrap_or_default());
+    let zeros_group = |tok: &str| {
+        let stripped = tok
+            .trim_start_matches(['\'', ','])
+            .trim_end_matches(['s', 'S']);
+        stripped.len() >= 3 && stripped.bytes().all(|b| b == b'0')
+    };
+    let rescales = |p: &&str| {
+        p.split_whitespace().any(|raw_tok| {
+            let trimmed = raw_tok
+                .trim_matches(|c: char| matches!(c, ',' | ';' | '.' | '(' | ')' | '[' | ']' | ':'));
+            let had_cur = trimmed.starts_with(['$', '€', '₩', '¥', '£']);
+            let tok = trimmed.trim_start_matches(['$', '€', '₩', '¥', '£']);
+            zeros_group(tok)
+                || (crate::units::scale_word(tok)
+                    && (money || unitless || had_cur || tok.chars().count() > 1))
+                || (unitless && (had_cur || measure_word(tok)))
+        })
+    };
+    if rest.iter().any(rescales) {
+        return None;
+    }
+    if spread.is_empty() {
+        c.scope.push(spaced(note));
+    } else {
+        c.scope.extend(rest.into_iter().map(spaced));
+    }
+    Some(c)
+}
+
+/// Does the note continue the arithmetic of the number (`x 10^3`, `/day`, `e6`)?
+fn multiplies(note: &str) -> bool {
+    let exponent = |s: &str| {
+        s.strip_prefix(['+', '-'])
+            .unwrap_or(s)
+            .starts_with(|c: char| c.is_ascii_digit())
+    };
+    note.starts_with(['*', '×', '⋅', '·', '^', '/', '÷'])
+        || note.strip_prefix("10").is_some_and(|r| {
+            r.trim_start().starts_with(['^', '*', '⁻', '¹', '²', '³'])
+                || r.starts_with(|c: char| ('⁰'..='⁹').contains(&c))
+        })
+        || note.strip_prefix(['e', 'E']).is_some_and(exponent)
+        || note
+            .strip_prefix(['x', 'X'])
+            .is_some_and(|r| exponent(r.trim_start()))
+}
+
+/// Parts of a note, split at `;` and at a comma with a space, outside inner parentheses.
+fn note_parts(note: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut start) = (0usize, 0usize);
+    for (i, c) in note.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            ';' | ','
+                if depth == 0 && (c == ';' || note[i + 1..].starts_with(char::is_whitespace)) =>
+            {
+                out.push(note[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(note[start..].trim());
+    out.retain(|p| !p.is_empty());
+    out
+}
+
+/// A part of a note that says how far the number spreads and not what it measures: `±`, an
+/// interval around the value, `CV 34%`, or a fraction worked out.
+fn dispersion(part: &str, value: f64, scaled: f64, head_unit: &str) -> bool {
+    part.contains('±')
+        || part.contains("+/-")
+        || crate::units::interval_around(part, value, scaled, head_unit)
+        || labelled_percent(part)
+        || worked_ratio(part)
+}
+
+/// `CV 34%`, `CV=34%`, `95% CI`. Only explicit statistical dispersion abbreviations count;
+/// operating conditions like `RH 50%`, `CF 40%`, or `US 40%` stay in `basis`.
+fn labelled_percent(part: &str) -> bool {
+    let text = part.replace(['=', ':'], " ");
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let label = |w: &str| matches!(w, "CV" | "SD" | "SE" | "CI" | "PI" | "IQR" | "RSD");
+    let percent = |w: &str| {
+        w.strip_suffix('%')
+            .is_some_and(|n| crate::units::number_prefix(n).is_some_and(|(_, end)| end == n.len()))
+    };
+    matches!(words.as_slice(), [a, b] if label(a) && percent(b) || percent(a) && label(b))
+}
+
+/// `512/640 = 0.8`.
+fn worked_ratio(part: &str) -> bool {
+    let number = |s: &str| {
+        let s = s.trim();
+        let s = s.strip_suffix('%').unwrap_or(s);
+        crate::units::number_prefix(s).is_some_and(|(_, end)| end == s.len())
+    };
+    part.split_once('=').is_some_and(|(ratio, value)| {
+        number(value)
+            && ratio
+                .split_once('/')
+                .is_some_and(|(a, b)| number(a) && number(b))
+    })
+}
+
+/// A single `num/num`. `3/15/2025` and `2025/2026` are dates.
+fn printed_ratio(part: &str) -> bool {
+    let mut sides = part.split('/');
+    let (Some(a), Some(b), None) = (sides.next(), sides.next(), sides.next()) else {
+        return false;
+    };
+    let digits = |c: char| c.is_ascii_digit();
+    let (a, b) = (a.trim_end(), b.trim_start());
+    let a = &a[a.trim_end_matches(digits).len()..];
+    let b = &b[..b.len() - b.trim_start_matches(digits).len()];
+    !a.is_empty()
+        && !b.is_empty()
+        && !(crate::units::calendar_year(a) && crate::units::calendar_year(b))
+}
+
+/// `75 mg/m2 Q3W`: up to three short words behind a compound or symbolic unit are a condition of
+/// the measurement. Behind a plain unit they could be anything, and the literal stays unread.
+fn with_trailing_words(raw: &str, intensive: bool, notes: usize) -> Option<Component<'_>> {
+    let mut head = raw;
+    for _ in 0..3 {
+        let (rest, word) = head.rsplit_once(char::is_whitespace)?;
+        head = rest.trim_end();
+        let plain = word.chars().count() <= 12
+            && word.starts_with(char::is_alphabetic)
+            && word.chars().all(|c| c.is_alphanumeric() || c == '-');
+        if !plain || operator_word(word) || measure_word(word) {
+            return None;
+        }
+        // Words of a longer tail belong to one note, so the head must be complete without them.
+        let found = if head.ends_with(')') {
+            component(head, intensive, notes + 1)
+        } else {
+            quantity(head).and_then(|(literal, per)| {
+                Some(Component {
+                    literal,
+                    per,
+                    measure: finite_measure(literal)?,
+                    scope: Vec::new(),
+                })
+            })
+        };
+        if let Some(mut c) = found {
+            let unit = c.measure.2.as_str();
+            let pct_unit = unit == "%" || matches!(unit, "percent" | "퍼센트" | "프로");
+            let symbolic = unit.contains(['%', '/', '*', '^', '·'])
+                || matches!(unit, "percent" | "퍼센트" | "프로")
+                || crate::units::iso_currency(unit);
+            if !symbolic {
+                return None;
+            }
+            let tail = spaced(&raw[head.len()..]);
+            // `5 percent points` / `5% points` is percentage points, never a level percentage.
+            if pct_unit
+                && tail.split_whitespace().any(|w| {
+                    matches!(
+                        w.to_ascii_lowercase().as_str(),
+                        "point" | "points" | "pt" | "pts" | "pp"
+                    )
+                })
+            {
+                return None;
+            }
+            c.scope.push(tail);
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// The basis of the record with the notes of the literal that it does not already hold.
+fn joined_basis(stated: Option<&str>, scope: &[String]) -> Option<String> {
+    let mut out = stated.unwrap_or_default().to_owned();
+    for note in scope {
+        let held = format!(" {} ", crate::quotient::name_key(&out));
+        let key = crate::quotient::name_key(note);
+        if key.is_empty() || held.contains(&format!(" {key} ")) {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        out.push_str(note);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// A number with its unit and, where one is printed, its denominator.
+fn quantity(raw: &str) -> Option<(&str, Option<&str>)> {
     let mut pair = None;
+    let mut slash = false;
     for (i, _) in raw.match_indices(char::is_whitespace) {
         let rest = raw[i..].trim_start();
         if let Some((mark, tail)) = rest.split_once(char::is_whitespace)
@@ -584,7 +1065,18 @@ pub(crate) fn literal_component(raw: &str, intensive: bool) -> Option<(&str, Opt
         if crate::units::names_unit(den) && crate::units::parse_measure(raw).is_ok() {
             return Some((raw, Some(den)));
         }
+        // `1.0 days/10 yr` is counted per year once the value is divided by ten.
+        let unit = den
+            .trim_start_matches(|c: char| c.is_ascii_digit() || c == ',')
+            .trim_start();
+        if den.starts_with(|c: char| c.is_ascii_digit())
+            && crate::units::names_unit(unit)
+            && crate::units::parse_measure(raw).is_ok()
+        {
+            return Some((raw, Some(unit)));
+        }
         pair = Some((head.trim_end(), den, true));
+        slash = true;
     }
     let Some((head, tail, per)) = pair else {
         return Some((raw, None));
@@ -621,7 +1113,12 @@ pub(crate) fn literal_component(raw: &str, intensive: bool) -> Option<(&str, Opt
     if !matches!(spans.as_slice(), [s] if s.start == 0 && s.end == head.len())
         && !crate::units::number_prefix(head).is_some_and(|(_, end)| end == head.len())
     {
-        return None;
+        // `~72% of patients`, `5 to 10 mg per day`.
+        if finite_measure(head).is_some_and(|(lo, hi, _)| lo < hi) {
+            return Some((head, Some(tail)));
+        }
+        // `tablets/cycle` and `draws/weather year` count things that no table of units lists.
+        return (slash && crate::units::parse_measure(raw).is_ok()).then_some((raw, Some(tail)));
     }
     Some((head, Some(tail)))
 }
@@ -1172,18 +1669,13 @@ impl<'a> Parser<'a> {
                 return;
             }
         };
-        let Some((literal, inferred_per)) =
-            literal_component(trimmed_lit, shape == Shape::Intensive)
+        let Some(Component {
+            literal,
+            per: inferred_per,
+            measure: (lo, hi, mut unit),
+            scope,
+        }) = component(trimmed_lit, shape == Shape::Intensive, 0)
         else {
-            self.ingest.rejected_raw_unparseable += 1;
-            self.bad_line(
-                line_no,
-                raw,
-                "M literal could not be parsed cleanly as a full finite measure",
-            );
-            return;
-        };
-        let Some((lo, hi, mut unit)) = finite_measure(literal) else {
             self.ingest.rejected_raw_unparseable += 1;
             self.bad_line(
                 line_no,
@@ -1206,7 +1698,11 @@ impl<'a> Parser<'a> {
         };
         let (dates, period_note, period_grounded) = match cited {
             Some(e) if explicit_layout => {
-                record_period(self.text, e, trimmed_lit, period_opt, shape)
+                // Dates are looked up around the number, in the typography of the source.
+                let printed = printed_literal(&e.quote, trimmed_lit)
+                    .filter(|p| !p.contains('\n'))
+                    .unwrap_or(trimmed_lit);
+                record_period(self.text, e, printed, period_opt, shape)
             }
             _ => (
                 period_opt.map(str::to_owned),
@@ -1249,7 +1745,7 @@ impl<'a> Parser<'a> {
             self.bad_line(line_no, raw, "ambiguous M entity");
             return;
         };
-        let basis = stated(5).map(str::to_owned);
+        let basis = joined_basis(stated(5), &scope);
         let net_raw = if explicit_layout {
             stated(7)
         } else {

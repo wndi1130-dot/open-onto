@@ -552,28 +552,47 @@ fn h6_suppressed_table_transfer_still_exposes_the_passport() {
 #[test]
 fn c8_wide_proof_is_visible_as_unchecked_and_never_as_a_world() {
     let mut vault = Ledger::default();
-    // Thirty-two parts plus the whole exceed the exact solver's variable cap.
-    let parts = onto_core::certify::MAX_VARS;
-    for i in 0..parts {
-        let part = format!("Branch{i}");
-        let body = format!("{part} had 137 kg in 2025.");
+    // Chain 12 short 3-operand printed equations (total 37 variables > certify::MAX_VARS = 32)
+    // plus one overlapping cycle equation so `solve_tree` falls back to `solve_phase1` -> `Stop::Limit`.
+    for i in 0..24 {
+        let m = format!("p{i}");
+        let body = format!("All had {m} of 10 kg in 2025.");
         vault.reading(
-            &part,
+            &m,
             &body,
-            &format!("{part}|mass|stock|2025|137 kg|none|none|none|had"),
-        );
-        let link = format!("{part} belongs to All.");
-        vault.add(
-            &format!("link{i}"),
-            &link,
-            &format!("C|1|asserted|unknown|{link}\nL|{part}|part_of|All"),
+            &format!("All|{m}|stock|2025|10 kg|none|none|none|had"),
         );
     }
-    let total = parts * 137 - 83;
     vault.reading(
-        "whole",
-        &format!("All had {total} kg in 2025."),
-        &format!("All|mass|stock|2025|{total} kg|none|none|none|had"),
+        "s0",
+        "All had s0 of 20 kg in 2025.",
+        "All|s0|stock|2025|20 kg|none|none|none|had",
+    );
+    for k in 0..12 {
+        let prev = format!("s{k}");
+        let next = format!("s{}", k + 1);
+        let a = format!("p{}", 2 * k);
+        let b = format!("p{}", 2 * k + 1);
+        let val = 20 + (k + 1) * 20;
+        let body =
+            format!("All had {next} of {val} kg in 2025, where {next} = {prev} + {a} + {b}.");
+        vault.add(
+            &format!("eq{k}"),
+            &body,
+            &format!(
+                "C|1|asserted|unknown|{body}\n\
+                 M|All|{next}|stock|2025|{val} kg|none|none|none|had\n\
+                 R|sum|{next}|+{prev};+{a};+{b}"
+            ),
+        );
+    }
+    let cyc = "All had cyc of 20 kg in 2025, where cyc = p0 + p1.";
+    vault.add(
+        "cyc",
+        cyc,
+        "C|1|asserted|unknown|All had cyc of 20 kg in 2025, where cyc = p0 + p1.\n\
+         M|All|cyc|stock|2025|20 kg|none|none|none|had\n\
+         R|sum|cyc|+p0;+p1",
     );
     let view = vantage::compute(&vault.state, &vault.texts, VantageRequest::default()).unwrap();
     assert_eq!(view.radar.unknown_width, 1, "{view:?}");

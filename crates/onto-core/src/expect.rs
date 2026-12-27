@@ -393,7 +393,7 @@ impl<'a> SearchIndex<'a> {
         dates: &BTreeSet<period::Period>,
         docs: &BTreeSet<&SourceId>,
     ) -> Expectation {
-        let name = crate::causal::name(s, &gap.entity);
+        let name = s.display_entity_name(&gap.entity);
         let subject = name_key(name);
         let metric = &gap.metric;
         let ids = a
