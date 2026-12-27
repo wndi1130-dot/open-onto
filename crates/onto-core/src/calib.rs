@@ -122,11 +122,11 @@ fn summarize(pairs: &[(f64, bool)]) -> ActorStats {
         b.2 += f64::from(y);
         positives += f64::from(y);
     }
-    let base_rate = (n != 0).then(|| positives / n as f64);
+    let base_rate = (n != 0).then_some(positives / n as f64);
     let bins = counts.map(|(count, p, y)| Bin {
         n: count,
-        mean_probability: (count != 0).then(|| p / count as f64),
-        observed_rate: (count != 0).then(|| y / count as f64),
+        mean_probability: (count != 0).then_some(p / count as f64),
+        observed_rate: (count != 0).then_some(y / count as f64),
     });
     let mut rel = 0.;
     let mut res = 0.;

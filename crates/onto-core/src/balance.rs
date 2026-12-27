@@ -1214,7 +1214,7 @@ impl<'a> Frame<'a> {
                 let group = l
                     .owner
                     .as_ref()
-                    .map(&group)
+                    .map(group)
                     .transpose()?
                     .unwrap_or(quotes.len() + i);
                 Ok(ProofLaw {

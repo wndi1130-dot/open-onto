@@ -1034,7 +1034,7 @@ pub fn evaluate_twins(
             passage.ignored_by.insert(model.to_owned());
         }
     }
-    let rate = |a: f64, n: usize| (n > 0).then(|| a / n as f64);
+    let rate = |a: f64, n: usize| (n > 0).then_some(a / n as f64);
     for score in report.sensitivity.values_mut().flat_map(|m| m.values_mut()) {
         score.sensitivity = rate(score.reflected as f64, score.applicable);
     }
