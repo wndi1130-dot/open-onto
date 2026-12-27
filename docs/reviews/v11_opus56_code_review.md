@@ -1,6 +1,6 @@
 # `open-onto` v1.1.0-astra-r2 (`741eba5`) Independent Final Code Review — Opus 5.6
 
-- **Worker Job ID:** `cw-20261226-1638-eca0` (`worker3`, `opus`, `effort=high`, read-only)
+- **Audit Mode:** Independent read-only review (`Opus 5.6`, `effort=high`)
 - **Verdict:** `CONDITIONAL PASS` (`Critical: 0`, `High: 4`, `Medium: 7`, `Low: 7`)
 - **Action Plan:** Fold all `H1–H4`, `M1–M7`, and key `Low` fixes (plus regression tests) directly into `open-onto v2.0` Higher-Dimensional Hypergraph-Sheaf Engine.
 

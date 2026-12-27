@@ -1,23 +1,23 @@
 # `open-onto` (`onto`)
 
-> **Deterministic Rust evidence ledger, Active Evidence Conservation engine, ownership-safe Obsidian wiki, and offline single-file HTML workbench for cross-document analysis.**  
-> `v3.1.0` · Rust 2024 · `#![forbid(unsafe_code)]` · 14 frozen crates (0 new dependencies) · single `16.38 MiB` static binary · zero external services · Apache-2.0.
+> **Deterministic Rust evidence ledger, Higher-Vantage & Active Evidence Conservation engine, Value-Masked Decoy-FDR alignment, ownership-safe Obsidian wiki, and offline single-file HTML workbench for cross-document analysis.**  
+> `v4.0.0` · Rust 2024 · `#![forbid(unsafe_code)]` · 14 frozen crates (0 new dependencies) · single `18.68 MiB` static binary · zero external services · Apache-2.0.
 
-`open-onto` turns scattered filings, research papers, technical specs, and competing claims into an **append-only evidence ledger (`ledger/events.jsonl`, Ledger `v4`)**, a **deterministic Active Evidence Conservation audit (`onto conserve`, `onto twins`, `onto pack`, `onto discharge`)**, a **rebuildable CJK/English FTS5 + hypergraph index**, **human-owned Obsidian Markdown pages**, and a **standalone offline HTML workbench** — without hardcoding any single domain's ontology into the core engine.
+`open-onto` turns scattered filings, research papers, technical specs, and competing claims into an **append-only evidence ledger (`ledger/events.jsonl`, Ledger `v4`)**, a **deterministic Active Evidence Conservation & Higher-Vantage audit (`onto conserve`, `onto vantage`, `onto align`, `onto expect`, `onto twins`, `onto pack`, `onto discharge`)**, a **rebuildable CJK/English FTS5 + hypergraph index**, **human-owned Obsidian Markdown pages**, and a **standalone offline HTML workbench** — without hardcoding any single domain's ontology into the core engine.
 
 ---
 
-## What `open-onto v3.1.0` Checks Deterministically (Before You Decide)
+## What `open-onto v4.0.0` Checks Deterministically (Before You Decide)
 
-Unlike prompt-only pipelines that summarize fluently while letting scale errors, `FY/CY` calendar slips, ungrounded dates, silent omissions, or rubber-stamping models slip past, `open-onto` enforces double-entry accounting over text, ratios, periods, causal graphs, and output drafts:
+Unlike prompt-only pipelines that summarize fluently while letting scale errors, `FY/CY` calendar slips, unverified legal/provenance gates, false entity merges, or silent omissions slip past, `open-onto` enforces double-entry accounting over text, ratios, periods, worlds, expectations, and output drafts:
 
-| Engine Layer | Deterministic Rust Check | Verified Empirical Behavior (`v3.1.0`) |
+| Engine Layer | Deterministic Rust Check | Verified Empirical Behavior (`v4.0.0`) |
 |---|---|---|
-| **Typed Period & ISO-Currency Conservation (`period.rs`, `grounding.rs`, `units.rs`)** | Typed `Cal::{Civil, Fiscal}` periods (`FY2025` never merges with civil `2025`), whole-quote period grounding (`H1`), ISO currency-prefix parsing (`JPY`/`EUR`/`GBP`/`USD`/`KRW`/`CNY`), and conservative quotient canonicalization (`quotient.rs`) | Recovers **`+310` ISO-currency rows** (`290` `JPY` + `20` `EUR`) with **`0` `FY/CY` conflations** (`E3`) and **`0 / 1,557` unit-parse drops** across 3 unseen `OOS-v3.1` domains; lifts `OOS-v3.0` `Index` survival to **`50.79%`** (`therm1 0% -> 55.33%`) and passes unseen **`G8` transfer (`37.96%`, ratio `0.7474 >= 0.60`)** with **`0 / 48` single-doc false conflicts (`G3`)** |
-| **Text, Gauge Ratio & Stock-Flow Conservation (`onto conserve`, `--brief`)** | Double-entry numeric census (`Total = Recorded + Residual`), log-ratio Bellman-Ford cycle checker (`T2` $\beta_1$), stock-flow `tarski_tighten`, subgroup `ConvexHull`/`Complement` (`T7`), under-keyed stage guard (`E7`), and zero-noise `--brief` | Live 56-doc 3-lineage vault (`319.2 ms`): **`38.54%` survival**, **`167` ratio edges (`2.32×` vs `v3.0`)**, **`13` holes**, **`7/7` real conflicts (`0` false)**; `N = 100` Haystack (`114.5 ms`): catches `Kuroda CY2025 JPY 180B vs 180M` (`1,000×`) while separating `FY2025 JPY 205B` (`0` distractor false alarms) |
-| **Active Counterfactual Probing (`onto twins`)** | Planted-Mutation Twins (`scale_1000x`, `sign_flip`, `unit_family`, `period_shift`, `fy_cy_swap`, `header_period_shift`) + Placebos in a ledger-isolated module (3 compile-fail doctests) | Discovered the **Stability–Sensitivity Paradox (`Spearman ρ = -1.00`)**; live `G4` probe scores `DeepSeek 1214` `11/12` (`91.7%`) and `GLM-5.4` `12/12` (`100.0%`) on `FyCySwap` while enforcing **`0 / 25` (`0.0%`) stale header-period admission** in the kernel |
-| **Output Conservation (`onto pack` + `onto discharge`)** | Tension-first submodular `WitnessBundle` packing (excludes `AgentText`; First Do No Harm silent-when-clean) + `Compiled = Discharged + Undischarged` gate (exit `5` on open disputes) | Eliminates `4/4` false `therm1` bundles (`E7`); restores `O_v31` to **`100.0%` trap recall (`48/48`, `0` fatal)** on unseen `OOS-v3.1`; cuts query-time input tokens **`35.4×–35.9×`** vs Map-Reduce (`MR-Z`) on `N = 100` Haystack with **`0` distractor bleed** |
-| **Fast Causal Cycles & Interval Decisions (`crux.rs`, `sim.rs`, `score.rs`)** | 2-bit sign-reachability DP (`parity-verified on 400 random graphs`), cellular sheaf holonomy, and `[0, 1]` interval What-If with `< 1e-9` Rust/JS parity | **`40.2×` faster `crux`** (`3,755.6 -> 93.5 ms` at `N = 5,000`) and **`14.1×` faster `export --html`** (`4,066.4 -> 287.4 ms`) |
+| **Higher-Vantage, Decision Cuts & Draft-First `--complement` (`vantage.rs`, `gates.rs`, `worlds.rs`)** | Compiles epistemic worlds, open verification gates, decision-conflict cuts, and draft-first `--complement` diffs (`<= 600` tokens) without injecting pre-draft bias | Blind 3-arm Frontier pilot (`Opus 5.6` drafter, `Fable 5.2` blind judge): **`60 / 60` (`20.0`)** vs unaided `D0` **`54 / 60` (`18.0`)** and matched `Placebo` **`54 / 60` (`18.0`, `+0.0` gain)** — **`3 / 3` wins (`+4` on `cust1`, `0 / 3` false alarms)**; `N = 100` Haystack warm `vantage p95 = 209.8 ms` |
+| **Value-Masked Alignment + Clopper–Pearson Decoy FDR (`align.rs`, `onto align`)** | Masks all numeric magnitudes (`▢`, units, spelled & CJK numerals), injects matched sibling decoys, and blocks auto-application whenever the exact 95% upper bound exceeds `alpha = 0.20` while keeping Cost-0 byte-identical (`I1`) | **`0 / 4,550` digit leaks (`I2`)** and **`100%` Cost-0 byte-identical (`I1`)**; caught **`64.0%` (`16/25` `DS1214`)** and **`60.7%` (`17/28` `GLM-5.4`)** false sibling entity merges on `oos31_cust1` and **blocked `100%`** before mutating the ledger |
+| **Near-Miss Funnel & Expectation Ledger (`near.rs`, `expect.rs`, `onto expect`)** | Surfaces near-miss conservation splits (`basis_split`, `missing_leg`), commitment collisions, structural silence with `SearchReceipt`, exact rational Shapley attribution, and speaker skew | Expanded **`0 / 148` (`0.0%`, 95% UB `<= 2.00%`)** single-doc false conflicts (`V4-G3`); `N = 100` Haystack `conserve` warm **`186.4 ms` p50 / `236.1 ms` p95** (`balances.status = CHECKED`, `near_miss_basis_split = 1`, `multi_assumption_suppressed = 1`) |
+| **Typed Period, ISO-Currency & Active Counterfactual Twins (`period.rs`, `grounding.rs`, `twins.rs`)** | Typed `Cal::{Civil, Fiscal}` periods, whole-quote period grounding (`H1`), ISO currencies, and ledger-isolated counterfactual mutation probes (`fy_cy_swap`, `header_period_shift`, `doc_header_shift`) | Live `V4-G4` Twins: **`0 / 54` (`0.0%`, 95% UB `<= 5.4%`)** stale kernel admissions (`DS1214 0/27`, `GLM-5.4 0/27`); `56-doc` 3-lineage preserves **`7 / 7` Cost-0 gauge conflicts (`0` false)** |
+| **Output Conservation & Optional One-Way Bridge (`onto pack`, `onto discharge`, `onto-spearhead`)** | Submodular `WitnessBundle` packing + `Compiled = Discharged + Undischarged` gate (exit `5` on erased disputes) + optional standalone one-way valve (`onto-spearhead v0.1.0`) | Sealed `LedgerScale-150` (`480` docs): vault retrieval **`4/4` (`100%`)** vs Map-Reduce `MRZ`/`MRZ_Zcode` **`3/4` (`75%`)**, **`-58.8%` to `-77.7%`** query tokens (`Q* = 13.8–19.5`); `onto-spearhead`: **`0` venture leaks in default `neutral`**, `100%` byte-identical vault, `0.0 FAIL` vs `1.0 PASS` anti-collapse |
 
 ---
 
@@ -49,9 +49,12 @@ onto --dir .onto-data ask "Which grid-storage expansion thesis survives real fin
 onto --dir .onto-data add ./notes/filing_10k.txt --inquiry <INQ_ID>
 onto --dir .onto-data note "FY25 operating income already reflects $18.2B D&A." --inquiry <INQ_ID>
 
-# Run Active Evidence Conservation (text census, gauge β1 cycles, necessary holes, or compact --brief)
+# Run Active Evidence Conservation, Higher-Vantage --complement, Value-Masked Align & Expectation Ledger
 onto --dir .onto-data conserve --inquiry <INQ_ID> --json
 onto --dir .onto-data conserve --inquiry <INQ_ID> --brief
+onto --dir .onto-data vantage --inquiry <INQ_ID> --complement ./draft.md --json
+onto --dir .onto-data align --propose --json > align_tasks.json
+onto --dir .onto-data expect --inquiry <INQ_ID> --json
 
 # Compile a budget-bounded evidence + dispute-bundle packet, then enforce Output Conservation on a draft
 onto --dir .onto-data pack "capex depreciation margin" --budget 4000 --inquiry <INQ_ID> --json > pack.json
@@ -76,31 +79,33 @@ Optional BYOK extraction: set `ONTO_LLM_API_KEY` / `DEEPSEEK_API_KEY` (automatic
 
 ---
 
-## Verified Release Engine & Empirical Benchmarks (`v3.1.0`)
+## Verified Release Engine & Empirical Benchmarks (`v4.0.0`)
 
-### 1. Release Engine Performance, Correctness & Security (`onto 3.1.0`)
-Measured directly on the compiled Windows x86_64 release binary (`opt-level = 3`, LTO, strip) after independent adversarial reviews by `Fable 5.2` ([`docs/reviews/v31_fable52_code_review.md`](docs/reviews/v31_fable52_code_review.md), [`docs/reviews/v30_fable52_code_review.md`](docs/reviews/v30_fable52_code_review.md)).
+### 1. Release Engine Performance, Correctness & Security (`onto 4.0.0`)
+Measured directly on the compiled Windows x86_64 release binary (`v4.0.0-freeze`, commit `1a2a796`, `opt-level = 3`, LTO, strip) after independent adversarial reviews by `Fable 5.2` ([`docs/reviews/v40_fable52_code_review.md`](docs/reviews/v40_fable52_code_review.md), [`docs/reviews/v31_fable52_code_review.md`](docs/reviews/v31_fable52_code_review.md), [`docs/reviews/v30_fable52_code_review.md`](docs/reviews/v30_fable52_code_review.md)).
 
-| Verification Gate / Metric | `onto 2.0.0` | `onto 3.0.0` | `onto 3.1.0` | Change (`v3.0 -> v3.1`) |
-|---|---:|---:|---:|---|
-| `cargo fmt --check` & `cargo clippy --all-targets -- -D warnings` | PASS (0) | PASS (0) | **PASS (0)** | Clean |
-| `cargo test --workspace --locked` | `281` passed | `342` + `3` doc | **`395` passed + `3` compile-fail** | **`+53` tests (`0` failed)** |
-| Release binary / `unsafe` / new crates | `14.70 MiB` / `0` / `0` | `15.83 MiB` / `0` / `0` | **`16.38 MiB` / `0` / `0`** (14 frozen) | `+0.55 MiB`, `0` new deps |
-| `N = 5,000` `crux` / `export --html` warm p50 | `3,755.6` / `4,066.4 ms` | `93.5` / `287.4 ms` | **`93.5` / `287.4 ms`** | `40.2×` / `14.1×` vs `v2.0` |
-| Live 56-doc 3-lineage `onto conserve` | — | `324.7 ms` (`29.55%` surv, `72` ratio, `6` holes) | **`319.2 ms` (`38.54%` surv, `167` ratio, `13` holes, `7/7` conflicts)** | **`2.32×` ratio edges, `0` false** |
-| `OOS-v3.0` Dev Replay (`sov1` / `anti1` / `therm1`) | — | `27.2%` / `5.3%` / `0.0%` | **`52.7%` / `37.4%` / `55.3%` (`50.79%` pooled)** | **`+310` ISO currency rows, `0` `E3`, `0` `G3`** |
-| Security & HTML workbench (`boteye check`) | 7/7 PASS | 7/7 PASS | **7/7 PASS** (`script_ratio 73.1%`, SHA-256 CSP, `--public`) | Verified |
+| Verification Gate / Metric | `onto 2.0.0` | `onto 3.0.0` | `onto 3.1.0` | `onto 4.0.0` |
+|---|---:|---:|---:|---:|
+| `cargo fmt --check` & `cargo clippy --all-targets -- -D warnings` | PASS (0) | PASS (0) | PASS (0) | **PASS (0)** |
+| `cargo test --workspace --locked` | `281` | `342 + 3` | `395 + 3` | **`501` passed (`0` failed)** |
+| Release binary / `unsafe` / external crates | `14.70 MiB` / `0` / `14` | `15.83 MiB` / `0` / `14` | `16.38 MiB` / `0` / `14` | **`18.68 MiB` / `0` / `14` frozen** |
+| Single-doc false conflicts (`G3`) | — | `0 / 24` | `0 / 48` | **`0 / 148` (`0.0%`, 95% UB `<= 2.00%`)** |
+| Live `G4` Twins stale kernel admissions | — | — | `0 / 25` | **`0 / 54` (`0.0%`, 95% UB `<= 5.4%`)** |
+| `N = 100` Haystack warm `conserve` / `vantage` (`p95`) | — | — | `114.5 ms` / — | **`236.1 ms` / `209.8 ms` (`< 250 ms` PASS)** |
+| Live 56-doc 3-lineage `conserve` (`p50`, Cost-0 conflicts) | — | `324.7 ms` | `319.2 ms` (`7/7`) | **`518.3 ms` (`588.5 ms` p95; `7/7`, `0` false)** |
+| Security & HTML workbench (`boteye check`) | 7/7 PASS | 7/7 PASS | 7/7 PASS | **7/7 PASS** (`script_ratio 73.1%`, `0` ext scripts) |
 
-### 2. Clean-Room, `N = 100` Haystack & Temporally Sealed `OOS-v3.1` Benchmarks (Wins AND Honest Boundaries)
+### 2. Clean-Room, Frontier `--complement`, Value-Masked Alignment & Sealed `LedgerScale-150` (Wins AND Honest Boundaries)
 
-We publish every pre-registered result — including where `open-onto` wins decisively and where single-pass prompting is already at ceiling. Full tables and root-cause forensics live in [`docs/benchmarks/v31_empirical_benchmark_report.md`](docs/benchmarks/v31_empirical_benchmark_report.md), [`docs/benchmarks/v30_active_evidence_conservation_report.md`](docs/benchmarks/v30_active_evidence_conservation_report.md), and [`docs/benchmarks/v20_multidomain_benchmark_report.md`](docs/benchmarks/v20_multidomain_benchmark_report.md).
+We publish every pre-registered result — including where `open-onto v4.0.0` wins decisively and where it ties or hits structural ceilings. Full tables, SHA-256s, and root-cause forensics live in [`docs/benchmarks/v40_empirical_benchmark_report.md`](docs/benchmarks/v40_empirical_benchmark_report.md) and the independent adversarial HTML visualization [`docs/benchmarks/open_onto_independent_benchmark_viz.html`](docs/benchmarks/open_onto_independent_benchmark_viz.html).
 
 | Benchmark Suite | Comparison | Verified Result | Honest Takeaway |
 |---|---|---|---|
-| **`N = 100` Multi-Hop Haystack (`292.6 KB`, 100 docs)** | `O_v31` vs. Map-Reduce `MR-Z` (`ds1214 + glm54`) | **`114.5 ms` `conserve`** catches `Kuroda CY2025 JPY 180B vs 180M` (`1,000×`), keeps `FY2025` separate; **`4/4` traps**, **`35.4×–35.9×` fewer query-time input tokens** (`1` vs `11` LLM calls/Q, breaks even at `~5` queries), **`0` distractor bleed** (`MR-Z` bled Boreal into Aether `CTRL`) | Decisive win on multi-dozen/100-doc persistent vaults |
-| **Temporally Sealed `OOS-v3.1` (`24` unseen docs, post-freeze)** | Transfer Gate `G8` + Dual Blind (`Opus 5.6 + Fable 5.2`, `36` briefs, `κ = 1.000`) | **`G8 = 0.7474 >= 0.60` PASS** (`37.96%` pooled surv, **`0 / 1,557` unit drops**, **`0 / 24` single-doc noise**); **`O_v31` `100.0%` trap recall (`48/48`, `0` fatal, `22.50/24`)** vs `Z` `100.0%` (`23.08`, `CI [−1.58, +0.50]` n.s.) & `Zplus` `100.0%` (`22.50`) | Completely eliminates `v3.0`'s `-29.2 pp` regression; confirms 8-doc single-context corpora hit a `100%` ceiling for modern reasoning models |
-| **56-Doc Cross-Domain (`Mode B R2`, 28 traps)** | `O_v20r2_56` (Small, `43%` ctx) vs. `Z56` (`100%` ctx) / `ZRAG` | **3–0–0** vs `Z56` (`+1.67` pts, `+8.3 pp` traps); **2–0–1** vs `ZRAG` (`+10.0 pp`) | Strongest reasoning edge when corpora exceed one comfortable pass |
-| **Active Counterfactual Twins (`225` + `G4` live)** | `onto twins` (`scale_1000x`, `fy_cy_swap`, `header_period_shift`) | Stability–Sensitivity Paradox (`ρ = -1.00`); `FyCySwap` `91.7%` (`ds1214`) / `100.0%` (`glm54`); **`0 / 25` (`0.0%`) kernel stale admission** | Deterministic protection against period rubber-stamping |
+| **Frontier Draft-First `--complement` Pilot (`3` messy vaults)** | `rev_vantage` vs. unaided `D0` (`Opus 5.6`) & `rev_placebo` (blind judge: `Fable 5.2`) | **`60 / 60` (`20.0`)** vs `54 / 60` (`18.0`) `D0` and `54 / 60` (`18.0`, **`+0.0` placebo gain**); **`3/3` wins (`+4` on `cust1`), `0/3` false alarms** | Strong mechanistic proof that draft-first `--complement` opens blind spots without constraining frontier reasoning (`n = 3` pilot, sign-test `p = 0.125`) |
+| **Stage-1 Value-Masked Alignment + Decoy FDR (`4,550` tasks)** | Blind `DS1214` & `GLM-5.4` against sibling decoys (`alpha = 0.20`) | **`0 / 4,550` digit leaks (`I2`)**, `100%` Cost-0 identical (`I1`); caught **`64.0%` (`16/25` `DS1214`)** and **`60.7%` (`17/28` `GLM-5.4`)** false entity merges on `cust1` -> **`100%` blocked** | Proves live why uncalibrated LLM auto-merges corrupt ledgers; small-`n` relations (`n = 1..3`) honestly stay advisory until cross-vault calibration |
+| **Temporally Sealed `LedgerScale-150` (`480` docs, `7` arms × `2` models)** | `MRZ` / `MRZ_Zcode` vs `Orel` / `Orel_Zcode` / `Ov40` / `Ov40Vantage` / `Oplacebo` | Retrieval arms **`4/4` (`100%`)** vs `MRZ`/`MRZ_Zcode` **`3/4` (`75%`)** on both models, **`-58.8%` to `-77.7%`** query tokens (`Q* = 13.8–19.5` Qs/vault); **`Ov40` & `Ov40Vantage` tied `Orel` & `Oplacebo` at `4/4`** | Indexing beats chunked Map-Reduce, **but** `v4.0`'s balance kernel models aggregate stock-flow laws rather than summing 18 individual per-voucher docs (`NOT CHECKED` on all 4 vaults) |
+| **`onto-spearhead v0.1.0` One-Way Valve Audit (`4` real vaults)** | Standalone bridge (`47/47` tests, live `spearhead-mcp 2.3.0`) | **`6/6` frame neutrality**, **`0` venture leaks in `neutral`**, `4/4` honest `NOT_RUN`, `4/4` byte-identical ledger, `0.0 FAIL` vs `1.0 PASS` anti-collapse | Keeps optional downstream venture framing strictly downstream and non-contaminating |
+| **Temporally Sealed `OOS-v3.1` & `N = 100` Haystack (`v3.1` baseline)** | `O_v31` vs `Z` / `Zplus` / `MR-Z` | `OOS-v3.1`: `O_v31` **`100%` trap recall (`48/48`)** matching `Z`; `N = 100` Haystack: **`35.4×–35.9×`** fewer query tokens vs `MR-Z`, `0` distractor bleed | `v4.0` preserves all `v3.1` guarantees (`0/148` `G3`, `0/54` `G4`, `7/7` `56-doc` conflicts) |
 
 ---
 
@@ -108,10 +113,10 @@ We publish every pre-registered result — including where `open-onto` wins deci
 
 | Crate | Responsibility | Guarantees |
 |---|---|---|
-| `onto-core` | Append-only JSONL ledger v1–v4 (`model.rs`, `observe.rs`, `store.rs`), CJK/English FTS5 + bipartite/hypergraph PPR (`text.rs`, `index.rs`, `search.rs`, `hyper.rs`), typed fiscal/civil periods & whole-quote grounding (`period.rs`, `grounding.rs`, `quotient.rs`), 9-field `M\|`/`H\|`/`F\|` extraction (`extract.rs`, `units.rs`, `quantity.rs`), Active Evidence Conservation (`conservation.rs`, `pack.rs`, `twins.rs`), cellular sheaf & stock-flow (`sheaf.rs`, `scale.rs`), 2-bit sign DP (`crux.rs`, `sim.rs`), interval What-If (`score.rs`, `manifold.rs`), post-draft verifier (`view.rs`), and Obsidian compiler (`wiki.rs`) | 100% sync, `#![forbid(unsafe_code)]`, bundled SQLite FTS5 |
+| `onto-core` | Append-only JSONL ledger v1–v4 (`model.rs`, `observe.rs`, `store.rs`), CJK/English FTS5 + bipartite/hypergraph PPR (`text.rs`, `index.rs`, `search.rs`, `hyper.rs`), typed fiscal/civil periods & whole-quote grounding (`period.rs`, `grounding.rs`, `quotient.rs`), 9-field `M\|`/`H\|`/`F\|` extraction (`extract.rs`, `units.rs`, `quantity.rs`), Active Evidence Conservation (`conservation.rs`, `pack.rs`, `twins.rs`), Higher-Vantage & Decision Cuts (`vantage.rs`, `gates.rs`, `worlds.rs`), Near-Miss Funnel (`near.rs`), Value-Masked Alignment (`align.rs`), Expectation Ledger (`expect.rs`), cellular sheaf & stock-flow (`sheaf.rs`, `scale.rs`), 2-bit sign DP (`crux.rs`, `sim.rs`), interval What-If (`score.rs`, `manifold.rs`), post-draft verifier (`view.rs`), and Obsidian compiler (`wiki.rs`) | 100% sync, `#![forbid(unsafe_code)]`, bundled SQLite FTS5 |
 | `onto-ingest` | SSRF-hardened sync HTTP fetcher (`ureq`, blocking loopback, RFC1918, CGNAT, link-local, ULA, NAT64), `robots.txt`, `dom_smoothie` HTML→Markdown extractor, zero-key Wikipedia search | 100% sync, `#![forbid(unsafe_code)]` |
 | `onto-llm` | OpenAI-compatible BYOK client with atomic pre-call USD budget reservation, response-size cap, cost-multiplier guards, configurable `extra_body`, and deterministic `MockLlm` | 100% sync, `#![forbid(unsafe_code)]` |
-| `onto-cli` | `clap` CLI (`demo`, `audit`, `conserve`, `twins`, `pack`, `discharge`, `audit-draft`, `export`, `view`, `crux`, `sim`, `whatif`, `verify`, `sync`, `doctor`, `mcp`), standalone offline HTML workbench (`export_html.rs`, SHA-256 CSP), dual-protocol stdio MCP (`g3` = strictly 8 tools) | 100% sync, `#![forbid(unsafe_code)]` |
+| `onto-cli` | `clap` CLI (`demo`, `audit`, `conserve`, `vantage`, `align`, `expect`, `twins`, `pack`, `discharge`, `audit-draft`, `export`, `view`, `crux`, `sim`, `whatif`, `verify`, `sync`, `doctor`, `mcp`), standalone offline HTML workbench (`export_html.rs`, SHA-256 CSP), dual-protocol stdio MCP (`g3` = strictly 8 tools) | 100% sync, `#![forbid(unsafe_code)]` |
 
 ### 11 Domain-Agnostic Composable Lenses
 All domain framing lives in plain TOML files under [`lenses/`](lenses/) — zero domain logic is compiled into Rust:
@@ -123,14 +128,17 @@ All domain framing lives in plain TOML files under [`lenses/`](lenses/) — zero
 
 We prefer honest boundaries over hype:
 
-- **Small 8-doc corpora that fit natively in one prompt:** As both `OOS-v3.0` and `OOS-v3.1` proved, when an entire 8-document corpus (`~35 KB`) fits cleanly in one context window of a modern reasoning model (`DeepSeek 1214`, `GLM-5.4`, or frontier) without output truncation, single-pass `Z` already reaches a `100%` trap-recall ceiling (`O_v31` matches `100%` recall with zero harm via `P6`). Use `open-onto` when corpora span **dozens to hundreds of documents / persistent cross-session vaults** (`35×` query-time token savings, `0` distractor bleed on `N = 100` Haystack), or when you need **deterministic numeric/period/gauge conservation checks (`onto conserve`)**, **draft discharge verification (`onto discharge`)**, **model sensitivity auditing (`onto twins`)**, **Obsidian sync**, or **offline HTML workbenches**.
-- **Free-text `<basis>` provenance drift & table-row header periods (`v3.2` roadmap):** In unseen `OOS-v3.1` and `N = 100` Haystack, extractors placed epistemic qualifiers (`"claimed"`, `"verified scale"`) into `<basis>` (`46–118` distinct strings/domain), keeping `gauge β₁` sparse while preserving `0 / 48` false conflicts; and `H1` whole-quote period grounding (`0/25` `G4` rubber-stamps) dropped `222` table/invoice rows in `cust1` whose reporting period appeared only in the filing header. `v3.2` will separate typed `posture` from `basis` and add explicit `PeriodSource::DocumentHeader` provenance.
-- **Non-SI / domain-exotic units:** `units.rs` covers standard SI, ISO currencies (`USD`, `KRW`, `EUR`, `JPY`, `CNY`, `GBP`, `B/M/K/mln/bln`, Korean `조/억/만`), rates, percentages, and time units with strict token boundaries (`0 / 1,557` drops on unseen `OOS-v3.1`).
+- **Per-voucher transaction summation & one-shot queries (`LedgerScale-150` finding):** `open-onto v4.0.0`'s balance kernel models period-level aggregate stock-flow identities rather than summing 18 separate per-voucher/per-BOL transaction rows (`balances.status = NOT CHECKED` on all 4 sealed `LedgerScale-150` vaults; `Ov40`/`Ov40Vantage` tied bare retrieval `Orel` and `Oplacebo` at `4/4`). One-time ingestion extraction also requires `Q >= 14–19` queries/vault to break even on input tokens against chunked Map-Reduce.
+- **Small 8-doc corpora that fit natively in one prompt:** As `OOS-v3.0` and `OOS-v3.1` proved, when an entire 8-document corpus (`~35 KB`) fits cleanly in one prompt without truncation, single-pass prompting already reaches `100%` trap recall — use `onto vantage --complement` *after* drafting `D0` on frontier models (`60/60` vs `54/60` in our 3-case blind pilot) rather than replacing the prompt with summaries.
+- **Small-`n` blind alignment calibration & `56-doc` warm latency:** Single-vault low-frequency alignments (`n = 1..3`) honestly remain blocked under `alpha = 0.20` Clopper–Pearson even at `0` decoy errors (requiring cross-vault calibration in future releases), and `56-doc` 3-lineage warm `conserve` latency rose from `319.2 ms` (`v3.1`) to `518.3 ms` p50 / `588.5 ms` p95 due to the added `near`/`expect`/`vantage` passes.
 
 ---
 
 ## Documentation Index
 
+- [`docs/benchmarks/v40_empirical_benchmark_report.md`](docs/benchmarks/v40_empirical_benchmark_report.md) — `v4.0.0` + `onto-spearhead v0.1.0` full falsification report (`V4-G1..G5`, `0/148` `G3`, `0/54` `G4`, Stage-1 Value-Masked Decoy FDR, Frontier `Vantage --complement` 3-arm pilot, temporally sealed `LedgerScale-150` 7-arm × 2-model results)
+- [`docs/benchmarks/open_onto_independent_benchmark_viz.html`](docs/benchmarks/open_onto_independent_benchmark_viz.html) — Independent offline HTML benchmark dashboard & collapse audit authored by `Fable 5.2`
+- [`docs/reviews/v40_fable52_code_review.md`](docs/reviews/v40_fable52_code_review.md) — Independent adversarial `v4.0.0` code review (`Fable 5.2`: `H1–H4`, `M1–M7` & verified regression fixes)
 - [`docs/benchmarks/v31_empirical_benchmark_report.md`](docs/benchmarks/v31_empirical_benchmark_report.md) — `v3.1.0` empirical gates (`G1–G8`), `N = 100` Multi-Hop Haystack (`35.4×–35.9×` query-time token reduction), live `G4` Twins, and temporally sealed `OOS-v3.1` dual-blind report
 - [`docs/reviews/v31_fable52_code_review.md`](docs/reviews/v31_fable52_code_review.md) — Independent adversarial `v3.1.0` code review (`Fable 5.2`: `H1–H5`, `M1–M7` & verified regression fixes)
 - [`docs/design/v31/V31_CONVERGED_MASTER_SPEC.md`](docs/design/v31/V31_CONVERGED_MASTER_SPEC.md) — Converged `v3.1.0` specification (`period.rs`, `grounding.rs`, `quotient.rs`, `G1–G8` gates)

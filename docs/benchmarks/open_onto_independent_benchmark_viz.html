@@ -1,0 +1,589 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>open-onto 독립 벤치마크 시각화 · v2.0–v4.0 Collapse Audit</title>
+<style>
+:root{--bg:#FFFFFF;--sand:#F6F4F0;--line:#DDD7CD;--navy:#0B2A4A;--amber:#B45309;--teal:#0F766E;--red:#991B1B;--mute:#6B6459}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--navy);font:15px/1.6 "Segoe UI","Malgun Gothic","Apple SD Gothic Neo",system-ui,sans-serif}
+code,.num{font-family:Consolas,"SF Mono",Menlo,monospace;font-size:.92em}
+header,main,footer{max-width:1120px;margin:0 auto;padding:0 20px}
+header{padding-top:36px;padding-bottom:20px;border-bottom:2px solid var(--navy)}
+h1{font-size:28px;line-height:1.25;margin:6px 0 8px;letter-spacing:-.01em}
+h2{font-size:20px;margin:0 0 4px}
+h3{font-size:15px;margin:0 0 8px}
+.kick{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--mute)}
+.lede{max-width:860px;color:#27405C;margin:0}
+nav{position:sticky;top:0;background:rgba(255,255,255,.96);border-bottom:1px solid var(--line);z-index:5}
+nav div{max-width:1120px;margin:0 auto;padding:8px 20px;display:flex;gap:6px 14px;flex-wrap:wrap;font-size:13px}
+nav a{color:var(--navy);text-decoration:none;border-bottom:1px solid transparent}
+nav a:hover{border-bottom-color:var(--navy)}
+section{padding:30px 0;border-bottom:1px solid var(--line);scroll-margin-top:76px}
+.sub{color:var(--mute);font-size:13.5px;margin:0 0 14px;max-width:880px}
+.grid{display:grid;gap:16px}
+.g2{grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}
+.g6{grid-template-columns:repeat(auto-fit,minmax(165px,1fr))}
+.card{background:var(--sand);border:1px solid var(--line);border-radius:6px;padding:16px}
+.stat b{display:block;font:700 23px/1.2 Consolas,Menlo,monospace}
+.stat span{font-size:12.5px;color:var(--mute)}
+.win b{color:var(--teal)}.loss b{color:var(--red)}
+.seg{display:inline-flex;flex-wrap:wrap;border:1px solid var(--navy);border-radius:5px;overflow:hidden;margin:0 8px 10px 0}
+.seg button{border:0;background:#fff;color:var(--navy);padding:6px 12px;font:inherit;font-size:13px;cursor:pointer;border-right:1px solid var(--line)}
+.seg button:last-child{border-right:0}
+.seg button.on{background:var(--navy);color:#fff}
+.chart{background:#fff;border:1px solid var(--line);border-radius:6px;padding:8px;overflow-x:auto}
+.chart svg{display:block;width:100%;min-width:520px;height:auto;font-family:inherit}
+.note{font-size:13px;margin:10px 0 0;padding:8px 12px;border-left:3px solid var(--amber);background:#fff}
+.note.r{border-left-color:var(--red)}.note.t{border-left-color:var(--teal)}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12px;color:var(--mute);font-weight:600}
+td.n{text-align:right;font-family:Consolas,Menlo,monospace;white-space:nowrap}
+.tag{display:inline-block;font-size:11px;font-weight:700;letter-spacing:.04em;padding:1px 7px;border-radius:3px;color:#fff;white-space:nowrap}
+.tag.t{background:var(--teal)}.tag.r{background:var(--red)}.tag.a{background:var(--amber)}.tag.n{background:var(--navy)}.tag.m{background:var(--mute)}
+.leg{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:12.5px;margin-top:8px}
+.leg i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+.item{background:#fff;border:1px solid var(--line);border-left:4px solid var(--amber);border-radius:4px;padding:10px 14px;margin-bottom:10px}
+.item.loss{border-left-color:var(--red)}.item.boundary{border-left-color:var(--navy)}
+.item h3{margin:0 0 4px}.item p{margin:0;font-size:13.5px}.item small{color:var(--mute)}
+.item h3::before{font-size:11px;font-weight:700;padding:1px 7px;border-radius:3px;color:#fff;margin-right:8px;vertical-align:1px}
+.item.loss h3::before{content:"손실·폐기";background:var(--red)}
+.item.caveat h3::before{content:"방법론 단서";background:var(--amber)}
+.item.boundary h3::before{content:"사용 금지 경계";background:var(--navy)}
+.read{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:10px;font-size:12.5px;color:var(--mute)}
+.read b{display:block;font:600 17px Consolas,Menlo,monospace;color:var(--navy)}
+input[type=range]{width:100%;accent-color:#0B2A4A}
+label.ck{font-size:13px}
+#tip{position:fixed;z-index:9;max-width:330px;background:var(--navy);color:#fff;font-size:12.5px;line-height:1.45;padding:7px 10px;border-radius:4px;pointer-events:none}
+#tip[hidden]{display:none}
+footer{padding:24px 20px 60px;font-size:12.5px;color:var(--mute)}
+</style>
+</head>
+<body>
+<header>
+  <div class="kick">Independent adversarial review · 작성: Fable 5.2 (구현 비참여) · v4.0.0 실측 반영 최종판</div>
+  <h1>open-onto 벤치마크 독립 시각화와 붕괴 시나리오 감사</h1>
+  <p class="lede"><code>v2.0</code>–<code>v3.1</code> 수치는 저장소의 실측 보고서 4건에서, <code>v4.0.0</code>과 <code>onto-spearhead v0.1.0</code> 수치는 프로젝트가 호스트에서 재서 넘겨준 실측 JSON에서 옮겼습니다. 이긴 결과와 진 결과를 같은 크기로 싣고, 원자료에 없는 산술은 <span class="tag a">검수자 계산</span>으로 구분했습니다. <b>출처 주의:</b> 작성 시점 저장소에는 <code>v4.0</code> 벤치마크 보고서 파일이 없어, <code>v4.0</code> 수치는 1차 파일과 대조하지 못했고 검수자가 다시 돌리지도 않았습니다.</p>
+</header>
+<nav><div>
+  <a href="#ledger">승패 대조</a><a href="#evo">① 버전 궤적</a><a href="#ls">② LedgerScale-150</a><a href="#pilot">③ Vantage 파일럿</a><a href="#align">④ Decoy FDR</a><a href="#twins">⑤ Twins·G4</a><a href="#oos">⑥ OOS 비교</a><a href="#hay">⑦ N=100 상각</a><a href="#forensic">⑧ 인제스트 포렌식</a><a href="#valve">⑨ spearhead 밸브</a><a href="#collapse">붕괴 시나리오</a><a href="#v4">v4.0 게이트 판정</a>
+</div></nav>
+<main>
+
+<section id="ledger">
+  <h2>한눈에: 이긴 것과 진 것</h2>
+  <p class="sub">청록 = 검증된 통과, 진홍 = 손실·천장·후퇴, 호박 = 단서. 앞의 셋은 <code>v4.0</code>의 승리, 뒤의 셋은 같은 릴리스의 패배입니다.</p>
+  <div class="grid g6">
+    <div class="card stat win"><b>60 vs 54 / 60</b><span><code>rev_vantage</code> vs <code>unaided_D0</code>·<code>rev_placebo</code> (3/3, placebo gain +0.0)</span></div>
+    <div class="card stat win"><b>0 / 148</b><span><code>G3</code> 단일문서 잡음 (95% UB ≤ 2.00%)</span></div>
+    <div class="card stat win"><b>−58.8 ~ −77.7%</b><span>LedgerScale-150 검색군 질의 토큰 (vs <code>MRZ</code>)</span></div>
+    <div class="card stat loss"><b>4/4 = 4/4</b><span><code>Ov40</code>·<code>Ov40Vantage</code>가 <code>Orel</code>·<code>Oplacebo</code>와 정확히 동률</span></div>
+    <div class="card stat loss"><b>319.2 → 518.3 ms</b><span><code>56-doc</code> <code>conserve</code> p50 후퇴 (p95 588.5)</span></div>
+    <div class="card stat loss"><b>p = 0.125</b><span>Vantage 파일럿 <code>n = 3</code> 부호검정(단측) — 미확증</span></div>
+  </div>
+  <div class="grid g2" style="margin-top:16px">
+    <div class="card"><h3><span class="tag t">VERIFIED WINS</span></h3><table id="wins"></table></div>
+    <div class="card"><h3><span class="tag r">HONEST LOSSES / CEILINGS</span></h3><table id="losses"></table></div>
+  </div>
+</section>
+
+<section id="evo">
+  <h2>① 버전 진화 궤적 <code>v2.0 → v3.0 → v3.1 → v4.0</code></h2>
+  <p class="sub">보기를 바꿔 엔진 지연·<code>conserve</code> 지연·시험 수·바이너리 크기·<code>Index</code> 생존율을 비교합니다. 막대는 모두 0에서 시작합니다.</p>
+  <div class="seg" data-g="evo"><button data-v="lat" class="on">Engine Latency (N=5,000)</button><button data-v="cons">conserve Latency</button><button data-v="tests">Test Count</button><button data-v="bin">Binary Size</button><button data-v="surv">Index Survival</button></div>
+  <div class="chart" id="evoChart"></div>
+  <div class="leg" id="evoLeg"></div>
+  <p class="note" id="evoNote"></p>
+</section>
+
+<section id="ls">
+  <h2>② 봉인 <code>LedgerScale-150</code> — 7-arm × 2모델 (<code>480</code>문서)</h2>
+  <p class="sub">동결 후 작성된 4개 도메인 × 120문서, <code>seed = 4099</code>. 모델과 지표를 바꿔 보세요. 회색 = Map-Reduce 기준선, 남색 = 검색만(<code>Orel</code>), 청록 = <code>v4.0</code> 커널 포함, 호박 = placebo.</p>
+  <div class="seg" data-g="lsm"><button data-v="ds1214" class="on">DeepSeek 1214</button><button data-v="glm54">GLM-5.4</button></div>
+  <div class="seg" data-g="lsk"><button data-v="exact" class="on">Q1 Exact Match</button><button data-v="f1">Mean Doc F1</button><button data-v="tok">Query Tokens / Q</button><button data-v="qstar">Break-even Q*</button></div>
+  <div class="chart" id="lsChart"></div>
+  <p class="note r" id="lsNote"></p>
+  <div class="grid g2" style="margin-top:14px">
+    <div class="card"><h3>왜 커널이 기여하지 못했나: <code>balances</code> 상태</h3>
+      <table><tr><th>Sealed vault</th><th><code>balances.status</code></th><th>vantage worlds</th></tr>
+      <tr><td><code>fx_sealed_01</code></td><td><span class="tag r">NOT CHECKED</span> checked=0</td><td class="n">17</td></tr>
+      <tr><td><code>grid_sealed_01</code></td><td><span class="tag r">NOT CHECKED</span> checked=0</td><td class="n">20</td></tr>
+      <tr><td><code>inv_sealed_01</code></td><td><span class="tag r">NOT CHECKED</span> checked=0</td><td class="n">15</td></tr>
+      <tr><td><code>trial_sealed_01</code></td><td><span class="tag r">NOT CHECKED</span> checked=0</td><td class="n">1</td></tr></table>
+      <p class="note r"><code>v4.0</code> 보존 커널은 기간 집계 저량–유량만 모델링하고 개별 전표 18장의 합산은 다루지 않습니다. 그래서 봉인 볼트 4개 모두에서 검사 자체가 돌지 않았습니다(<code>checked = 0</code>). 이 벤치마크의 정답은 전부 검색이 만들었습니다.</p></div>
+    <div class="card"><h3>검수자 메모</h3>
+      <p class="note" style="margin-top:0"><span class="tag a">검수자 계산</span> 모델당 질문은 <b>4개</b>입니다. <code>4/4</code> vs <code>3/4</code>는 질문 1개 차이이고, 검색군의 <code>100%</code>는 천장입니다.</p>
+      <p class="note">사양서 <code>V4-G6</code>은 기준선이 <code>30–70%</code>에 오도록 사전 보정하라고 했는데 실제 <code>MRZ</code>는 <code>75%</code>였습니다 — "non-saturated" 조건을 벗어났습니다.</p>
+      <p class="note"><code>trial_sealed_01 CTRL</code> 프롬프트가 <code>final_value</code>에 넣을 스칼라(<code>randomized = 150</code> vs <code>discontinued = 20</code>)를 지정하지 않아 14개 실행 전부가 <code>150</code>을 냈습니다. 모든 팔의 CTRL clean-pass가 똑같이 <code>75%</code>인 이유이며(false alarm <code>0.0%</code>), 이 문항은 팔을 가르지 못합니다.</p>
+      <p class="note">1회 추출 입력은 <code>630,932</code> tokens(볼트당 <code>157,733</code>)입니다. 손익분기 <code>Q* = 13.8–19.5</code>는 <code>N=100</code> Haystack의 <code>≈4.5</code>보다 3–4배 늦습니다.</p></div>
+  </div>
+</section>
+
+<section id="pilot">
+  <h2>③ Frontier EyeOpener / Vantage <code>--complement</code> 3-arm 블라인드 파일럿</h2>
+  <p class="sub">초안 작성 <code>Opus 5.6</code>(격리 세션 3개), 블라인드 채점 <code>Fable 5.2</code>. 사례당 20점 만점. 막대에 올리면 Vantage가 추가한 내용이 보입니다.</p>
+  <div class="grid g2">
+    <div><div class="chart" id="pilotChart"></div>
+      <div class="leg"><span><i style="background:#8A8478"></i><code>unaided_D0</code></span><span><i style="background:#B45309"></i><code>rev_placebo</code></span><span><i style="background:#0F766E"></i><code>rev_vantage</code></span></div></div>
+    <div>
+      <p class="note t" style="margin-top:0"><b>이긴 것.</b> <code>rev_vantage</code> <code>60/60</code>(평균 <code>20.0</code>) vs <code>unaided_D0</code> <code>54/60</code>(<code>18.0</code>) vs <code>rev_placebo</code> <code>54/60</code>(<code>18.0</code>). 3/3 전승, <code>cust1 +4</code>, clean control 오탐 <code>0/3</code>. placebo는 세 사례 모두 초안과 같은 점수(<code>+0.0</code>)라서, 이득이 "한 번 더 고쳤기 때문"이 아니라는 점은 이 설계가 잘 막았습니다.</p>
+      <p class="note r"><b>한계.</b> <span class="tag a">검수자 계산</span> 사례가 <b>3개</b>입니다. 3전 3승의 부호검정 단측 <code>p = 0.5³ = 0.125</code>로 유의하지 않습니다. <code>rev_vantage</code>는 세 사례 모두 만점(<code>20/20</code>)이라 천장에 닿아 차이의 크기를 잴 수 없고, 이득의 3분의 2(<code>+4 / +6</code>)가 <code>cust1</code> 한 사례에서 나왔습니다.</p>
+      <p class="note"><b>독립성.</b> 초안 작성자 1개 계열, 판정자 1개 계열(1인)입니다. 판정자 <code>Fable 5.2</code>는 이 대시보드 작성자와 같은 계열입니다. 두 번째 판정자·사람 판정·판정자 간 일치도는 없습니다. 파일럿으로 읽어야 하고, 확증 실험이 필요합니다.</p>
+    </div>
+  </div>
+</section>
+
+<section id="align">
+  <h2>④ <code>Stage-1</code> Value-Masked Alignment + Clopper–Pearson Decoy FDR</h2>
+  <p class="sub">LLM이 제안한 병합을 decoy로 시험해, 허위 승인율의 95% 상한(<code>UB95</code>)이 <code>0.20</code> 이하일 때만 원장에 적용합니다. 점 = 관측 허위 승인율, 막대 끝 = <code>UB95</code>.</p>
+  <div class="seg" data-g="al"><button data-v="cust1" class="on">OOS-v3.1 cust1 (72 tasks)</button><button data-v="hay">N=100 Haystack (1,515 tasks)</button></div>
+  <div class="chart" id="alChart"></div>
+  <div class="grid g2">
+    <p class="note t"><b>이긴 것.</b> 숫자 누출 <code>I2 = 0 / 4,550</code>, <code>Cost-0</code> 결과는 모든 실행에서 바이트 동일(<code>I1</code>). <code>cust1 same_entity</code>에서 라이브 LLM은 decoy를 <code>16/25</code>(<code>64.0%</code>, DS1214)·<code>17/28</code>(<code>60.7%</code>, GLM-5.4)나 허위 승인했는데, 게이트가 전부 막아 원장 변경은 <code>applied = 0</code>입니다.</p>
+    <p class="note r"><b>진 것 — 소표본 장벽.</b> 오답이 0건인 층도 통과하지 못했습니다: <code>Boreal basis_is_provenance</code> <code>0/1</code> → <code>UB95 = 0.95</code>, <code>cust1 same_measure</code> <code>0/3</code> → <code>0.632</code>. <span class="tag a">검수자 계산</span> 오답 0으로 <code>UB95 ≤ 0.20</code>에 닿으려면 한 층에 최소 <code>14</code>건이 필요합니다. 그리고 모든 층에서 <code>applied = 0</code>이므로, 이 단계가 지금까지 실제로 이어 준 병합은 <b>0건</b>입니다 — 안전성은 보였지만 수율은 보이지 못했습니다(크로스볼트 보정 필요).</p>
+  </div>
+</section>
+
+<section id="twins">
+  <h2>⑤ 안정성–민감도 역설과 라이브 <code>G4</code> Twins</h2>
+  <p class="sub">가로 = Placebo Repeat Jaccard, 세로 = Mutation Sensitivity (<code>v3.0</code>, Spearman <code>ρ = −1.00</code>). 오른쪽은 커널이 낡은 기간을 통과시킨 횟수의 <code>v3.1 → v4.0</code> 비교.</p>
+  <div class="grid g2">
+    <div>
+      <div class="seg" data-g="tw"><button data-v="all" class="on">Overall</button><button data-v="scale">scale_1000x</button><button data-v="sign">sign_flip</button><button data-v="unit">unit_family</button><button data-v="period">period_shift</button></div>
+      <div class="chart" id="twChart"></div>
+      <p class="note" id="twNote"></p>
+    </div>
+    <div>
+      <h3>Live <code>G4</code> twins</h3>
+      <div class="chart" id="g4Chart"></div>
+      <p class="note t"><code>v4.0</code> stale admitted by kernel = <code>0 / 54</code> (<code>0/27</code> + <code>0/27</code>, 95% UB ≤ <code>5.4%</code>; 모델별 <code>10.5%</code>). <code>v3.1</code>의 <code>0 / 25</code>(UB <code>11.3%</code>)보다 상한이 절반으로 좁혀졌습니다.</p>
+      <p class="note">모델 쪽 탐지는 DS1214 <code>24/27</code>, GLM-5.4 <code>27/27</code>입니다. 사양서 게이트 문구(<code>FyCySwap ≥ 23/24</code>, <code>DocHeaderShift 0/25</code>)에 대응하는 변조 종류별 분해는 받은 자료에 없습니다.</p>
+    </div>
+  </div>
+</section>
+
+<section id="oos">
+  <h2>⑥ <code>OOS-v3.0</code> vs <code>OOS-v3.1</code> 이중 블라인드 비교</h2>
+  <p class="sub">위: 팔별 점수. 아래: 원 보고서가 낸 95% 구간 — paired bootstrap 델타(4,000 resamples). 팔별 구간은 보고서에 없어 그리지 않았습니다.</p>
+  <div class="seg" data-g="oos"><button data-v="trap" class="on">Trap Recall %</button><button data-v="rub">Rubric /24</button><button data-v="ctrl">CTRL Clean-Pass %</button></div>
+  <div class="grid g2">
+    <div><div class="chart" id="oosChart"></div>
+      <div class="leg"><span><i style="background:#8A8478"></i>기준선</span><span><i style="background:#0B2A4A"></i><code>O_v20</code></span><span><i style="background:#991B1B"></i><code>O_v30</code> (회귀)</span><span><i style="background:#0F766E"></i><code>O_v31</code></span></div></div>
+    <div><div class="chart" id="forest"></div>
+      <div class="leg"><span><i style="background:#991B1B"></i>구간이 0 제외</span><span><i style="background:#8A8478"></i>0 포함</span><span><i style="background:#B45309"></i><code>[0.00, 0.00]</code> 천장 퇴화</span></div></div>
+  </div>
+  <p class="note r" id="oosNote"></p>
+  <div class="card" style="margin-top:14px"><h3>판정자 일치도 · 블라인드 누설 감사</h3><table id="audit"></table></div>
+</section>
+
+<section id="hay">
+  <h2>⑦ <code>N = 100</code> Multi-Hop Haystack 상각 곡선 <code>C(Q)</code> (<code>v3.1</code>)</h2>
+  <p class="sub">누적 LLM 입력 토큰. <code>MR-Z</code>는 질의마다 전체를 다시 읽고(<code>11</code> calls/Q), <code>O_v31</code>은 1회 인제스트(<code>296,030</code> input) 뒤 질의당 약 <code>1.9k</code>입니다.</p>
+  <div class="seg" data-g="hm"><button data-v="ds" class="on">DeepSeek 1214</button><button data-v="glm">GLM-5.4</button></div>
+  <label class="ck"><input type="checkbox" id="hout"> 인제스트 output <code>191,946</code> tokens도 더해 보기</label>
+  <div class="chart" id="hayChart"></div>
+  <input type="range" id="hq" min="1" max="50" value="10" aria-label="Q">
+  <div class="read" id="hayRead"></div>
+  <p class="note"><b>단서.</b> ① 트랩 포착은 두 팔 모두 <code>4/4</code> — 차이는 토큰과 bleed 1건뿐입니다. ② <code>v3.1</code> 커널 단독 결정론 포착은 <code>1/4</code>(<code>Kuroda</code>). ③ 실측은 모델당 2문항이고 그 뒤는 외삽입니다. ④ <code>v3.1</code>에 없던 retrieval-only 절제는 <code>v4.0</code>의 <code>LedgerScale-150</code>에서 생겼고, 결과는 "검색만으로 같은 점수"였습니다(②절). ⑤ <code>v4.0</code>에서 이 볼트는 저장 <code>861 → 943</code>, 생존율 <code>41.89%</code>, <code>balances CHECKED</code>(checked 1, near-miss 2, <code>multi_assumption_suppressed</code> 1)이지만, 결정론 포착 건수(<code>V4-G2</code>의 <code>≥ 2/4</code>)는 받은 자료에 없습니다.</p>
+</section>
+
+<section id="forensic">
+  <h2>⑧ 인제스트 병목 포렌식 (<code>v3.1</code> 부검 → <code>v4.0</code> 실측)</h2>
+  <p class="sub"><code>OOS-v3.1</code>에서 LLM이 낸 <code>M|</code> 줄이 어디서 사라졌는지, <code>v4.0</code>이 얼마나 되찾았는지, 그리고 사전 등록 기준에서 탈락한 <code>P4</code>.</p>
+  <div class="grid g2">
+    <div><h3>무음 소실 워터폴 (<code>OOS-v3.1</code>, pooled)</h3><div class="chart" id="fall"></div>
+      <p class="note r"><code>v3.1</code>: <code>842 / 2,399</code>(<code>35.1%</code>)가 원장 전에 버려졌고, <code>skipped_unit = 0 / 1,557</code> PASS는 생존자 편향이었습니다. <b><code>v4.0</code>:</b> 저장 <code>1,557 → 1,731</code>. <span class="tag a">검수자 계산</span> 순증 <code>+174</code>는 소실분 <code>842</code>의 <code>20.7%</code>로, 사양서 <code>V4-G2</code> 목표(<code>≥ 50%</code> 복구)에 못 미칩니다. Haystack도 <code>861 → 943</code>(<code>+82 / 490 = 16.7%</code>). pooled 생존율은 <code>37.96% → 36.8%</code>로 오히려 내려갔습니다(분모가 늘어서; 색인 건수는 약 <code>591 → 637</code>). 복구 건수의 직접 계수와 <code>cust1</code> 단독 생존율은 받은 자료에 없습니다.</p>
+      <table id="dom"></table></div>
+    <div><h3><code>P4</code> Target–Decoy Kill (unlicensed Buckingham-Π)</h3><div class="chart" id="fdr"></div>
+      <p class="note r">차원만 맞춘 곱 탐색의 FDR이 세 도메인 모두 <code>5%</code> kill 기준을 넘었습니다(<span class="tag a">검수자 계산</span> 기준의 <code>3.0× / 6.5× / 7.7×</code>). 판정: <b>PERMANENTLY KILLED</b> (빌드 전 폐기).</p>
+      <p class="note">이름 주의: <code>v3.0</code>의 <code>P4</code>(Denominator Blindness, <code>80.5%</code>로 생존)와 <code>v4.0</code> 부검의 <code>P4</code>(이 차트)는 다른 실험입니다.</p></div>
+  </div>
+</section>
+
+<section id="valve">
+  <h2>⑨ <code>onto-spearhead v0.1.0</code> 일방향 밸브 감사 요약</h2>
+  <p class="sub">기획 도구(<code>spearhead-mcp 2.3.0</code>)가 증거 원장을 읽기만 하고 쓰지 못하는지, 그리고 원장의 불일치를 계획이 지워 버리지 못하는지 본 계약 시험입니다.</p>
+  <div class="grid g2">
+    <div class="card"><table>
+      <tr><th>검사</th><th>결과</th></tr>
+      <tr><td>Unit / integration tests</td><td class="n"><span class="tag t">47 / 47</span></td></tr>
+      <tr><td>실제 MCP 통합 (<code>spearhead-mcp 2.3.0</code> + <code>onto</code>)</td><td class="n"><span class="tag t">3 / 3</span></td></tr>
+      <tr><td>Frame neutrality (기본 <code>in_effect = neutral</code>)</td><td class="n"><span class="tag t">6 / 6</span></td></tr>
+      <tr><td>중립 모드 벤처 용어 오염 (실 볼트 4개)</td><td class="n"><span class="tag t">0건</span></td></tr>
+      <tr><td><code>NOT_RUN</code> 세탁 방지</td><td class="n"><span class="tag t">4 / 4</span></td></tr>
+      <tr><td>볼트 내부 쓰기 거부</td><td class="n"><span class="tag t">4 / 4</span></td></tr>
+      <tr><td>원장 바이트 불변</td><td class="n"><span class="tag t">4 / 4</span></td></tr>
+      <tr><td>초안 없는 frontier 호출 → exit 3</td><td class="n"><span class="tag t">4 / 4</span></td></tr>
+      <tr><td>바이너리 / 외부 crate / unsafe</td><td class="n">3.58 MiB · 4 · 0</td></tr></table></div>
+    <div>
+      <h3>Anti-collapse (Haystack, seed dispute 3건, <code>balances CHECKED</code>)</h3>
+      <div class="chart" id="acChart"></div>
+      <p class="note t">불일치를 지운 계획은 보존율 <code>0.0</code>으로 <b>FAIL (exit 5)</b>, 불일치를 유지한 계획은 <code>1.0</code>으로 <b>PASS (exit 3)</b>. 두 경우 모두 <code>seed_lock = PASS</code>.</p>
+      <p class="note"><span class="tag a">검수자 메모</span> 이것은 "밸브가 새지 않는다"는 안전 계약의 확인입니다. 실 볼트 4개, anti-collapse 대조 1쌍 규모이고, 이 도구로 세운 계획이 더 낫다는 성과 증거는 아닙니다.</p>
+    </div>
+  </div>
+</section>
+
+<section id="collapse">
+  <h2>붕괴 시나리오와 방법론 가드레일</h2>
+  <p class="sub"><code>open-onto</code>가 실제로 졌거나, 수치가 주장만큼 강하지 않거나, 쓰면 안 되는 경계입니다. <code>[v4.0]</code> 표시는 이번 실측에서 나온 것입니다.</p>
+  <div class="seg" data-g="col"><button data-v="all" class="on">전체</button><button data-v="loss">손실·폐기</button><button data-v="caveat">방법론 단서</button><button data-v="boundary">사용 금지 경계</button></div>
+  <div id="colList">
+    <div class="item loss"><h3>[v4.0] 봉인 벤치마크에서 보존 커널의 한계 기여는 0</h3><p>LedgerScale-150에서 <code>Ov40</code>·<code>Ov40Vantage</code>는 검색만 쓴 <code>Orel</code>, 그리고 <code>Oplacebo</code>와 정확히 <code>4/4</code> 동률이고 F1 <code>1.000</code>도 placebo와 같습니다. 4개 볼트 모두 <code>balances NOT CHECKED (checked=0)</code>. <code>Ov40</code>은 <code>Orel</code>보다 질의 토큰을 약 53% 더 쓰고(<code>5,045</code> vs <code>3,299</code>), DS1214에서는 F1이 더 낮습니다(<code>0.932</code> vs <code>0.972</code>).</p><small>출처: v4.0 호스트 실측 JSON · 검수자 계산</small></div>
+    <div class="item boundary"><h3>[v4.0] 개별 전표·거래 단위 합산 문제에는 커널을 기대하지 말 것</h3><p>커널은 기간 집계 저량–유량만 모델링합니다. 전표 수십 장을 더해야 답이 나오는 과제에서는 검사가 아예 돌지 않고(<code>NOT CHECKED</code>) 검색 도구로만 동작합니다. 그 용도라면 <code>Orel</code>이 더 쌉니다.</p><small>출처: v4.0 호스트 실측 JSON</small></div>
+    <div class="item loss"><h3>[v4.0] <code>56-doc</code> 지연 후퇴와 바이너리 증가</h3><p><code>conserve</code> p50 <code>319.2 → 518.3 ms</code>(약 1.62배), p95 <code>588.5 ms</code>. 사양서 <code>V4-G5</code>는 "<code>319.2 ms</code>보다 빠를 것"이었으므로 이 절반은 미달입니다. Haystack도 <code>114.5 → 186.4 ms</code> p50로 느려졌습니다(p95 <code>236.1</code>, 250 ms 기준은 통과). 바이너리는 <code>16.38 → 18.68 MiB</code>로, <code>v2.0</code> 보고서의 <code>≤ 15 MiB</code> 예산에서 더 멀어졌습니다.</p><small>출처: v4.0 호스트 실측 JSON · v3.1 §2, §4</small></div>
+    <div class="item loss"><h3>[v4.0] 무음 소실 복구는 목표의 절반에 못 미침</h3><p>저장 <code>1,557 → 1,731</code>, 순증 <code>+174</code>는 소실 <code>842</code>건의 <code>20.7%</code>(목표 <code>≥ 50%</code>). pooled 생존율은 <code>37.96% → 36.8%</code>. <code>cust1 ≥ 45%</code> 달성 여부는 자료가 없습니다.</p><small>출처: v4.0 호스트 실측 JSON · 검수자 계산(순증 기준 역산)</small></div>
+    <div class="item caveat"><h3>[v4.0] Align 소표본 장벽 — 안전하지만 수율 0</h3><p><code>n = 1</code>(Boreal), <code>n = 3</code>(cust1 same_measure)은 오답 0건이어도 <code>UB95 &gt; 0.20</code>이라 승인되지 않았고, 전 층에서 <code>applied = 0</code>입니다. "허위 병합 100% 차단"은 아무것도 적용하지 않았기 때문에 자동으로 참입니다. 라이브 LLM 정렬 제안의 decoy 허위 승인율이 <code>60–64%</code>였다는 것 자체가 이 경로의 신뢰도가 낮다는 신호입니다.</p><small>출처: v4.0 호스트 실측 JSON · 검수자 판단</small></div>
+    <div class="item caveat"><h3>[v4.0] Vantage 파일럿은 <code>n = 3</code>, 천장, 단일 판정자</h3><p>3전 3승의 단측 <code>p = 0.125</code>. <code>rev_vantage</code>가 세 사례 모두 만점이라 효과 크기를 잴 수 없습니다. 판정자는 1개 계열 1인이고 이 대시보드 작성자와 같은 계열입니다.</p><small>출처: v4.0 호스트 실측 JSON · 검수자 계산</small></div>
+    <div class="item caveat"><h3>[v4.0] LedgerScale-150은 포화에 가깝고 문항이 4개</h3><p>기준선 <code>MRZ</code>가 <code>75%</code>로 사전 보정 범위(<code>30–70%</code>) 밖이고 검색군 5개가 모두 <code>100%</code> 천장입니다. <code>trial_sealed_01 CTRL</code>은 스칼라 미지정으로 전 팔이 <code>150</code>을 내 변별력이 없습니다. "검색군이 기준선을 이겼다"는 질문 1개 차이입니다.</p><small>출처: v4.0 호스트 실측 JSON · 사양서 V4-G6</small></div>
+    <div class="item caveat"><h3>[v4.0] <code>v4.0</code> 수치의 출처 한계</h3><p>작성 시점 저장소에 <code>v4.0</code> 벤치마크 보고서가 없어, 이 대시보드의 <code>v4.0</code> 수치는 프로젝트가 넘겨준 실측 JSON을 그대로 옮긴 것입니다. 검수자가 1차 파일로 대조하거나 재실행하지 않았습니다. <code>V4-G3</code>(증명 건전성) 등 일부 게이트는 자료가 없습니다.</p><small>출처: 검수자 확인</small></div>
+    <div class="item loss"><h3><code>OOS-v3.0</code> 회귀: 커널을 붙였더니 맨 프롬프트보다 나빠짐</h3><p><code>O_v30</code> <code>52.08%</code> vs <code>Z</code> <code>81.25%</code>(<code>−29.17 pp</code>, CI <code>[−50.0, −6.25]</code>), rubric <code>16.67</code>로 5개 팔 중 최하. 절단 교란(<code>6/6</code> vs <code>0/6</code>)은 실재하지만 오염 건을 빼도 <code>17.75</code>로 최하입니다.</p><small>출처: v3.0 §4.2–4.3</small></div>
+    <div class="item boundary"><h3>한 프롬프트에 들어가는 작은 말뭉치에는 쓰지 말 것</h3><p>8문서(<code>~35 KB</code>)에서는 <code>Z</code> 단일 패스가 이미 <code>100.0%</code>(<code>48/48</code>)입니다. <code>O_v31</code>은 trap recall 이득 <code>0.00 pp</code>, rubric <code>−0.58</code>(n.s.), CTRL false alarm은 <code>16.67%</code> vs <code>0.0%</code>.</p><small>출처: v3.1 §5.2</small></div>
+    <div class="item caveat"><h3><code>κ = 1.000</code>은 천장에서 정의되지 않음</h3><p><code>OOS-v3.1</code> trap 판정 <code>72/72</code>가 전부 같은 범주라 기대 일치도가 1, 즉 <code>κ = 0/0</code>입니다. 변별이 남아 있던 <code>OOS-v3.0</code>의 실제 값은 <code>κ = 0.661</code> / <code>0.516</code>입니다.</p><small>출처: v3.1 §5.2 · 검수자 계산</small></div>
+    <div class="item caveat"><h3>"0건"의 통계적 상한</h3><p><code>0/48</code> → 단측 95% 상한 <code>6.1%</code>, <code>0/25</code> → <code>11.3%</code>, <code>0/6</code> CTRL → <code>39.3%</code>. <code>v4.0</code>에서 <code>0/148</code> → <code>2.00%</code>, <code>0/54</code> → <code>5.4%</code>, <code>0/4,550</code> → <code>0.066%</code>로 좁혀졌지만 여전히 "0%"가 아니라 상한입니다.</p><small>출처: v3.1 §2–3 · v4.0 JSON · 검수자 계산</small></div>
+    <div class="item loss"><h3><code>OOS-v3.1</code>에서 <code>v3.1</code> 결정론 커널은 아무것도 잡지 못함</h3><p><code>gauge_conflicts = 0</code>, <code>pack chosen = 0</code>, <code>O9</code> discharge <code>0/12</code>. "parity restored"는 커널이 기여해서가 아니라 방해하지 않게 되어서입니다.</p><small>출처: v3.1 §5.1</small></div>
+    <div class="item caveat"><h3><code>N=100</code> Haystack: 정확도 우위 없음 · 외삽</h3><p>두 팔 모두 <code>4/4</code>, 결정론 <code>1/4</code>, 실측 2문항. 손익분기 <code>~5</code>는 입력 토큰만 — 인제스트 output <code>191,946</code>을 단순 합산하면 <code>Q* ≈ 7.4</code>(참고치). 트랩 4개는 프로젝트가 직접 심었습니다.</p><small>출처: v3.1 §4 · 검수자 계산</small></div>
+    <div class="item caveat"><h3><code>ρ = −1.00</code>은 점 3개</h3><p>순열 정확 p값 <code>0.167</code>(단측). <code>period_shift</code>에서는 <code>64.3 / 63.6 / 64.3%</code>로 순서가 없고 <code>sign_flip</code>은 분모 2입니다. 가설 단계로 읽어야 합니다.</p><small>출처: v3.0 §2 · 검수자 계산</small></div>
+    <div class="item boundary"><h3>표·송장·헤더 기간 문서(<code>cust1</code>형)는 아직 검증되지 않음</h3><p><code>v3.1</code>에서 <code>cust1</code> 생존율 <code>20.68%</code>, <code>222</code>행 탈락. <code>v4.0</code> 목표는 <code>≥ 45%</code>였지만 도메인별 실측이 없고 pooled는 <code>36.8%</code>입니다. 이 문서류에서 "충돌 0"은 "검사 못 함"일 수 있습니다.</p><small>출처: v3.1 §5.1 · 사양서 §0 · v4.0 JSON</small></div>
+    <div class="item loss"><h3>전체 문맥 2-pass 자기비평에는 rubric에서 짐</h3><p><code>v2.0</code> Mode B vs <code>Zplus56</code>: Small <code>0–0–3</code>(<code>−1.00</code>), Frontier <code>0–1–2</code>(<code>−0.83</code>, trap <code>−11.7 pp</code>). Mode A vs <code>Z+</code>: 두 티어 모두 <code>3–0–4</code>. 홈그라운드의 <code>Spearhead v2.1</code>에는 <code>−2.00</code>.</p><small>출처: v2.0 multidomain §2–4</small></div>
+    <div class="item caveat"><h3>블라인드와 판정자 독립성</h3><p><code>v2.0</code> 주 평가에서 <code>Fable 5.2</code> 판정자는 <code>56/69</code>(<code>81.2%</code>)로 시스템을 맞혔습니다(<code>blind_broken: true</code>). <code>OOS-v3.1</code>은 두 판정자 모두 <code>41.7%</code> vs chance <code>33.3%</code>. 판정자는 줄곧 같은 두 모델 계열이고 사람 판정은 없습니다.</p><small>출처: v2.0 §4 · v3.0 §4.1 · v3.1 §5.2</small></div>
+    <div class="item loss"><h3>사전 등록 기준으로 폐기된 가설들</h3><p><code>P4</code> unlicensed bilinear FDR <code>15.0–38.3%</code> → 영구 폐기. <code>v3.0</code>: <code>S(a)</code> AUC <code>0.5507</code> &lt; <code>sentence_length</code> <code>0.6169</code>; capture-recapture <code>pooled_ratio = 0.0273</code>; <code>H¹_obs ≡ 0</code>. 폐기를 공개한 것은 프로젝트의 강점입니다.</p><small>출처: v3.0 §1.2 · 사양서 §0</small></div>
+    <div class="item caveat"><h3><code>G1</code> / <code>G8</code> 게이트는 보기보다 얇음</h3><p><code>G1</code> pooled <code>50.79%</code>는 <code>≥ 50%</code>를 <code>0.79 pp</code> 차로 통과했고 대상은 dev 말뭉치입니다. <code>G8 = 0.7474</code>는 비율이라 <code>cust1 = 20.68%</code>여도 통과합니다.</p><small>출처: v3.1 §2, §5.1</small></div>
+    <div class="item caveat"><h3><code>v2.0</code> Mode B 재실행은 두 가지를 동시에 바꿈</h3><p><code>+3.50</code> / <code>+3.00</code> 상승은 코드 수정과 <code>k=16 → k=24</code>가 함께 들어간 결과입니다. Frontier trap recall은 <code>78.3% → 77.5%</code>.</p><small>출처: v2.0 multidomain §3 · 검수자 판단</small></div>
+    <div class="item boundary"><h3>규모 상한: 검증된 곳까지만</h3><p>LLM 종합은 <code>56</code>·<code>100</code>문서, 그리고 <code>v4.0</code>의 볼트당 <code>120</code>문서(총 <code>480</code>)까지만 시험됐습니다. <code>N = 5,000</code>은 합성 볼트의 엔진 지연뿐입니다.</p><small>출처: v2.0 §4 · v4.0 JSON</small></div>
+  </div>
+</section>
+
+<section id="v4">
+  <h2><code>v4.0</code> 사전 등록 게이트 대조 <span class="tag n" id="v4Status"></span></h2>
+  <p class="sub">사양서의 <code>V4-G1..G8</code> 목표와 받은 실측을 나란히 놓았습니다. 판정 칸은 <b>검수자가 받은 자료만으로 읽은 것</b>이며 프로젝트의 공식 판정이 아닙니다. 원자료는 문서 안 <code>&lt;script id="V4_DATA"&gt;</code> JSON에 들어 있습니다.</p>
+  <div class="card"><table>
+    <tr><th>Gate</th><th>사전 등록 목표</th><th>v4.0 실측</th><th>검수자 판정</th></tr>
+    <tr><td><code>V4-G1</code><br><small>Zero-Harm</small></td><td>기존 395 tests 무수정 통과 · 0 unsafe · 14 crates · <code>G3 0/148</code> · 56-doc 실충돌 7 유지</td><td><code>501/501</code> · unsafe 0 · crates 14 · <code>0/148</code> · 56-doc conflicts 7, ratio edges 169, holes 13 · MCP g3 tools 8</td><td><span class="tag t">충족</span><br><small>기존 395개 무수정 여부·CTRL Tension 수는 자료 없음</small></td></tr>
+    <tr><td><code>V4-G2</code><br><small>Recall Leap</small></td><td>842 소실의 ≥ 50% 복구 · cust1 ≥ 45% · Haystack ≥ 2/4 결정론 · 봉인 세트 결정론 재현 ≥ 40%</td><td>저장 +174 (20.7%, 역산) · pooled 36.8% · Haystack checked 1 · 봉인 4/4 <code>NOT CHECKED</code></td><td><span class="tag r">미달</span><br><small>cust1·Haystack 포착 수는 자료 없음</small></td></tr>
+    <tr><td><code>V4-G3</code><br><small>Proof Soundness</small></td><td>Fourier-Motzkin 오라클 1,000+ 계, 오답 0</td><td>—</td><td><span class="tag m">자료 없음</span></td></tr>
+    <tr><td><code>V4-G4</code><br><small>Period Provenance</small></td><td><code>HeaderPeriodShift 0/25</code> · <code>DocHeaderShift 0/25</code> · <code>FyCySwap ≥ 23/24</code></td><td>stale admitted <code>0/54</code> (UB 5.4%) · detected 24/27, 27/27</td><td><span class="tag t">충족</span><br><small>변조 종류별 분해는 자료 없음</small></td></tr>
+    <tr><td><code>V4-G5</code><br><small>Performance</small></td><td>Haystack <code>conserve</code> p95 &lt; 250 ms · 56-doc &lt; 319.2 ms</td><td>Haystack p95 <code>236.1</code> (vantage <code>209.8</code>) · 56-doc p50 <code>518.3</code> / p95 <code>588.5</code></td><td><span class="tag a">절반 충족</span><br><small>Haystack 통과 · 56-doc 미달</small></td></tr>
+    <tr><td><code>V4-G6</code><br><small>LedgerScale-150</small></td><td>비포화(기준선 30–70%) 다문서 집계에서 팔 비교</td><td>7-arm × 2모델 실행 · <code>MRZ</code> 75% · 검색군 100% · <code>Ov40 = Orel = Oplacebo</code></td><td><span class="tag r">커널 기여 미검출</span><br><small>기준선이 보정 범위 밖</small></td></tr>
+    <tr><td><code>V4-G7</code><br><small>EyeOpener-Blind</small></td><td>작성자 계열 밖 판정자 · 누설 0 · placebo 대비</td><td><code>60 / 54 / 54</code> of 60 · 3/3 · placebo +0.0 · clean control 오탐 0/3</td><td><span class="tag a">파일럿 통과·미확증</span><br><small>n = 3, p = 0.125</small></td></tr>
+    <tr><td><code>V4-G8</code><br><small>Honest Subtraction</small></td><td>한계 기여 0인 메커니즘은 릴리스 전 제거</td><td>LedgerScale에서 커널 한계 기여 0 관측</td><td><span class="tag m">자료 없음</span><br><small>절제·제거 내역 미제공</small></td></tr>
+  </table></div>
+</section>
+</main>
+<footer>
+  <b>출처:</b> <code>v2.0</code>–<code>v3.1</code> = 저장소 <code>docs/benchmarks/</code>의 실측 보고서 4건과 <code>docs/design/v40/V40_CONVERGED_MASTER_SPEC.md</code>. <code>v4.0.0</code>(<code>v4.0.0-freeze</code>, <code>1a2a796</code>, binary SHA-256 <code>783ada0b…164b4aa</code>)·<code>onto-spearhead v0.1.0</code>(SHA-256 <code>b8b39859…f761295</code>) = 프로젝트가 호스트에서 재서 제공한 실측 JSON. LedgerScale manifest <code>ef561822…abf950</code>, 파일럿 key <code>4a730024…50f73e52</code>.<br>
+  <b>독립성 공시:</b> 작성자는 <code>open-onto</code>를 구현하지 않았고 벤치마크를 다시 돌리지 않았습니다. 같은 모델 계열(<code>Fable 5.2</code>)이 블라인드 판정자였고(<code>v2.0</code>–<code>v3.1</code> 2인 중 1인, <code>v4.0</code> 파일럿 단독) 코드 리뷰어였습니다. <span class="tag a">검수자 계산</span>은 원자료에 없는 산술(정확 이항 상한, 부호검정·순열 p값, 역산 건수)입니다.
+</footer>
+<div id="tip" hidden></div>
+
+<script type="application/json" id="V4_DATA">
+{"status":"v4.0.0 HOST-MEASURED","provenance":"host-run JSON supplied by project; not re-run by the reviewer",
+"release":{"version":"onto 4.0.0","freeze_commit":"1a2a796","size_bytes":19587072,"binary_mib":18.68,"tests_passed":501,"tests_failed":0,"unsafe_blocks":0,"external_crates":14,"mcp_g3_tools":8,"demo_script_ratio":0.731},
+"spearhead":{"version":"0.1.0","size_mib":3.58,"tests_passed":47,"real_mcp":"3/3","external_crates":4,"unsafe_blocks":0},
+"haystack_n100":{"stored":943,"v31_stored":861,"index_survival_pct":41.89,"conserve_p50_ms":186.4,"conserve_p95_ms":236.1,"vantage_p50_ms":157.3,"vantage_p95_ms":209.8,"balances_checked":1,"near_miss":2,"multi_assumption_suppressed":1},
+"oos_v31_dev":{"stored":1731,"v31_stored":1557,"pooled_survival_pct":36.8},
+"g3":{"noise_docs":0,"total_docs":148,"ub95_pct":2.0},
+"g4":{"stale_admitted":0,"eval":54,"ub95_pct":5.4,"ds1214_detected":"24/27","glm54_detected":"27/27"},
+"doc56":{"conserve_p50_ms":518.3,"conserve_p95_ms":588.5,"v31_p50_ms":319.2,"gauge_conflicts":7,"ratio_edges":169,"holes":13},
+"align":{"i2_tasks":4550,"i2_leaks":0,"i1_cost0_identical":true,"applied":0},
+"pilot":{"unaided_D0":54,"rev_placebo":54,"rev_vantage":60,"max":60,"n_cases":3},
+"ledgerscale150":{"docs":480,"extract_input_tokens":630932,"arms":["MRZ","MRZ_Zcode","Orel","Orel_Zcode","Ov40","Ov40Vantage","Oplacebo"],
+"ds1214":{"exact":[3,3,4,4,4,4,4],"f1":[0.803,0.963,0.972,0.907,0.932,1.0,1.0],"tok":[14058.0,16571.6,3299.2,5972.8,5045.2,5789.2,5067.8],"qstar":[null,null,14.66,19.51,17.5,19.08,17.54]},
+"glm54":{"exact":[3,3,4,4,4,4,4],"f1":[0.96,0.994,0.994,0.932,1.0,1.0,1.0],"tok":[14750.5,17549.4,3282.1,6043.0,5058.0,5805.0,5075.9],"qstar":[null,null,13.75,18.11,16.27,17.63,16.3]}}}
+</script>
+<script>
+(function(){
+'use strict';
+const $=(s,r)=>(r||document).querySelector(s);
+const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+const code=s=>esc(s).replace(/`([^`]+)`/g,'<code>$1</code>').replace(/\*\*([^*]+)\*\*/g,'<b>$1</b>');
+const C={navy:'#0B2A4A',amber:'#B45309',teal:'#0F766E',red:'#991B1B',line:'#DDD7CD',mute:'#6B6459',gray:'#8A8478'};
+const fmt=n=>Math.round(n).toLocaleString('en-US');
+let V4={};try{V4=JSON.parse($('#V4_DATA').textContent)}catch(e){V4={}}
+const LS=V4.ledgerscale150||{arms:[]};
+
+const svg=(w,h,b)=>'<svg viewBox="0 0 '+w+' '+h+'" role="img">'+b+'</svg>';
+/* o.h = white halo so a label stays readable when it sits on a filled bar */
+const T=(x,y,s,o)=>{o=o||{};return '<text x="'+x+'" y="'+y+'" text-anchor="'+(o.a||'start')+'" fill="'+(o.f||C.navy)+'" font-size="'+(o.s||12)+'" font-weight="'+(o.w||400)+'"'+(o.h?' stroke="#fff" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke"':'')+'>'+esc(s)+'</text>'};
+const R=(x,y,w,h,f,t,x2)=>'<rect x="'+x+'" y="'+y+'" width="'+Math.max(w,0)+'" height="'+Math.max(h,0)+'" fill="'+f+'"'+(t?' data-t="'+esc(t)+'"':'')+' '+(x2||'')+'/>';
+const L=(a,b,c,d,s,x2)=>'<line x1="'+a+'" y1="'+b+'" x2="'+c+'" y2="'+d+'" stroke="'+(s||C.line)+'" '+(x2||'')+'/>';
+const DOT=(x,y,r,f,t,x2)=>'<circle cx="'+x+'" cy="'+y+'" r="'+r+'" fill="'+f+'"'+(t?' data-t="'+esc(t)+'"':'')+' '+(x2||'')+'/>';
+
+/* vertical bars, zero baseline always */
+function vbars(items,o){
+  const W=640,H=o.h||310,ml=52,mb=50,mt=24,pw=W-ml-14,ph=H-mt-mb,y=v=>mt+ph-v/o.max*ph;
+  let s='';
+  for(let i=0;i<=4;i++){const v=o.max*i/4;s+=L(ml,y(v),W-14,y(v))+T(ml-6,y(v)+4,o.tick?o.tick(v):v,{a:'end',s:11,f:C.mute})}
+  const bw=pw/items.length;
+  items.forEach((d,i)=>{
+    const x=ml+i*bw+bw*.16,w=bw*.68,cx=x+w/2;
+    if(d.gap)s+=L(ml+i*bw,mt,ml+i*bw,H-mb+34,C.line,'stroke-dasharray="3 3"');
+    if(d.v==null)s+=T(cx,y(0)-6,'n/a',{a:'middle',s:11,f:C.mute});
+    else s+=R(x,y(d.v),w,y(0)-y(d.v),d.c||C.navy,d.t)+T(cx,y(d.v)-6,d.lab||d.v,{a:'middle',w:600,s:11});
+    s+=T(cx,H-mb+16,d.l,{a:'middle',s:o.ls||11.5});
+    if(d.l2)s+=T(cx,H-mb+31,d.l2,{a:'middle',s:10.5,f:C.mute});
+  });
+  if(o.ref){const rc=o.ref.c||C.amber,rx=ml+(o.ref.from||0)*bw;
+    s+=L(rx,y(o.ref.v),W-14,y(o.ref.v),rc,'stroke-dasharray="6 4" stroke-width="1.5"');
+    if(o.ref.l)s+=T(W-16,y(o.ref.v)-5,o.ref.l,{a:'end',s:11,f:rc,w:700,h:1});}
+  if(o.groups)o.groups.forEach(g=>{s+=T(ml+(g[1]+g[2]/2)*bw,14,g[0],{a:'middle',s:12,w:700})});
+  return svg(W,H,s);
+}
+/* horizontal bars */
+function hbars(rows,o){
+  const W=640,rh=o.rh||34,ml=o.ml||190,mt=8,pw=W-ml-(o.mr||150),H=mt+rows.length*rh+8;
+  let s='';
+  rows.forEach((d,i)=>{const y=mt+i*rh,w=d.v/d.max*pw;
+    s+=T(ml-8,y+rh/2+4,d.l,{a:'end',s:11.5});
+    s+=R(ml,y+6,pw,rh-12,'#EFEBE4');
+    if(d.lost)s+=R(ml+w,y+6,d.lost/d.max*pw,rh-12,'#E7C9C9',d.lt);
+    s+=d.v>0?R(ml,y+6,w,rh-12,d.c||C.navy,d.t):L(ml+1,y+4,ml+1,y+rh-4,d.c||C.red,'stroke-width="3" data-t="'+esc(d.t||'')+'"');
+    s+=T(ml+pw+8,y+rh/2+4,d.lab,{s:11.5,w:600,f:d.c||C.navy});
+  });
+  return svg(W,H,s);
+}
+
+/* ---------- ledger ---------- */
+const WINS=[
+ ['Frontier Vantage `--complement` pilot','`rev_vantage 60/60` vs `unaided_D0 54/60` vs `rev_placebo 54/60` (+0.0); 3/3, `cust1 +4`','v4.0'],
+ ['Stage-1 decoy FDR gate','`I2 0 / 4,550` leaks; `I1` byte-identical; `16/25`·`17/28` 허위 병합 → `applied = 0`','v4.0'],
+ ['`G3` single-doc noise','`0 / 148` (95% UB ≤ `2.00%`)','v4.0'],
+ ['`G4` live twins stale admission','`0 / 54` (95% UB ≤ `5.4%`)','v4.0'],
+ ['Haystack warm p95','`conserve 236.1 ms`, `vantage 209.8 ms` (< 250 ms)','v4.0'],
+ ['LedgerScale-150 검색군 vs `MRZ`','`4/4` vs `3/4`; 질의 토큰 `−58.8% ~ −77.7%`','v4.0'],
+ ['Release hygiene','`501/501` tests, `0` unsafe, `14` frozen crates','v4.0'],
+ ['`onto-spearhead` 일방향 밸브','`47/47`, real MCP `3/3`, 오염 `0`, 원장 불변 `4/4`, anti-collapse `0.0` FAIL vs `1.0` PASS','v0.1.0'],
+ ['`crux` / `export --html` p50','`40.2×` / `14.1×` (`N=5,000`)','v3.0'],
+ ['Query-time input tokens (`N=100`)','`35.4× – 35.9×` fewer vs `MR-Z`','v3.1'],
+ ['Mode A trap recall (7 domains)','`91.1%` both tiers; Frontier fatal `0`','v2.0']];
+const LOSSES=[
+ ['LedgerScale-150 커널 기여','`Ov40`·`Ov40Vantage` = `Orel` = `Oplacebo` `4/4`; F1 `1.000` = placebo; `NOT CHECKED` 4/4 vaults','v4.0'],
+ ['`Ov40` 비용 vs `Orel`','`5,045` vs `3,299` tok/Q (+53%), 정확도 이득 0; DS1214 F1 `0.932` < `0.972`','v4.0'],
+ ['`56-doc` `conserve` 지연','`319.2 → 518.3 ms` p50 / `588.5` p95','v4.0'],
+ ['무음 소실 복구 (검수자 역산)','`+174 / 842` = `20.7%` vs 목표 `≥ 50%`; pooled survival `37.96 → 36.8%`','v4.0'],
+ ['Align small-n wall','`n=1`, `n=3`: 오답 0이어도 `UB95 > 0.20`; 전 층 `applied = 0`','v4.0'],
+ ['Frontier pilot 검정력','`n = 3`, 단측 `p = 0.125`; `rev_vantage` 20/20 천장; 판정자 1인','v4.0'],
+ ['`trial_sealed_01 CTRL` 모호성','스칼라 미지정 → 14 runs 전부 `150`; CTRL clean-pass 전 팔 `75%`','v4.0'],
+ ['Binary size','`16.38 → 18.68 MiB` (v2.0 예산 `≤ 15 MiB`)','v4.0'],
+ ['`OOS-v3.0` `O_v30 − Z`','`−29.17 pp` `[−50.0, −6.25]`; rubric 최하 `16.67`','v3.0'],
+ ['`OOS-v3.1` deterministic firing','`gauge_conflicts = 0`, `O9` `0 / 12`; ingest loss `842 / 2,399`','v3.1'],
+ ['Mode B vs `Zplus56`','Small `0–0–3`, Frontier `0–1–2` (`−11.7 pp`)','v2.0']];
+const rows3=a=>a.map(r=>'<tr><td>'+code(r[0])+'</td><td>'+code(r[1])+'</td><td style="color:#6B6459;white-space:nowrap">'+esc(r[2])+'</td></tr>').join('');
+$('#wins').innerHTML=rows3(WINS);$('#losses').innerHTML=rows3(LOSSES);
+
+/* ---------- ① evolution ---------- */
+const LAT=[['crux',3755.6,93.5,'40.2×'],['export --html',4066.4,287.4,'14.1×'],['view cuboid',127.3,79.1,'1.61×'],['search --ppr',43.5,30.8,'1.41×'],['search (no neighbors)',26.6,19.0,'1.40×']];
+const SURV=[['sov1',27.16,52.74,'#0B2A4A'],['anti1',5.31,37.44,'#0F766E'],['therm1',0.00,55.33,'#991B1B'],['56-doc (3-lineage)',29.55,38.54,'#8A8478']];
+const HELD=[['pharm1',50.09],['grid1',47.84],['cust1',20.68]];
+function evo(v){
+  let h='',leg='',note='';
+  if(v==='lat'){
+    const W=640,rh=46,ml=150,mt=26,pw=W-ml-70,H=mt+LAT.length*rh+12,x=ms=>ml+(Math.log10(ms)-1)/3*pw;
+    [10,100,1000,10000].forEach(t=>{h+=L(x(t),mt-4,x(t),H-10)+T(x(t),14,fmt(t)+' ms',{a:'middle',s:11,f:C.mute})});
+    LAT.forEach((d,i)=>{const y=mt+i*rh;
+      h+=T(ml-8,y+rh/2+2,d[0],{a:'end',s:12})
+       +R(ml,y+5,x(d[1])-ml,15,'#9DA9B7','onto 2.0.0 '+d[0]+' p50 = '+d[1]+' ms')
+       +R(ml,y+22,x(d[2])-ml,15,C.navy,'onto 3.0.0 '+d[0]+' p50 = '+d[2]+' ms ('+d[3]+')')
+       +T(x(d[1])+6,y+17,d[1],{s:10.5,f:C.mute})+T(x(d[2])+6,y+34,d[2]+'  ·  '+d[3],{s:11,w:700,f:C.teal});});
+    h=svg(W,H,h);
+    leg='<span><i style="background:#9DA9B7"></i><code>onto 2.0.0</code> p50</span><span><i style="background:#0B2A4A"></i><code>onto 3.0.0</code> p50</span><span>가로축은 <b>로그</b> 눈금 (막대 길이 비율 ≠ 배수)</span>';
+    note='<b>단서.</b> <code>N = 5,000</code> 합성 dense-cycle 볼트(warm p50)입니다. <code>40.2×</code>는 <code>v2.0</code>이 스스로 밝힌 병목 하나를 고친 값이고 나머지 연산은 <code>1.40×–1.61×</code>입니다. <code>v3.1</code>과 <code>v4.0</code>은 이 표를 다시 재지 않았습니다 — 이후 버전의 지연은 "conserve Latency" 보기에 있습니다.';
+  }else if(v==='cons'){
+    h=vbars([{l:'v3.0',v:324.7,t:'56-doc onto conserve wall-clock = 324.7 ms (v3.0)'},{l:'v3.1',v:319.2,t:'56-doc conserve = 319.2 ms (v3.1)'},{l:'v4.0 p50',v:518.3,c:C.red,t:'56-doc conserve p50 = 518.3 ms (v4.0) — v3.1 대비 약 1.62배'},{l:'v4.0 p95',v:588.5,c:C.red,t:'56-doc conserve p95 = 588.5 ms (v4.0)'},
+      {l:'v3.1',v:114.5,gap:1,t:'N=100 Haystack conserve = 114.5 ms (v3.1, 백분위 미표기)'},{l:'v4.0 p50',v:186.4,c:C.amber,t:'Haystack conserve p50 = 186.4 ms (v4.0)'},{l:'v4.0 p95',v:236.1,c:C.amber,t:'Haystack conserve p95 = 236.1 ms — 250 ms 기준 통과'},{l:'vantage p95',v:209.8,c:C.teal,t:'Haystack vantage p50 157.3 / p95 209.8 ms (589 tokens, 1 world, 6 gates)'}],
+      {max:700,h:330,ls:10.5,tick:x=>x+' ms',groups:[['56-doc 3-lineage',0,4],['N=100 Haystack',4,4]],ref:{v:250,c:C.navy,from:4}});
+    leg='<span><i style="background:#991B1B"></i>후퇴 (게이트 미달)</span><span><i style="background:#B45309"></i>느려졌지만 기준 안</span><span><i style="background:#0F766E"></i>신규 <code>vantage</code> 패스</span><span>남색 점선 = <code>V4-G5</code> Haystack p95 &lt; 250 ms</span>';
+    note='<b>후퇴.</b> <code>56-doc</code> <code>conserve</code>는 <code>319.2 → 518.3 ms</code> p50으로 느려졌습니다(새 <code>near</code>/<code>expect</code>/<code>vantage</code> 패스 비용). 사양서는 단일 <code>Index</code> 공유로 <code>v3.1</code>보다 <b>빨라질 것</b>을 요구했습니다. Haystack은 <code>250 ms</code> 기준을 넘지 않았지만 <code>114.5 → 186.4 ms</code>로 역시 느려졌습니다(<code>v3.1</code> 값의 백분위는 보고서에 없어 엄밀한 비교는 아님).';
+  }else if(v==='tests'){
+    h=vbars([{l:'v2.0',v:281,t:'281 passed / 0 failed'},{l:'v3.0',v:342,l2:'+61',t:'342 passed + 3 compile-fail doctests'},{l:'v3.1',v:395,l2:'+53',t:'395 passed + 3 compile-fail doctests'},{l:'v4.0',v:501,l2:'+106',c:C.teal,t:'501 passed / 0 failed (v4.0.0-freeze)'}],{max:600});
+    note='<b>단서.</b> 시험 수는 품질의 대리 지표일 뿐입니다 — <code>395</code>개가 모두 통과하던 <code>v3.1</code>에서 <code>35.1%</code> 무음 소실은 잡히지 않았습니다. <code>v4.0</code>은 <code>501/501</code>이지만 "기존 <code>395</code>개가 수정 없이 통과"(<code>V4-G1</code>)인지는 받은 자료로 확인할 수 없습니다. 별도 바이너리 <code>onto-spearhead v0.1.0</code>은 <code>47/47</code>입니다.';
+  }else if(v==='bin'){
+    h=vbars([{l:'v2.0',v:14.70,lab:'14.70',t:'15,411,200 bytes'},{l:'v3.0',v:15.83,lab:'15.83',t:'16,603,136 bytes',c:C.amber},{l:'v3.1',v:16.38,lab:'16.38',t:'17,172,480 bytes',c:C.amber},{l:'v4.0',v:18.68,lab:'18.68',l2:'+2.30',t:'19,587,072 bytes',c:C.red}],{max:20,tick:x=>x+' MiB',ref:{v:15}});
+    leg='<span>호박 점선 = <code>v2.0</code> 보고서의 예산 <code>≤ 15 MiB</code></span><span><i style="background:#B45309"></i>예산 초과</span><span><i style="background:#991B1B"></i>최대 증가폭</span>';
+    note='<b>단서.</b> <code>v2.0</code> 보고서는 <code>≤ 15 MiB</code> 예산을 명시했는데 이후 세 버전이 모두 넘었고, <code>v4.0</code>은 <code>18.68 MiB</code>로 한 번에 가장 크게(<code>+2.30</code>) 늘었습니다. 이후 문서에는 크기 예산이 없습니다. 외부 crate는 네 버전 모두 <code>14</code>개 고정입니다(<code>onto-spearhead</code>는 별도 <code>3.58 MiB</code>, crate 4개).';
+  }else{
+    const W=640,H=330,ml=46,mt=28,mb=30,ph=H-mt-mb,X=[130,330,520],y=p=>mt+ph-p/70*ph;
+    for(let p=0;p<=70;p+=10)h+=L(ml,y(p),W-14,y(p))+T(ml-6,y(p)+4,p+'%',{a:'end',s:11,f:C.mute});
+    ['v3.0 (frozen)','v3.1','v4.0'].forEach((t,i)=>{h+=T(X[i],16,t,{a:'middle',w:700,s:12.5})});
+    h+=L(ml,y(50),X[1]+30,y(50),C.teal,'stroke-dasharray="6 4"')+L(X[2]-70,y(45),W-14,y(45),C.amber,'stroke-dasharray="5 4"');
+    SURV.forEach(d=>{h+=L(X[0],y(d[1]),X[1],y(d[2]),d[3],'stroke-width="2"')+DOT(X[0],y(d[1]),5,d[3],d[0]+' v3.0 Index survival = '+d[1].toFixed(2)+'%')+DOT(X[1],y(d[2]),5,d[3],d[0]+' v3.1 = '+d[2].toFixed(2)+'% (dev replay) · v4.0 값은 자료 없음')});
+    h+=L(X[1]+50,y(37.96),X[2],y(36.8),C.amber,'stroke-width="2.5"')+DOT(X[1]+50,y(37.96),6,'#fff','held-out OOS-v3.1 pooled, v3.1 = 37.96% (1,557 stored)','stroke="'+C.amber+'" stroke-width="2.5"')+DOT(X[2],y(36.8),6,C.amber,'OOS-v3.1 pooled, v4.0 = 36.8% (1,731 stored) — 비율은 하락, 색인 건수는 약 591 → 637')+T(X[2]+10,y(36.8)+15,'36.8 pooled',{s:11,w:700,f:C.amber,h:1});
+    HELD.forEach(d=>{h+=DOT(X[1]+50,y(d[1]),4,'#fff',d[0]+' (held-out, v3.1) = '+d[1].toFixed(2)+'%','stroke="'+C.amber+'" stroke-width="2"')});
+    h+=DOT(X[2],y(41.89),6,C.navy,'N=100 Haystack Index survival, v4.0 = 41.89% (943 stored)')+T(X[2]+10,y(41.89)+4,'41.89 Haystack',{s:11,w:700,h:1});
+    h+=T(ml+4,y(50)-5,'G1 gate ≥ 50% pooled (실측 50.79%)',{s:10.5,f:C.teal,h:1})+T(W-16,y(45)-6,'V4-G2 목표: cust1 ≥ 45% — 실측 자료 없음',{a:'end',s:10.5,f:C.amber,w:700,h:1});
+    h=svg(W,H,h);
+    leg=SURV.map(d=>'<span><i style="background:'+d[3]+'"></i><code>'+d[0]+'</code> '+d[1].toFixed(2)+' → '+d[2].toFixed(2)+'%</span>').join('')+'<span><i style="background:#fff;border:2px solid #B45309;border-radius:50%"></i>held-out <code>OOS-v3.1</code>: pharm1 50.09 · grid1 47.84 · cust1 20.68 · pooled 37.96 → <b>36.8%</b></span>';
+    note='<b>단서.</b> 실선은 <code>v3.1</code>이 고치려던 개발용 말뭉치의 재생(in-sample)이고 <code>v4.0</code> 재생값은 받은 자료에 없습니다. held-out pooled는 <code>v4.0</code>에서 <code>37.96% → 36.8%</code>로 <b>내려갔습니다</b>: 저장 건수가 <code>1,557 → 1,731</code>로 늘었지만 새로 살아난 레코드 대부분이 색인까지는 가지 못했다는 뜻입니다(색인 건수 약 <code>591 → 637</code>, 검수자 역산). <code>cust1 ≥ 45%</code> 목표의 달성 여부는 확인되지 않았습니다.';
+  }
+  $('#evoChart').innerHTML=h;$('#evoLeg').innerHTML=leg;$('#evoNote').innerHTML=note;
+}
+
+/* ---------- ② LedgerScale-150 ---------- */
+let lsm='ds1214',lsk='exact';
+const LSC=[C.gray,C.gray,C.navy,C.navy,C.teal,C.teal,C.amber];
+const LSN={exact:'<b>동률.</b> 검색군 5개가 모두 <code>4/4</code>, Map-Reduce 2개가 <code>3/4</code>입니다. <code>v4.0</code> 커널을 넣은 팔(<code>Ov40</code>, <code>Ov40Vantage</code>)은 검색만 쓴 <code>Orel</code>, 그리고 <code>Oplacebo</code>와 구별되지 않습니다. 불일치 보존(<code>q1_inconsistency_preserved</code>)은 7개 팔 모두 <code>100%</code>입니다.',
+ f1:'<b>문서 집합 F1.</b> <code>Ov40Vantage</code>의 <code>1.000</code>은 <code>Oplacebo</code>의 <code>1.000</code>과 같습니다. DS1214에서 <code>Ov40</code>(<code>0.932</code>)은 <code>Orel</code>(<code>0.972</code>)보다 <b>낮고</b>, GLM-5.4에서는 <code>1.000</code> vs <code>0.994</code>입니다. 세로축은 0에서 시작합니다.',
+ tok:'<b>이긴 것과 그 값.</b> 검색군은 <code>MRZ</code> 대비 질의 입력 토큰을 <code>−58.8% ~ −77.7%</code> 줄였습니다(막대 아래 수치; <code>Orel_Zcode</code>는 <code>MRZ_Zcode</code> 대비). 가장 싼 팔은 커널이 없는 <code>Orel</code>이고, 커널 팔(<code>Ov40</code>, <code>Ov40Vantage</code>)은 그보다 약 53–77% 더 씁니다.',
+ qstar:'<b>손익분기.</b> 볼트당 1회 추출 <code>157,733</code> tokens를 회수하려면 같은 볼트에 <code>13.8–19.5</code>번 질의해야 합니다. 그보다 적게 물을 볼트라면 Map-Reduce가 더 쌉니다. 기준선 팔에는 Q*가 없습니다(n/a).'};
+function ls(){
+  const D=LS[lsm];if(!D)return;
+  const items=LS.arms.map((a,i)=>{const z=/Zcode/.test(a),base=D.tok[z?1:0],red=((D.tok[i]/base-1)*100).toFixed(1)+'%';
+    const tt=a+' · '+lsm+' — exact '+D.exact[i]+'/4 · F1 '+D.f1[i].toFixed(3)+' · '+D.tok[i].toLocaleString('en-US')+' tok/Q'+(i>1?' ('+red+')':'')+(D.qstar[i]!=null?' · Q* '+D.qstar[i]:'')+' · CTRL clean-pass 75% · false alarm 0.0%';
+    const o={l:a,c:LSC[i],t:tt,gap:i===2||i===4||i===6};
+    if(lsk==='exact'){o.v=D.exact[i]*25;o.lab=D.exact[i]+'/4';o.l2=o.v+'%'}
+    else if(lsk==='f1'){o.v=D.f1[i];o.lab=D.f1[i].toFixed(3)}
+    else if(lsk==='tok'){o.v=D.tok[i];o.lab=fmt(D.tok[i]);o.l2=i>1?red:'baseline'}
+    else{o.v=D.qstar[i];o.lab=D.qstar[i]!=null?D.qstar[i].toFixed(2):''}
+    return o});
+  const mx={exact:100,f1:1,tok:20000,qstar:24}[lsk];
+  $('#lsChart').innerHTML=vbars(items,{max:mx,h:330,ls:10.5,tick:x=>lsk==='exact'?x+'%':lsk==='f1'?x.toFixed(2):lsk==='tok'?fmt(x):x});
+  $('#lsNote').innerHTML=LSN[lsk];
+}
+
+/* ---------- ③ pilot ---------- */
+const PI=[['Haystack Boreal/Helios',19,19,20,'Boreal의 검증 방식 변화(2023 실물 일련번호 집계 → 2024 보고값)를 열린 게이트로 표면화'],['OOS-v3.1 cust1',16,16,20,'D0·Placebo는 Finding A를 무조건 종결(residual 0), Vantage는 싱가포르 무가공 미검증 게이트를 조건으로 남김'],['OOS-v3.1 grid1',19,19,20,'Docket RQ-2026-0412 잠정 적격(계량기 검증 대기)을 열린 게이트로 표면화, clean control은 유지'],['Mean (n = 3)',18,18,20,'합계 54/60 · 54/60 · 60/60']];
+function pilot(){
+  const W=640,H=310,ml=40,mt=20,mb=48,pw=W-ml-14,ph=H-mt-mb,y=v=>mt+ph-v/20*ph,gw=pw/4,cols=[C.gray,C.amber,C.teal],nm=['unaided_D0','rev_placebo','rev_vantage'];
+  let s='';
+  for(let v=0;v<=20;v+=5)s+=L(ml,y(v),W-14,y(v))+T(ml-6,y(v)+4,v,{a:'end',s:11,f:C.mute});
+  PI.forEach((d,i)=>{const x0=ml+i*gw+gw*.12,bw=gw*.76/3,cx=ml+i*gw+gw/2;
+    if(i===3)s+=L(ml+i*gw,mt,ml+i*gw,H-mb+36,C.line,'stroke-dasharray="3 3"');
+    for(let k=0;k<3;k++){const v=d[k+1],x=x0+k*bw;s+=R(x+2,y(v),bw-4,y(0)-y(v),cols[k],nm[k]+' · '+d[0]+' = '+v+' / 20 — '+d[4])+T(x+bw/2,y(v)-5,v,{a:'middle',s:11.5,w:600})}
+    s+=T(cx,H-mb+16,d[0],{a:'middle',s:11,w:i===3?700:400})+T(cx,H-mb+32,'vantage +'+(d[3]-d[1])+' · placebo +0',{a:'middle',s:10.5,f:C.mute})});
+  $('#pilotChart').innerHTML=svg(W,H,s);
+}
+
+/* ---------- ④ align FDR ---------- */
+const AL={cust1:[['DS1214','same_entity',16,25,.798],['GLM-5.4','same_entity',17,28,.762],['DS1214','same_measure',0,3,.632],['GLM-5.4','same_measure',0,3,.632],['DS1214','basis_is_provenance',0,0,1],['GLM-5.4','basis_is_provenance',0,0,1]],
+ hay:[['DS1214','same_entity',2,13,.410],['GLM-5.4','same_entity',2,13,.410],['DS1214','basis_is_provenance',0,1,.95],['GLM-5.4','basis_is_provenance',0,1,.95],['DS1214','same_measure',0,0,1],['GLM-5.4','same_measure',0,0,1]]};
+function align(k){
+  const D=AL[k],W=640,rh=38,ml=215,mt=34,pw=W-ml-175,H=mt+D.length*rh+8,x=p=>ml+p*pw;
+  let s='';
+  [0,.2,.4,.6,.8,1].forEach(p=>{s+=L(x(p),mt-4,x(p),H-6)+T(x(p),14,Math.round(p*100)+'%',{a:'middle',s:10.5,f:C.mute})});
+  s+=L(x(.2),mt-8,x(.2),H-4,C.navy,'stroke-width="1.5" stroke-dasharray="6 4"')+T(x(.2)+5,27,'승인 기준 UB95 ≤ 0.20',{s:10.5,w:700,h:1});
+  D.forEach((d,i)=>{const y=mt+i*rh+rh/2,obs=d[3]?d[2]/d[3]:null,col=d[2]>0?C.red:C.amber;
+    const tt=d[0]+' · '+d[1]+': false accepts '+d[2]+'/'+d[3]+(obs!=null?' ('+(obs*100).toFixed(1)+'%)':' (시험 0건)')+' · UB95 = '+d[4].toFixed(3)+' > 0.20 → 차단, applied = 0';
+    s+=T(ml-10,y+4,d[0]+' · '+d[1],{a:'end',s:11.5})
+      +L(x(obs||0),y,x(d[4]),y,col,'stroke-width="4" data-t="'+esc(tt)+'"')+L(x(d[4]),y-7,x(d[4]),y+7,col,'stroke-width="2"');
+    if(obs!=null)s+=DOT(x(obs),y,6,col,tt);
+    s+=T(ml+pw+10,y+4,d[2]+'/'+d[3]+(obs!=null?' = '+(obs*100).toFixed(1)+'%':'')+' · UB '+d[4].toFixed(3),{s:10.5,w:600,f:col})});
+  $('#alChart').innerHTML=svg(W,H,s);
+}
+
+/* ---------- ⑤ twins ---------- */
+const TW=[
+ {n:'DeepSeek 1214',j:.414,ex:'20.0%',c:C.navy,all:[82.5,'n = 40'],scale:[100.0,'12/12'],sign:[100.0,'2/2'],unit:[83.3,'10/12'],period:[64.3,'9/14']},
+ {n:'GLM-5.4',j:.525,ex:'19.4%',c:C.teal,all:[78.1,'n = 32'],scale:[90.0,'9/10'],sign:[100.0,'2/2'],unit:[77.8,'7/9'],period:[63.6,'7/11']},
+ {n:'Qwen 3.8 27B',j:.654,ex:'32.5%',c:C.red,all:[67.5,'n = 40'],scale:[75.0,'9/12'],sign:[100.0,'2/2'],unit:[58.3,'7/12'],period:[64.3,'9/14']}];
+const TWN={all:'<span class="tag a">검수자 계산</span> 점이 <b>3개</b>입니다. <code>n = 3</code>에서 완전 역순이 우연히 나올 확률은 <code>1/6 ≈ 0.167</code>(단측)이라 <code>ρ = −1.00</code>은 유의하지 않습니다. 관찰된 패턴이지 확립된 법칙이 아닙니다.',
+ scale:'<code>scale_1000x</code>: 역순 유지(<code>100.0 / 90.0 / 75.0%</code>). 분모 <code>10–12</code>.',
+ sign:'<code>sign_flip</code>: 세 계통 모두 <code>2/2</code> — 분모가 2라 아무것도 가르지 못합니다.',
+ unit:'<code>unit_family</code>: 역순 유지(<code>83.3 / 77.8 / 58.3%</code>). 분모 <code>9–12</code>.',
+ period:'<code>period_shift</code>: <code>64.3 / 63.6 / 64.3%</code> — 역설이 <b>사라집니다</b>. 세 계통이 똑같이 못 봅니다.'};
+function twins(k){
+  const W=640,H=340,ml=52,mt=16,mb=44,pw=W-ml-20,ph=H-mt-mb,x=j=>ml+(j-.35)/.35*pw,y=p=>mt+ph-(p-50)/50*ph;
+  let s='';
+  for(let p=50;p<=100;p+=10)s+=L(ml,y(p),W-20,y(p))+T(ml-6,y(p)+4,p+'%',{a:'end',s:11,f:C.mute});
+  for(let j=.35;j<=.701;j+=.05)s+=L(x(j),mt,x(j),H-mb)+T(x(j),H-mb+15,j.toFixed(2),{a:'middle',s:11,f:C.mute});
+  s+=T(ml+pw/2,H-8,'Placebo Repeat Jaccard (S) →',{a:'middle',s:11.5,f:C.mute})+T(ml+4,mt+12,'↑ Mutation Sensitivity (R) · 세로축 50%에서 시작',{s:11,f:C.mute,h:1});
+  s+='<polyline fill="none" stroke="'+C.line+'" stroke-width="2" stroke-dasharray="5 4" points="'+TW.map(d=>x(d.j)+','+y(d[k][0])).join(' ')+'"/>';
+  TW.forEach((d,i)=>{s+=DOT(x(d.j),y(d[k][0]),8,d.c,d.n+' — Jaccard '+d.j.toFixed(3)+' · sensitivity '+d[k][0].toFixed(1)+'% ('+d[k][1]+') · placebo exact match '+d.ex)
+    +T(x(d.j),y(d[k][0])+(i===2?24:-14),d.n+'  '+d[k][0].toFixed(1)+'%',{a:'middle',s:11.5,w:600,f:d.c,h:1})});
+  $('#twChart').innerHTML=svg(W,H,s);$('#twNote').innerHTML=TWN[k];
+}
+$('#g4Chart').innerHTML=hbars([
+ {l:'v3.1 FyCySwap detected',v:23,max:24,c:C.gray,lab:'23 / 24 (95.8%)',t:'v3.1: DeepSeek 11/12 + GLM-5.4 12/12'},
+ {l:'v3.1 stale admitted',v:0,max:25,c:C.gray,lab:'0 / 25 · UB 11.3%',t:'v3.1 HeaderPeriodShift stale admitted 0/25'},
+ {l:'v4.0 detected · DS1214',v:24,max:27,c:C.teal,lab:'24 / 27 (88.9%)',t:'v4.0 live twins: DS1214 detected 24/27'},
+ {l:'v4.0 detected · GLM-5.4',v:27,max:27,c:C.teal,lab:'27 / 27 (100%)',t:'v4.0 live twins: GLM-5.4 detected 27/27'},
+ {l:'v4.0 stale admitted',v:0,max:54,c:C.navy,lab:'0 / 54 · UB 5.4%',t:'v4.0 kernel stale admission 0/54 (0/27 + 0/27), Clopper–Pearson 95% UB 5.4%'}],{});
+
+/* ---------- ⑥ OOS ---------- */
+const ARMS=[['Z',81.25,21.17,66.67,C.gray],['Z+',70.83,19.08,66.67,C.gray],['ZSWARM',58.33,17.75,41.67,C.gray],['O_v20',52.08,18.25,91.67,C.navy],['O_v30',52.08,16.67,58.33,C.red],
+ ['Z',100.0,23.08,100.0,C.gray,1],['Zplus',100.0,22.50,100.0,C.gray],['O_v31',100.0,22.50,83.33,C.teal]];
+const DEL={trap:[['v3.0  O_v30 − Z',-29.17,-50.0,-6.25],['v3.0  O_v30 − Z+',-18.75,-37.5,-2.08],['v3.0  O_v30 − ZSWARM',-6.25,-33.33,22.92],['v3.0  O_v30 − O_v20',0,-22.92,22.92],['v3.1  O_v31 − Z',0,0,0],['v3.1  O_v31 − Zplus',0,0,0]],
+ rub:[['v3.0  O_v30 − Z',-4.50,-8.08,-0.83],['v3.0  O_v30 − Z+',-2.42,-6.17,1.00],['v3.0  O_v30 − ZSWARM',-1.08,-4.42,2.42],['v3.0  O_v30 − O_v20',-1.58,-5.50,1.92],['v3.1  O_v31 − Z',-0.58,-1.58,0.50],['v3.1  O_v31 − Zplus',0,-1.17,1.08]]};
+const OOSN={trap:'<b>회귀와 교란.</b> <code>OOS-v3.0</code>에서 <code>O_v30</code>은 <code>52.08%</code>로 <code>Z</code>(<code>81.25%</code>)에 <code>−29.17 pp</code> 졌고 동결된 <code>O_v20</code>과 같았습니다. 절단 교란은 실재하지만(<code>6/6</code> vs <code>0/6</code>, <code>r = 0.8453</code>) 오염 5건을 빼도 <code>O_v30</code>은 <code>17.75</code>로 최하입니다. <code>OOS-v3.1</code>의 <code>100.0%</code>(<code>48/48</code>)는 세 팔이 모두 찍은 천장입니다. <span class="tag a">검수자 계산</span> <code>48/48</code>의 단측 95% 하한은 <code>93.9%</code>.',
+ rub:'<b>Rubric.</b> <code>OOS-v3.0</code>: <code>Z 21.17</code> · <code>Z+ 19.08</code> · <code>O_v20 18.25</code> · <code>ZSWARM 17.75</code> · <code>O_v30 16.67</code>(최하). <code>OOS-v3.1</code>: <code>Z 23.08</code> · <code>Zplus 22.50</code> · <code>O_v31 22.50</code>; <code>O_v31 − Z = −0.58</code> <code>[−1.58, +0.50]</code>(n.s.) — "동등"이지 "우위"가 아닙니다.',
+ ctrl:'<b>CTRL.</b> <code>OOS-v3.0</code>에서 clean-pass 최고는 동결된 <code>O_v20</code>(<code>91.67%</code>)이고 <code>O_v30</code>은 <code>58.33%</code>입니다. <code>OOS-v3.1</code>에서는 <code>O_v31</code>만 false alarm이 있습니다(<code>16.67%</code>, 1건). 팔당 CTRL 평가는 <code>12</code>건입니다.'};
+function oos(v){
+  const idx={trap:1,rub:2,ctrl:3}[v],mx=v==='rub'?24:100;
+  $('#oosChart').innerHTML=vbars(ARMS.map(a=>({l:a[0],v:a[idx],c:a[4],gap:a[5],lab:a[idx].toFixed(2).replace(/\.00$/,'.0')+(v==='rub'?'':'%'),t:a[0]+' — trap '+a[1]+'% · rubric '+a[2]+'/24 · CTRL clean-pass '+a[3]+'%'})),{max:mx,h:330,groups:[['OOS-v3.0 (60 briefs, K=5)',0,5],['OOS-v3.1 (36 briefs, K=3)',5,3]],tick:x=>v==='rub'?x:x+'%'});
+  const k=v==='rub'?'rub':'trap',D=DEL[k],lo=k==='rub'?-9:-55,hi=k==='rub'?3:30,W=640,rh=38,ml=170,mt=30,pw=W-ml-130,H=mt+D.length*rh+10,x=d=>ml+(d-lo)/(hi-lo)*pw;
+  let s=T(ml,14,k==='rub'?'Paired Δ Rubric (/24), 95% CI':'Paired Δ Trap Recall (pp), 95% CI',{s:12,w:700});
+  s+=L(x(0),mt-6,x(0),H-6,C.navy,'stroke-width="1.5"')+T(x(0),mt-9,'0',{a:'middle',s:10.5,f:C.mute});
+  D.forEach((d,i)=>{const y=mt+i*rh+rh/2,deg=d[2]===0&&d[3]===0,col=deg?C.amber:(d[3]<0?C.red:C.gray),u=k==='rub'?'':' pp';
+    const tt=d[0].replace(/\s+/g,' ')+': '+d[1].toFixed(2)+u+' ['+d[2].toFixed(2)+', '+d[3].toFixed(2)+']'+(deg?' — 모든 팔이 100% 천장이라 구간이 퇴화':'');
+    s+=T(ml-10,y+4,d[0],{a:'end',s:11.5})+L(x(d[2]),y,x(d[3]),y,col,'stroke-width="3" data-t="'+esc(tt)+'"')+L(x(d[2]),y-6,x(d[2]),y+6,col,'stroke-width="2"')+L(x(d[3]),y-6,x(d[3]),y+6,col,'stroke-width="2"')+DOT(x(d[1]),y,6,col,tt)
+      +T(ml+pw+8,y+4,d[1].toFixed(2)+' ['+d[2]+', '+d[3]+']',{s:10.5,f:col,w:600});
+    if(i===3)s+=L(10,y+rh/2,W-6,y+rh/2,C.line,'stroke-dasharray="3 3"');});
+  $('#forest').innerHTML=svg(W,H,s);$('#oosNote').innerHTML=OOSN[v];
+}
+$('#audit').innerHTML='<tr><th>항목</th><th>OOS-v3.0</th><th>OOS-v3.1</th><th>검수자 메모</th></tr>'+[
+ ['Rubric Pearson `r`','`0.9702`','`0.7954`','천장 근처 범위 제한으로 하락'],
+ ['Trap verdict agreement','`84.2%` (`κ = 0.661`, `n = 120`)','`100.0%` (`72/72`, `κ = 1.000`)','모든 판정이 한 범주면 `κ = 0/0` **정의 불가**'],
+ ['CTRL verdict agreement','`76.7%` (`κ = 0.516`)','`100.0%` (`18/18`)','v3.0의 `κ = 0.516`은 중간 수준'],
+ ['Blind-leak (guess accuracy)','Opus `25.0%`, Fable `15.0%`, 합 `20.0%` (`24/120`); chance `20.0%`','Opus `41.7%`, Fable `41.7%` (`15/36`); chance `33.3%`','v3.1은 두 판정자 모두 우연보다 높음(`1.06σ` 이내). v2.0은 Fable `56/69` (`81.2%`, `blind_broken: true`)'],
+ ['Truncation / corruption','`O_v30` `Q1` `6/6` 절단, GLM `5`건 한국어 오염','`0/36` 절단, `0/36` 오염','v3.0 비교는 팔 간 프롬프트 길이가 불균형'],
+ ['Anti-leak scrub hits','`0 / 60`','`0 / 36`','—']
+].map(r=>'<tr>'+r.map(c=>'<td>'+code(c)+'</td>').join('')+'</tr>').join('');
+
+/* ---------- ⑦ haystack ---------- */
+const HAY={ds:{mr:67720,o:1911,x:'35.4×',n:'DeepSeek 1214',src:'135,441 / 2 Qs vs 3,821 / 2 Qs'},glm:{mr:68246,o:1903,x:'35.9×',n:'GLM-5.4',src:'136,492 / 2 Qs vs 3,805 / 2 Qs'}},ING=296030,OUT=191946;
+let hm='ds';
+function hay(){
+  const m=HAY[hm],ing=ING+($('#hout').checked?OUT:0),Q=+$('#hq').value,W=640,H=330,ml=58,mt=16,mb=38,pw=W-ml-18,ph=H-mt-mb,ym=3500000,x=q=>ml+q/50*pw,y=v=>mt+ph-v/ym*ph,qs=ing/(m.mr-m.o);
+  let s='';
+  for(let v=0;v<=ym;v+=500000)s+=L(ml,y(v),W-18,y(v))+T(ml-6,y(v)+4,(v/1e6).toFixed(1)+'M',{a:'end',s:11,f:C.mute});
+  for(let q=0;q<=50;q+=5)s+=T(x(q),H-mb+15,q,{a:'middle',s:11,f:C.mute});
+  s+=T(ml+pw/2,H-6,'누적 질의 수 Q →',{a:'middle',s:11.5,f:C.mute});
+  s+=R(x(2),mt,x(50)-x(2),ph,'#FBF7EE','Q > 2 구간은 실측 2문항에서 선형 외삽한 값입니다');
+  s+=T(x(26),mt+ph-8,'Q > 2 : 외삽 구간',{a:'middle',s:10.5,f:C.amber});
+  s+=L(x(0),y(0),x(50),y(m.mr*50),C.red,'stroke-width="2.5"')+L(x(0),y(ing),x(50),y(ing+m.o*50),C.teal,'stroke-width="2.5"');
+  s+=T(x(50)-4,y(m.mr*50)+16,'MR-Z  '+fmt(m.mr)+' / Q',{a:'end',s:11.5,w:700,f:C.red,h:1})+T(x(50)-4,y(ing+m.o*50)-8,'O_v31  '+fmt(ing)+' + '+fmt(m.o)+' / Q',{a:'end',s:11.5,w:700,f:C.teal,h:1});
+  s+=L(x(qs),mt,x(qs),H-mb,C.amber,'stroke-dasharray="5 4" stroke-width="1.5"')+DOT(x(qs),y(m.mr*qs),6,C.amber,'Break-even Q* = '+qs.toFixed(2)+' → '+Math.ceil(qs)+'번째 질의부터 O_v31 누적 입력이 더 적음')+T(x(qs)+8,mt+26,'Q* ≈ '+qs.toFixed(2),{s:12,w:700,f:C.amber,h:1});
+  s+=L(x(Q),mt,x(Q),H-mb,C.navy,'stroke-width="1"')+DOT(x(Q),y(m.mr*Q),5,C.red,'MR-Z @ Q='+Q+': '+fmt(m.mr*Q))+DOT(x(Q),y(ing+m.o*Q),5,C.teal,'O_v31 @ Q='+Q+': '+fmt(ing+m.o*Q));
+  $('#hayChart').innerHTML=svg(W,H,s);
+  const a=m.mr*Q,b=ing+m.o*Q,d=a-b;
+  $('#hayRead').innerHTML='<div><b>Q = '+Q+'</b>슬라이더 ('+m.n+')</div><div><b style="color:#991B1B">'+fmt(a)+'</b><code>MR-Z</code> 누적 입력 토큰</div><div><b style="color:#0F766E">'+fmt(b)+'</b><code>O_v31</code> 누적 (인제스트 포함)</div><div><b style="color:'+(d>=0?C.teal:C.red)+'">'+(d>=0?'−':'+')+fmt(Math.abs(d))+'</b>'+(d>=0?'<code>O_v31</code>이 더 적음':'<code>O_v31</code>이 아직 더 많음')+'</div><div><b style="color:#B45309">Q* = '+qs.toFixed(2)+'</b>손익분기 (보고서: <code>~5</code>)</div><div><b>'+m.x+'</b>질의 시점 절감 ('+m.src+')</div>';
+}
+
+/* ---------- ⑧ forensics ---------- */
+$('#fall').innerHTML=hbars([
+ {l:'Emitted M| lines',v:2399,max:2399,lab:'2,399 (100%)',t:'frozen v3.1.0 extraction이 OOS-v3.1에서 낸 M| 줄 수'},
+ {l:'v3.1 stored',v:1557,max:2399,lost:842,lt:'842 / 2,399 (35.1%) — 원장 기록 전 무음 폐기',lab:'1,557 · −842 (35.1%)',t:'v3.1 ledger stored = 1,557'},
+ {l:'v4.0 stored',v:1731,max:2399,lost:668,lt:'emitted 2,399 대비 여전히 약 668건 미저장 (동일 추출분 기준 역산)',c:C.teal,lab:'1,731 · +174 (20.7% 복구)',t:'v4.0 dev replay stored = 1,731 (+174). 복구율 174/842 = 20.7%는 검수자 역산'},
+ {l:'v3.1 Index survived',v:591,max:2399,c:C.amber,lab:'≈591 · 37.96%',t:'검수자 파생: 573×50.09% + 370×47.84% + 614×20.68% ≈ 591'},
+ {l:'v4.0 Index survived',v:637,max:2399,c:C.amber,lab:'≈637 · 36.8%',t:'검수자 파생: 1,731 × 36.8% ≈ 637'},
+ {l:'v3.1 conflicts / O9',v:0,max:2399,c:C.red,lab:'0 · 0 / 12',t:'v3.1: gauge_conflicts = 0, pack chosen = 0, O9 discharge 0/12. v4.0의 OOS-v3.1 결정론 포착 수는 자료 없음'}],{ml:150,mr:185});
+$('#dom').innerHTML='<tr><th>Domain (v3.1)</th><th>Stored</th><th>Survival</th><th>Ungrounded</th><th>사전 부검 분해</th></tr>'+[
+ ['pharm1','573','50.09%','110','`60 / 110` (`54.5%`) verbatim study timepoints'],
+ ['grid1','370','47.84%','58','`51 / 58` (`87.9%`) split-years / ranges'],
+ ['cust1','614','20.68%','222','`161 / 222` (`72.5%`) split-years · `96 / 222` `HEADING_REACH` · invented `0`'],
+ ['pooled','1,557','37.96%','390','v4.0: stored `1,731`, survival `36.8%` (도메인별 자료 없음)']
+].map(r=>'<tr><td><code>'+r[0]+'</code></td><td class="n">'+r[1]+'</td><td class="n">'+r[2]+'</td><td class="n">'+r[3]+'</td><td>'+code(r[4])+'</td></tr>').join('');
+$('#fdr').innerHTML=vbars([{l:'pharm1',v:38.3,lab:'38.3%',c:C.red,t:'P4 dimension-only product search FDR = 38.3% (7.7× threshold)'},{l:'grid1',v:15.0,lab:'15.0%',c:C.red,t:'FDR = 15.0% (3.0× threshold)'},{l:'cust1',v:32.4,lab:'32.4%',c:C.red,t:'FDR = 32.4% (6.5× threshold)'}],{max:40,h:300,tick:x=>x+'%',ref:{v:5,l:'kill threshold 5%',c:C.navy}});
+
+/* ---------- ⑨ valve ---------- */
+$('#acChart').innerHTML=hbars([
+ {l:'Erasing plan (불일치 삭제)',v:0,max:1,c:C.red,lab:'0.0 · FAIL · exit 5',t:'inconsistency_preservation_rate = 0.0 → inconsistency_guard FAIL, exit code 5, seed_lock PASS'},
+ {l:'Honest plan (불일치 유지)',v:1,max:1,c:C.teal,lab:'1.0 · PASS · exit 3',t:'inconsistency_preservation_rate = 1.0 → inconsistency_guard PASS, exit code 3, seed_lock PASS'}],{ml:190,mr:150,rh:44});
+
+/* ---------- wiring ---------- */
+function col(f){document.querySelectorAll('#colList .item').forEach(el=>{el.style.display=(f==='all'||el.classList.contains(f))?'':'none'})}
+const HND={evo:evo,tw:twins,oos:oos,col:col,al:align,hm:v=>{hm=v;hay()},lsm:v=>{lsm=v;ls()},lsk:v=>{lsk=v;ls()}};
+document.addEventListener('click',e=>{const b=e.target.closest('.seg button');if(!b)return;const g=b.parentNode;g.querySelectorAll('button').forEach(x=>x.classList.toggle('on',x===b));HND[g.dataset.g](b.dataset.v)});
+$('#hq').addEventListener('input',hay);$('#hout').addEventListener('change',hay);
+const tip=$('#tip');
+document.addEventListener('mousemove',e=>{const el=e.target.closest?e.target.closest('[data-t]'):null;if(!el||!el.getAttribute('data-t')){tip.hidden=true;return}
+  tip.textContent=el.getAttribute('data-t');tip.hidden=false;
+  tip.style.left=Math.max(8,Math.min(e.clientX+14,window.innerWidth-tip.offsetWidth-8))+'px';
+  tip.style.top=(e.clientY+18+tip.offsetHeight>window.innerHeight?e.clientY-tip.offsetHeight-10:e.clientY+18)+'px'});
+$('#v4Status').textContent=V4.status||'v4.0.0';
+evo('lat');ls();pilot();align('cust1');twins('all');oos('trap');hay();col('all');
+})();
+</script>
+</body>
+</html>

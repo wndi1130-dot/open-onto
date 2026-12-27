@@ -90,7 +90,7 @@ Bash 권한이 거부돼 아래는 모두 **코드를 읽어 찾은 결과이고
 
 ---
 
-## Turn 2 Recheck (cw-20261226-0604-6c5a:2)
+## Turn 2 Recheck (Opus 5.6 Independent Audit)
 
 **최종 판정은 `NEEDS FIXES`예요.** 블로커 7건 중 6건은 해소됐어요. 남은 것은 B3 일부와, 이번에 추가된 `onto support`에서 생긴 새 블로커 1건이에요.
 
@@ -138,7 +138,7 @@ B3와 `support`를 고치고 위 반례 3개를 회귀 시험으로 넣으면 `P
 
 ---
 
-## Turn 3 Final Sign-Off (cw-20261226-0604-6c5a:3)
+## Turn 3 Final Sign-Off (Opus 5.6 Independent Audit)
 
 **최종 판정: `NEEDS FIXES`.** 요청하신 수정은 모두 코드에 들어갔지만, B3와 같은 거짓 확신이 한 경우 더 남아 있어요. 이 조건은 이전 버전에도 있었는데 지난번에 제가 놓쳤어요.
 

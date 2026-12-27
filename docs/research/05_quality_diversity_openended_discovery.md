@@ -131,7 +131,7 @@ Keep `Origin::AgentText.can_be_evidence() == false` intact in [model.rs](crates/
 Implement `onto diverge` (in `onto-cli` + `onto-llm`) as an explicit two-phase pipeline that directly operationalizes [arXiv:2505.18949](https://arxiv.org/abs/2505.18949), [arXiv:2510.01171](https://arxiv.org/abs/2510.01171), [arXiv:2512.23601](https://arxiv.org/abs/2512.23601), and [arXiv:2604.18005](https://arxiv.org/abs/2604.18005):
 
 1. **Phase 1 — Uncaged Divergence (Parallel, Unformatted, Critic-Free):**
-   - Fan out independent prompts to **heterogeneous cheap models** (e.g., DeepSeek-1214, Gemini Flash, Qwen/GLM/Kimi via `onto-llm` / `ds-fast` swarm) with **zero inter-agent chat** and **zero authority/critic personas** (preventing `2604.18005` structural coupling).
+   - Fan out independent prompts to **heterogeneous cheap models** (e.g., DeepSeek-1214, Gemini Flash, Qwen/GLM/Kimi via `onto-llm` / parallel batch worker) with **zero inter-agent chat** and **zero authority/critic personas** (preventing `2604.18005` structural coupling).
    - Use **minimal plain-text formatting** (preventing `2505.18949` format collapse—no JSON schema or rigid slot template inside the creative prompt!).
    - Apply **Verbalized Sampling (`arXiv:2510.01171`)**: ask each worker to sample *5–8 distinct hypotheses spanning the probability distribution (including explicit low-probability / weird tail angles, $p < 0.15$) along with subjective probabilities and one concrete way each could surprise an expert*.
    - Seed each worker with a **different** minimal stimulus: one structural hole $(A, B, C)$ from `State` + one random orthogonal stepping stone from a distant CVT-MAP-Elites island (`POET`).

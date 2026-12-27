@@ -1,6 +1,6 @@
 # `open-onto` v0.1.0 Empirical Baseline Benchmark Report
 
-Measured on `target\release\onto.exe` (git tag `v0.1.0-baseline`, commit `099bae3`) using `benchmarks/v0.1\run_v01_bench.ps1` and live DeepSeek V4.1 Flash (`rev 1214`, Hive pool) via `ds-fast.exe swarm`.
+Measured on `target/release/onto` (git tag `v0.1.0-baseline`, commit `099bae3`) using `benchmarks/v0.1/run_v01_bench.ps1` and live DeepSeek V4.1 Flash (`rev 1214`) via the parallel extraction harness.
 
 ## 1. Ledger Scale & Rebuild Latency (`[V]`)
 
@@ -32,7 +32,7 @@ Measured on `target\release\onto.exe` (git tag `v0.1.0-baseline`, commit `099bae
 | Korean Macro | `ko.wikipedia.org/wiki/기준금리` | 0 | 1,573 ms | 5,005 B |
 
 ## 4. Live DeepSeek 1214 Extraction Quality & Real-World Defects (`[V]`)
-Tested `EXTRACTION_SYSTEM_PROMPT` against the **first 40 sentences** of all 8 live fetched pages (`max_tokens=2048`, `ds-fast.exe swarm --provider hive --model flash`, rev `1214`):
+Tested `EXTRACTION_SYSTEM_PROMPT` against the **first 40 sentences** of all 8 live fetched pages (`max_tokens=2048`, DeepSeek Flash `rev 1214`):
 
 | Domain | Status | Output Tokens | Reasoning Tokens | `C` | `Q` | `E` | `L` | Other |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
