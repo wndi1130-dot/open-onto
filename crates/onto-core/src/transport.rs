@@ -58,7 +58,7 @@ pub(crate) fn refinement(
 pub(crate) struct Rate {
     pub fine: BoxQ,
     pub coarse: BoxQ,
-    pub measurement: MeasurementId,
+    pub measurement: Option<MeasurementId>,
     pub statement: StatementId,
     pub inverse: bool,
 }
@@ -192,7 +192,7 @@ pub(crate) fn rate(s: &State, index: &Index<'_>, src: &Slot, dst: &Slot) -> Chec
             let candidate = Rate {
                 fine: directed(r.exact.ok_or(Stop::Missing)?, inverse)?,
                 coarse: directed(r.coarse.ok_or(Stop::Missing)?, inverse)?,
-                measurement: r.m.id.clone(),
+                measurement: Some(r.m.id.clone()),
                 statement: r.m.statement.clone(),
                 inverse,
             };
@@ -205,7 +205,114 @@ pub(crate) fn rate(s: &State, index: &Index<'_>, src: &Slot, dst: &Slot) -> Chec
             }
         }
     }
+    if chosen.is_none() {
+        chosen = verbatim_currency_rate(s, index, src, dst, &endpoint_sources)?;
+    }
     chosen.ok_or(Stop::Missing)
+}
+
+/// Fallback when a stated currency conversion rate appears verbatim on an endpoint
+/// statement or qualifier (`1.12 EUR/USD`) rather than as a standalone `M|` record.
+fn verbatim_currency_rate(
+    s: &State,
+    index: &Index<'_>,
+    src: &Slot,
+    dst: &Slot,
+    endpoint_sources: &BTreeSet<&crate::model::SourceId>,
+) -> Checked<Option<Rate>> {
+    let slot_unit = |slot: &Slot| -> Option<String> {
+        let u = index
+            .slots
+            .get(slot)?
+            .first()
+            .map(|r| index.quotient.effective_unit(r.m))?;
+        crate::units::currency_shape(u).then(|| u.to_ascii_uppercase())
+    };
+    let (Some(src_cur), Some(dst_cur)) = (slot_unit(src), slot_unit(dst)) else {
+        return Ok(None);
+    };
+    if src_cur == dst_cur {
+        return Ok(None);
+    }
+    let fwd = format!("{dst_cur}/{src_cur}");
+    let rev = format!("{src_cur}/{dst_cur}");
+    let mut chosen: Option<Rate> = None;
+
+    for st in s.statements.values() {
+        let Some(st_src) = crate::quantity::only_source(st) else {
+            continue;
+        };
+        if !endpoint_sources.contains(st_src) {
+            continue;
+        }
+        let quotes: Vec<&str> = st
+            .evidence
+            .iter()
+            .filter(|e| e.stance == Stance::Supports)
+            .map(|e| e.quote.as_str())
+            .collect();
+        let haystacks = quotes
+            .iter()
+            .copied()
+            .chain(std::iter::once(st.text.as_str()))
+            .chain(st.qualifiers.values().map(String::as_str));
+
+        for text in haystacks {
+            let tokens: Vec<&str> = text
+                .split_whitespace()
+                .map(|t| t.trim_matches(|c: char| matches!(c, ',' | ';' | '.' | '(' | ')' | ':')))
+                .filter(|t| !t.is_empty())
+                .collect();
+            for win in tokens.windows(2) {
+                let (num_tok, unit_tok) = (win[0], win[1]);
+                let unit_up = unit_tok.to_ascii_uppercase();
+                let inverse = if unit_up == fwd {
+                    false
+                } else if unit_up == rev {
+                    true
+                } else {
+                    continue;
+                };
+                if !num_tok.bytes().any(|b| b.is_ascii_digit())
+                    || !num_tok
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b','))
+                {
+                    continue;
+                }
+                // Must be verbatim in the statement text or a supporting quote.
+                let verbatim = quotes
+                    .iter()
+                    .any(|q| q.contains(num_tok) && q.to_ascii_uppercase().contains(&unit_up))
+                    || (st.text.contains(num_tok)
+                        && st.text.to_ascii_uppercase().contains(&unit_up));
+                if !verbatim {
+                    continue;
+                }
+                let Ok(fine_raw) = BoxQ::literal(num_tok, "1", false) else {
+                    continue;
+                };
+                let Ok(coarse_raw) = BoxQ::literal(num_tok, "1", true) else {
+                    continue;
+                };
+                let candidate = Rate {
+                    fine: directed(fine_raw, inverse)?,
+                    coarse: directed(coarse_raw, inverse)?,
+                    measurement: None,
+                    statement: st.id.clone(),
+                    inverse,
+                };
+                if let Some(prior) = &chosen {
+                    if prior.fine != candidate.fine || prior.coarse != candidate.coarse {
+                        return Err(Stop::Ambiguous);
+                    }
+                } else {
+                    chosen = Some(candidate);
+                }
+            }
+        }
+    }
+    Ok(chosen)
 }
 
 #[cfg(test)]

@@ -1942,10 +1942,39 @@ impl<'a> Parser<'a> {
         }
         // H2: Verify raw_lit appears verbatim WITH token boundaries ONLY in the cited source quote
         // (never trusting LLM-authored claim text alone, and blocking `5%` matching `15%`).
+        // Also accept an exact two-token `<amount> <ISO>` <-> `<ISO> <amount>` currency reorder
+        // when the reordered string appears verbatim with boundaries in the cited quote.
+        let mut grounded_lit = raw_lit.to_owned();
         let quote_ok = if let Some(Event::Statement(st)) = self.events.get(stmt_idx) {
-            st.evidence
+            if st
+                .evidence
                 .iter()
                 .any(|e| contains_bounded_literal(&e.quote, raw_lit))
+            {
+                true
+            } else {
+                let parts: Vec<&str> = raw_lit.split_whitespace().collect();
+                if parts.len() == 2
+                    && ((crate::units::iso_currency(parts[0])
+                        && parts[1].bytes().any(|b| b.is_ascii_digit()))
+                        || (crate::units::iso_currency(parts[1])
+                            && parts[0].bytes().any(|b| b.is_ascii_digit())))
+                {
+                    let swapped = format!("{} {}", parts[1], parts[0]);
+                    if st
+                        .evidence
+                        .iter()
+                        .any(|e| contains_bounded_literal(&e.quote, &swapped))
+                    {
+                        grounded_lit = swapped;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
         } else {
             false
         };
@@ -1958,6 +1987,7 @@ impl<'a> Parser<'a> {
             );
             return;
         }
+        let raw_lit = grounded_lit.as_str();
         let trimmed_lit = raw_lit.trim();
         let stated = |i: usize| fields.get(i).copied().filter(|s| !is_dummy(s) && *s != "?");
         // v3.0 rows carry `per` and `net_of` in separate fields plus a cue. Rows with 5-7

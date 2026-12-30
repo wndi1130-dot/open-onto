@@ -358,6 +358,7 @@ pub struct Quotient {
     /// Rare, printed transaction references. Neither dates nor physical literals join documents.
     pub doc_identifiers: BTreeMap<String, BTreeSet<SourceId>>,
     units: BTreeMap<MeasurementId, String>,
+    healed_basis: BTreeMap<MeasurementId, String>,
     unprinted: BTreeSet<MeasurementId>,
     printed_per: BTreeSet<MeasurementId>,
     entity: BTreeMap<EntityId, EntityId>,
@@ -600,10 +601,44 @@ impl Quotient {
         Self {
             doc_identifiers: evidence.doc_identifiers,
             units: evidence.units,
+            healed_basis: evidence.healed_basis,
             unprinted: evidence.unprinted,
             printed_per: evidence.printed_per,
             ..names
         }
+    }
+
+    fn header_basis(body: &str) -> Option<String> {
+        let mut found: Option<String> = None;
+        for line in body.lines().take(12) {
+            for seg in line.split('|') {
+                let s = seg.trim();
+                let low = s.to_ascii_lowercase();
+                let Some(rest) = low.strip_prefix("basis:") else {
+                    continue;
+                };
+                let offset = s.len() - rest.len();
+                let raw = s[offset..].split(';').next().unwrap_or("").trim();
+                if raw.is_empty()
+                    || raw.chars().any(|c| c.is_ascii_digit())
+                    || raw.split_whitespace().count() > 6
+                {
+                    continue;
+                }
+                let norm = crate::facet::basis(raw, "");
+                if norm.is_empty() || matches!(norm.as_str(), "none" | "unknown" | "n a") {
+                    continue;
+                }
+                if let Some(prev) = &found {
+                    if prev != &norm {
+                        return None;
+                    }
+                } else {
+                    found = Some(norm);
+                }
+            }
+        }
+        found
     }
 
     fn evidence(s: &State, texts: &BTreeMap<SourceId, String>) -> Self {
@@ -615,6 +650,16 @@ impl Quotient {
         let mut document = BTreeMap::new();
         let mut normalized = BTreeMap::new();
         let mut contexts = BTreeMap::new();
+        let mut doc_basis = BTreeMap::<SourceId, String>::new();
+        for (id, body) in texts {
+            if s.sources
+                .get(id)
+                .is_some_and(|src| src.origin.can_be_evidence())
+                && let Some(hb) = Self::header_basis(body)
+            {
+                doc_basis.insert(id.clone(), hb);
+            }
+        }
         let documents = texts.iter().filter(|(id, _)| s.sources.contains_key(*id));
         let quotations = s
             .statements
@@ -654,7 +699,16 @@ impl Quotient {
                 continue;
             };
             let mut unit = m.unit.as_str();
-            if m.basis.is_none() && m.denominator().is_none() && !matches!(unit, "1" | "MT") {
+            let has_header_or_q_basis = st.qualifiers.contains_key("basis")
+                || st
+                    .evidence
+                    .iter()
+                    .any(|ev| ev.stance == Stance::Supports && doc_basis.contains_key(&ev.source));
+            if m.basis.is_none()
+                && !has_header_or_q_basis
+                && m.denominator().is_none()
+                && !matches!(unit, "1" | "MT")
+            {
                 continue;
             }
             let support = || {
@@ -679,12 +733,35 @@ impl Quotient {
                     unit = doc.resolve_in(&mass, unit);
                 }
             }
+            if unit == "1"
+                && let Some(q_cur) = st.qualifiers.get("currency")
+            {
+                let cur = q_cur.trim();
+                let raw_t = m.raw.trim();
+                if !cur.is_empty()
+                    && !raw_t.is_empty()
+                    && units::currency_shape(cur)
+                    && support().any(|ev| {
+                        let pre = format!("{cur} {raw_t}");
+                        let post = format!("{raw_t} {cur}");
+                        ev.quote.contains(&pre) || ev.quote.contains(&post)
+                    })
+                {
+                    unit = cur;
+                }
+            }
             if unit != m.unit {
                 out.units.insert(m.id.clone(), unit.to_owned());
             }
             let per = m.denominator().filter(|p| !name_key(p).is_empty());
             let basis = m.basis.as_ref().map(|b| crate::facet::basis(b, unit));
-            if per.is_none() && basis.is_none() {
+            let is_range_clause = |b: &str| {
+                (b.split_whitespace().any(|w| w == "through")
+                    && b.chars().any(|c| c.is_ascii_digit()))
+                    || b.starts_with("reconciled across")
+            };
+            let basis_is_range_clause = basis.as_deref().is_some_and(is_range_clause);
+            if per.is_none() && basis.is_none() && !has_header_or_q_basis {
                 continue;
             }
             // Most bases are in the quote itself. Header and column walks
@@ -693,9 +770,10 @@ impl Quotient {
             let mut per_ok = per.is_some_and(|p| {
                 crate::facet::printed_cached(p, passages.iter().copied(), &mut normalized)
             });
-            let mut basis_ok = basis.as_ref().is_none_or(|b| {
-                crate::facet::printed_cached(b, passages.iter().copied(), &mut normalized)
-            });
+            let mut basis_ok = !basis_is_range_clause
+                && basis.as_ref().is_none_or(|b| {
+                    crate::facet::printed_cached(b, passages.iter().copied(), &mut normalized)
+                });
             if !basis_ok || per.is_some() && !per_ok {
                 let quoted = passages.len();
                 for ev in support() {
@@ -719,9 +797,75 @@ impl Quotient {
                             )
                         });
                     basis_ok = basis_ok
-                        || basis.as_ref().is_some_and(|b| {
-                            crate::facet::printed_cached(b, passages, &mut normalized)
-                        });
+                        || (!basis_is_range_clause
+                            && basis.as_ref().is_some_and(|b| {
+                                crate::facet::printed_cached(
+                                    b,
+                                    passages.iter().copied(),
+                                    &mut normalized,
+                                )
+                            }));
+                }
+            }
+            if (basis.is_none() || !basis_ok) && has_header_or_q_basis {
+                let mut candidate: Option<String> = None;
+                // Check Q|basis first ONLY when verbatim printed in the statement's own
+                // quote/context passages (never whole-document bleed) and not a range clause.
+                if let Some(raw_q) = st.qualifiers.get("basis") {
+                    let q_norm = crate::facet::basis(raw_q, unit);
+                    if !q_norm.is_empty()
+                        && !matches!(q_norm.as_str(), "none" | "unknown" | "n a")
+                        && !q_norm.contains(';')
+                        && !is_range_clause(&q_norm)
+                        && crate::facet::printed_cached(
+                            &q_norm,
+                            passages.iter().copied(),
+                            &mut normalized,
+                        )
+                    {
+                        candidate = Some(q_norm);
+                    }
+                }
+                if candidate.is_none() {
+                    let mut uniq = BTreeSet::new();
+                    let mut all_have = false;
+                    let mut any_missing = false;
+                    for ev in support() {
+                        if let Some(hb) = doc_basis.get(&ev.source) {
+                            uniq.insert(hb.clone());
+                            all_have = true;
+                        } else {
+                            any_missing = true;
+                        }
+                    }
+                    if all_have && !any_missing && uniq.len() == 1 {
+                        candidate = uniq.into_iter().next();
+                    }
+                }
+                if candidate.is_none()
+                    && let Some(raw_q) = st.qualifiers.get("basis")
+                {
+                    let q_norm = crate::facet::basis(raw_q, unit);
+                    if !q_norm.is_empty()
+                        && !matches!(q_norm.as_str(), "none" | "unknown" | "n a")
+                        && !q_norm.contains(';')
+                        && !is_range_clause(&q_norm)
+                        && support().any(|ev| {
+                            texts.get(&ev.source).is_some_and(|body| {
+                                crate::facet::printed_cached(
+                                    &q_norm,
+                                    std::iter::once(body.as_str()),
+                                    &mut normalized,
+                                )
+                            })
+                        })
+                    {
+                        candidate = Some(q_norm);
+                    }
+                }
+                if let Some(healed) = candidate {
+                    out.healed_basis.insert(m.id.clone(), healed);
+                    basis_ok = true;
                 }
             }
             if per_ok {
@@ -1095,10 +1239,25 @@ impl Quotient {
         }
         let per = m.denominator().map(|p| clean_denominator(p, info.period));
         let mut numerator = None;
-        let mut basis: Vec<String> = m
-            .basis
-            .iter()
-            .map(|b| crate::facet::basis(b, self.effective_unit(m)))
+        let mut basis: Vec<String> = self
+            .healed_basis
+            .get(&m.id)
+            .cloned()
+            .into_iter()
+            .chain(
+                self.healed_basis
+                    .contains_key(&m.id)
+                    .then_some(())
+                    .map_or_else(
+                        || {
+                            m.basis
+                                .iter()
+                                .map(|b| crate::facet::basis(b, self.effective_unit(m)))
+                                .collect::<Vec<_>>()
+                        },
+                        |()| Vec::new(),
+                    ),
+            )
             .collect();
         let level = matches!(m.kind, QuantityKind::Intensive { .. })
             && units::parse_unit(self.effective_unit(m))

@@ -308,28 +308,10 @@ impl<'a> Owners<'a> {
         a == b || self.anchored_pairs.contains(&ordered_ids(a, b))
     }
 
-    fn owns(&self, parent: &EntityId, child: &EntityId, r: &Reading<'_>) -> bool {
-        if self.same_owner(parent, child) {
-            return true;
-        }
-        for (p, parts) in &self.parts {
-            if self.same_owner(parent, p) && parts.contains(child) {
-                return disjoint(&self.parts, p);
-            }
-        }
-        if self
-            .parts
-            .iter()
-            .any(|(p, parts)| !self.same_owner(parent, p) && parts.contains(child))
-        {
-            return false;
-        }
-        let Some(st) = self.s.statements.get(&r.m.statement) else {
-            return false;
-        };
+    fn mentions_entity(&self, owner: &EntityId, st: &Statement) -> bool {
         let mentions_norm = |phrase: &str| {
             self.names
-                .get(parent)
+                .get(owner)
                 .is_some_and(|names| names.iter().any(|name| phrase.contains(name)))
         };
         let mentions_source = |source: &SourceId| -> bool {
@@ -358,6 +340,60 @@ impl<'a> Owners<'a> {
                             .get(&e.source)
                             .is_some_and(|src| mentions(&src.title)))
             })
+    }
+
+    fn owns_leg(
+        &self,
+        parent: &EntityId,
+        child: &EntityId,
+        r: &Reading<'_>,
+        cited: bool,
+        record_id: &str,
+    ) -> bool {
+        if self.same_owner(parent, child) {
+            return true;
+        }
+        let Some(st) = self.s.statements.get(&r.m.statement) else {
+            return false;
+        };
+        // When an explicitly listed record key uses a metric/record label as its extracted
+        // entity (e.g. `Ticket WB-01` or the metric name itself), an unrelated document's
+        // `part_of` link on that concept/label must not steal ownership away from a source
+        // that verbatim names `parent` and does not name any competing owner.
+        if cited {
+            let child_raw = crate::causal::name(self.s, child);
+            let child_norm = crate::horizon::normalized(child_raw);
+            let metric_norm = crate::horizon::normalized(&r.m.metric);
+            let is_label_entity = (!metric_norm.is_empty() && child_norm == metric_norm)
+                || identifiers(child_raw).contains(record_id);
+            if is_label_entity && self.mentions_entity(parent, st) {
+                let rival_in_doc = self.parts.iter().any(|(p, parts)| {
+                    !self.same_owner(parent, p)
+                        && parts.contains(child)
+                        && self.mentions_entity(p, st)
+                });
+                if !rival_in_doc {
+                    return true;
+                }
+            }
+        }
+        for (p, parts) in &self.parts {
+            if self.same_owner(parent, p) && parts.contains(child) {
+                return disjoint(&self.parts, p);
+            }
+        }
+        if self
+            .parts
+            .iter()
+            .any(|(p, parts)| !self.same_owner(parent, p) && parts.contains(child))
+        {
+            return false;
+        }
+        self.mentions_entity(parent, st)
+    }
+
+    fn owns(&self, parent: &EntityId, child: &EntityId, r: &Reading<'_>) -> bool {
+        self.owns_leg(parent, child, r, false, "")
     }
 
     pub(super) fn operand(&self, n: &Node<'_>, base: &Slot, result: &str, op: &str) -> bool {
@@ -590,10 +626,9 @@ fn actual(basis: &str) -> bool {
             .any(|w| matches!(w, "plan" | "plans"))
 }
 
-fn sum_kind(k: &Slot, unit: &str) -> bool {
+fn sum_kind_shape(k: &Slot, unit: &str) -> bool {
     matches!(k.kind, "stock" | "flow")
         && k.per.is_empty()
-        && k.net_of.is_empty()
         && (units::currency_shape(unit)
             || count_noun(unit)
             || bare_count(unit)
@@ -601,11 +636,54 @@ fn sum_kind(k: &Slot, unit: &str) -> bool {
                 && matches!(k.dim.si, [0, 1, 0, 0, 0, 0, 0] | [3, 0, 0, 0, 0, 0, 0])))
 }
 
+fn sum_kind(k: &Slot, unit: &str) -> bool {
+    k.net_of.is_empty() && sum_kind_shape(k, unit)
+}
+
+fn strip_consolidated(basis: &str, period: &str) -> String {
+    let p_low = period.trim().to_ascii_lowercase();
+    basis
+        .split_whitespace()
+        .filter(|w| *w != "consolidated" && (p_low.is_empty() || *w != p_low))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn spaced_listed_id(
+    text: &str,
+    expected: &BTreeSet<String>,
+    own: &BTreeSet<String>,
+) -> Option<String> {
+    let toks: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut found = BTreeSet::new();
+    for win in toks.windows(2) {
+        if win[0].len() >= 2
+            && win[0].bytes().all(|b| b.is_ascii_alphabetic())
+            && !win[1].is_empty()
+            && win[1].bytes().all(|b| b.is_ascii_digit())
+        {
+            let cand = canonical_key(&format!("{}-{}", win[0], win[1]));
+            if !own.contains(&cand) && expected.contains(&cand) {
+                found.insert(cand);
+            }
+        }
+    }
+    if found.len() == 1 {
+        found.pop_first()
+    } else {
+        None
+    }
+}
+
 fn plan(owners: &Owners<'_>, index: &Index<'_>, n: &Node<'_>) -> Option<Plan> {
     let s = owners.s;
     let k = n.k;
     let unit = index.quotient.effective_unit(n.m());
-    if k.record.is_some() || !sum_kind(k, unit) || n.support.len() != 1 || unsafe_part(s, n.r) {
+    if k.record.is_some() || !sum_kind_shape(k, unit) || n.support.len() != 1 || unsafe_part(s, n.r)
+    {
         return None;
     }
     let st = s.statements.get(&n.m().statement)?;
@@ -625,6 +703,25 @@ fn plan(owners: &Owners<'_>, index: &Index<'_>, n: &Node<'_>) -> Option<Plan> {
     let mut list = listing(clause, &own)?;
     if list.expected.is_empty() && st.text != quote {
         list = listing(&st.text, &own)?;
+    }
+    if !k.net_of.is_empty() {
+        let mut net_ids = BTreeSet::new();
+        for item in &n.m().net_of {
+            let mut found = identifiers(item);
+            if found.is_empty()
+                && let Some(id) = spaced_listed_id(item, &list.expected, &own)
+            {
+                found.insert(id);
+            }
+            if found.is_empty() {
+                return None;
+            }
+            net_ids.extend(found);
+        }
+        if net_ids.is_empty() || !net_ids.is_subset(&list.expected) {
+            return None;
+        }
+        list.minus.extend(net_ids);
     }
     if !(aggregate(&n.m().metric) || matches!(n.r.role, Role::Aggregate(_)) || list.bounded) {
         return None;
@@ -653,6 +750,19 @@ fn plan(owners: &Owners<'_>, index: &Index<'_>, n: &Node<'_>) -> Option<Plan> {
             let child = !owners.same_owner(&src.entity, &k.entity);
             let id = match record(s, r, child, &own) {
                 Some(id) => id,
+                None if !list.expected.is_empty() => {
+                    if let Some(id) = spaced_listed_id(&r.m.metric, &list.expected, &own) {
+                        id
+                    } else if !list.bounded
+                        && part
+                        && src.basis != k.basis
+                        && identifiers(crate::causal::name(s, &src.entity)).is_empty()
+                    {
+                        format!("@{}", src.entity.0)
+                    } else {
+                        continue;
+                    }
+                }
                 None if part
                     && src.basis != k.basis
                     && identifiers(crate::causal::name(s, &src.entity)).is_empty() =>
@@ -662,7 +772,7 @@ fn plan(owners: &Owners<'_>, index: &Index<'_>, n: &Node<'_>) -> Option<Plan> {
                 None => continue,
             };
             let cited = list.expected.contains(&id);
-            if !owners.owns(&k.entity, &src.entity, r)
+            if !owners.owns_leg(&k.entity, &src.entity, r, cited, &id)
                 || !(src.metric == k.metric || family(&r.m.metric, &n.m().metric, cited))
             {
                 continue;
@@ -678,8 +788,21 @@ fn plan(owners: &Owners<'_>, index: &Index<'_>, n: &Node<'_>) -> Option<Plan> {
                 && (k.basis == "consolidated"
                     || k.basis.split_whitespace().any(|w| w == "consolidated")
                     || k.basis.split(';').any(|part| part.trim() == src.basis));
+            let k_core_basis = strip_consolidated(&k.basis, &k.period);
+            let cited_consolidated = cited
+                && !k_core_basis.is_empty()
+                && k_core_basis != k.basis
+                && (src.basis == k_core_basis
+                    || src
+                        .basis
+                        .strip_prefix(k_core_basis.as_str())
+                        .is_some_and(|tail| tail.starts_with(' ')))
+                && facet::reality(&src.basis) == facet::reality(&k.basis)
+                && !crate::induced::stage_veto(s, index, src, &k.basis)
+                && !crate::induced::stage_veto(s, index, k, &src.basis);
             if src.basis != k.basis
                 && !same_doc_consolidated
+                && !cited_consolidated
                 && (!index.quotient.basis_printed(r.m)
                     || !index.quotient.basis_printed(n.m())
                     || crate::induced::stage_veto(s, index, src, &k.basis)
@@ -696,15 +819,19 @@ fn plan(owners: &Owners<'_>, index: &Index<'_>, n: &Node<'_>) -> Option<Plan> {
             }
             bases.insert(&src.basis);
             let mut leg = Leg::hull(&[r]).ok()?;
+            leg.record_key = Some(id.clone());
             if src.dim != k.dim {
                 let rate = crate::transport::rate(s, index, src, k).ok()?;
                 leg.fine = leg.fine.mul(rate.fine).ok()?;
                 leg.coarse = leg.coarse.mul(rate.coarse).ok()?;
-                evidence.insert(format!(
-                    "transported via stated rate {}",
-                    rate.measurement.0
-                ));
-                leg.measurements.push(rate.measurement);
+                let rate_label = rate
+                    .measurement
+                    .as_ref()
+                    .map_or(rate.statement.0.as_str(), |m| m.0.as_str());
+                evidence.insert(format!("transported via stated rate {rate_label}"));
+                if let Some(mid) = rate.measurement {
+                    leg.measurements.push(mid);
+                }
                 leg.statements.insert(rate.statement);
             }
             let metric = crate::horizon::normalized(&r.m.metric);
@@ -716,6 +843,7 @@ fn plan(owners: &Owners<'_>, index: &Index<'_>, n: &Node<'_>) -> Option<Plan> {
                     leg.fine = leg.fine.neg().ok()?;
                     leg.coarse = leg.coarse.neg().ok()?;
                 }
+                leg.deducted = true;
                 evidence.insert(format!("deduct {id}"));
             }
             same_doc &= leg
@@ -769,9 +897,16 @@ fn plan(owners: &Owners<'_>, index: &Index<'_>, n: &Node<'_>) -> Option<Plan> {
         if !actual(basis) || !actual(&k.basis) {
             return None;
         }
+        let k_core = strip_consolidated(&k.basis, &k.period);
         let prefix = basis
             .strip_prefix(k.basis.as_str())
-            .is_some_and(|tail| tail.starts_with(' '));
+            .is_some_and(|tail| tail.starts_with(' '))
+            || (!k_core.is_empty()
+                && k_core != k.basis
+                && (*basis == &k_core
+                    || basis
+                        .strip_prefix(k_core.as_str())
+                        .is_some_and(|tail| tail.starts_with(' '))));
         if bases.len() > 1 && !closed && linked.is_empty() {
             return None;
         }

@@ -891,6 +891,78 @@ impl WorldProgram {
             trace.tipping_points = tips;
             trace.reported_scenario = Some(scenario);
         }
+        // When global base conflicts exist only in disconnected components (e.g.
+        // disagreeing forecasts in another period), still compute exact tipping points
+        // for any inequality whose OWN dependency cone is completely consistent.
+        if unresolved.is_empty()
+            && trace.tipping_points.is_empty()
+            && self
+                .rules
+                .iter()
+                .any(|r| matches!(r, Rule::AtMost(..) | Rule::AtLeast(..)))
+            && let Ok((exec0, base0)) =
+                self.one(&defs, &self.guard_values, &query, 0, &History::new())
+        {
+            let clean_limits = |prog: &Self,
+                                d: &Definitions<'_>,
+                                base: &Pass,
+                                exec: &Execution|
+             -> Vec<Constraint> {
+                let conflict_vars: BTreeSet<Var> = exec.base_conflicts.iter().copied().collect();
+                exec.base_constraints
+                    .iter()
+                    .filter(|c| {
+                        !matches!(prog.rules[c.rule], Rule::Equals(..)) && c.holds == Some(true)
+                    })
+                    .filter(|c| {
+                        let Some((a, b)) = sides(&prog.rules[c.rule]) else {
+                            return false;
+                        };
+                        let cone = Self::dependencies(d, &prog.guard_values, [a, b]);
+                        if cone
+                            .iter()
+                            .any(|v| base.stops.contains_key(v) || conflict_vars.contains(v))
+                        {
+                            return false;
+                        }
+                        exec.base_constraints.iter().all(|other| {
+                            let Some((oa, ob)) = sides(&prog.rules[other.rule]) else {
+                                return true;
+                            };
+                            let touches = cone.contains(&oa) || cone.contains(&ob);
+                            !touches || other.holds == Some(true)
+                        })
+                    })
+                    .cloned()
+                    .collect()
+            };
+            let local_limits = clean_limits(self, &defs, &base0, &exec0);
+            if !local_limits.is_empty()
+                && let Ok(t) = self.tips(&defs, &self.guard_values, &base0, &local_limits)
+                && !t.is_empty()
+            {
+                trace.tipping_points = t;
+            } else if let Some(reported) = self.reported_levels()
+                && let Ok(d) = reported.definitions()
+                && let Ok((scenario, base)) =
+                    reported.one(&d, &reported.guard_values, &query, 0, &History::new())
+            {
+                let rep_limits = clean_limits(&reported, &d, &base, &scenario);
+                if !rep_limits.is_empty()
+                    && let Ok(mut tips) =
+                        reported.tips(&d, &reported.guard_values, &base, &rep_limits)
+                    && !tips.is_empty()
+                {
+                    for t in &mut tips {
+                        t.reported_levels = true;
+                    }
+                    trace.tipping_points = tips;
+                    if trace.reported_scenario.is_none() {
+                        trace.reported_scenario = Some(scenario);
+                    }
+                }
+            }
+        }
         trace.surviving_models = survivors.len();
         trace.complete &= !survivors.is_empty();
         if trace.complete {
@@ -932,38 +1004,50 @@ impl WorldProgram {
         let mut point = self.clone();
         let mut changed = false;
         for r in &mut point.rules {
-            let Rule::Defines {
-                to,
-                op: Op::Observe(_, b),
-                ..
-            } = r
-            else {
-                continue;
-            };
-            let Some(leaf) = self
-                .trusted_assumptions
-                .cost_0
-                .iter()
-                .find(|l| l.var == *to)
-            else {
-                continue;
-            };
-            if leaf.quantum.is_none() || leaf.raw.contains(['[', ']', '±']) {
-                continue;
-            }
-            let Some((token, power, negative)) = units::decimal_token(&leaf.raw) else {
-                continue;
-            };
-            let mut printed = Rat::decimal(token)
-                .and_then(|x| x.mul(Rat::integer(10).pow(power)?))
-                .and_then(|x| x.mul(crate::rat::unit_scale(&leaf.unit)?))
-                .ok()?;
-            if negative {
-                printed = printed.neg().ok()?;
-            }
-            if b.mid().ok() == Some(printed) {
-                *b = BoxQ::point(printed);
-                changed = true;
+            match r {
+                Rule::Defines {
+                    op: Op::Parameter(b),
+                    ..
+                } => {
+                    if b.lo != b.hi
+                        && let Ok(m) = b.mid()
+                    {
+                        *b = BoxQ::point(m);
+                        changed = true;
+                    }
+                }
+                Rule::Defines {
+                    to,
+                    op: Op::Observe(_, b),
+                    ..
+                } => {
+                    let Some(leaf) = self
+                        .trusted_assumptions
+                        .cost_0
+                        .iter()
+                        .find(|l| l.var == *to)
+                    else {
+                        continue;
+                    };
+                    if leaf.quantum.is_none() || leaf.raw.contains(['[', ']', '±']) {
+                        continue;
+                    }
+                    let Some((token, power, negative)) = units::decimal_token(&leaf.raw) else {
+                        continue;
+                    };
+                    let mut printed = Rat::decimal(token)
+                        .and_then(|x| x.mul(Rat::integer(10).pow(power)?))
+                        .and_then(|x| x.mul(crate::rat::unit_scale(&leaf.unit)?))
+                        .ok()?;
+                    if negative {
+                        printed = printed.neg().ok()?;
+                    }
+                    if b.mid().ok() == Some(printed) {
+                        *b = BoxQ::point(printed);
+                        changed = true;
+                    }
+                }
+                _ => {}
             }
         }
         changed.then_some(point)
@@ -1279,6 +1363,125 @@ pub(crate) fn origins(
     out
 }
 
+/// Parse one explicit comparative bound (`>= 801 t`, `<= 50 ms`, `at least 100 kg`)
+/// from a statement. Returns `None` if negated, guarded by a waiver/exception clause,
+/// ambiguous, or missing a parseable unit. Reverses comparator polarity on explicit
+/// breach/default trigger modality (`default if X < 100` => `X >= 100`).
+fn parse_statement_bound(text: &str) -> Option<(Comparison, String, String)> {
+    let low = text.to_ascii_lowercase();
+    if [
+        "except ",
+        "subject to",
+        "waived",
+        "waiver",
+        "carve-out",
+        "단,",
+        "예외적",
+        "면제",
+    ]
+    .iter()
+    .any(|w| low.contains(w))
+    {
+        return None;
+    }
+    let breach_trigger = [
+        "event of default",
+        "default occurs if",
+        "default if",
+        "breach occurs if",
+        "breach if",
+        "violates if",
+        "기한이익",
+        "위반할 경우",
+    ]
+    .iter()
+    .any(|w| low.contains(w));
+    let markers: &[(&str, Comparison)] = &[
+        (">=", Comparison::Ge),
+        ("<=", Comparison::Le),
+        ("≥", Comparison::Ge),
+        ("≤", Comparison::Le),
+        ("at least", Comparison::Ge),
+        ("at most", Comparison::Le),
+        ("must not exceed", Comparison::Le),
+        ("no less than", Comparison::Ge),
+        ("no more than", Comparison::Le),
+        ("falls below", Comparison::Lt),
+        ("below", Comparison::Lt),
+        (">", Comparison::Gt),
+        ("<", Comparison::Lt),
+    ];
+    let mut found: Option<(Comparison, String, String)> = None;
+    for &(mark, raw_op) in markers {
+        let op = if breach_trigger {
+            match raw_op {
+                Comparison::Lt => Comparison::Ge,
+                Comparison::Le => Comparison::Gt,
+                Comparison::Gt => Comparison::Le,
+                Comparison::Ge => Comparison::Lt,
+                Comparison::Eq => Comparison::Eq,
+            }
+        } else {
+            raw_op
+        };
+        let mut start = 0usize;
+        while let Some(rel) = low[start..].find(mark) {
+            let pos = start + rel;
+            start = pos + mark.len();
+            let before = low[..pos].trim_end();
+            // Reject negated comparatives or symbol substrings (e.g. '>' inside '>=').
+            if before.ends_with("not")
+                || before.ends_with('!')
+                || (mark == ">" && low[pos..].starts_with(">="))
+                || (mark == "<" && low[pos..].starts_with("<="))
+            {
+                continue;
+            }
+            if mark.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
+                && low[..pos]
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_alphanumeric())
+            {
+                continue;
+            }
+            let after = text[pos + mark.len()..].trim_start();
+            let mut parts = after.split_whitespace();
+            let Some(raw_num) = parts.next() else {
+                continue;
+            };
+            let clean_num = raw_num.trim_end_matches([',', ';', '.', ')']);
+            if clean_num.is_empty()
+                || !clean_num.bytes().any(|b| b.is_ascii_digit())
+                || !clean_num
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b',' | b'-'))
+            {
+                continue;
+            }
+            let Some(raw_unit) = parts.next() else {
+                continue;
+            };
+            let clean_unit = raw_unit.trim_end_matches([',', ';', '.', ')', ':']);
+            if clean_unit.is_empty() {
+                continue;
+            }
+            let cand = (op, clean_num.to_owned(), clean_unit.to_owned());
+            if let Some(prev) = &found {
+                if *prev != cand {
+                    return None;
+                }
+            } else {
+                found = Some(cand);
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    found
+}
+
 struct Compiler<'a> {
     s: &'a State,
     roots: BTreeMap<SourceId, SourceId>,
@@ -1474,6 +1677,121 @@ impl Compiler<'_> {
                 self.license(i, std::slice::from_ref(&m.statement), &[]);
             }
         }
+        self.statement_bounds(a);
+    }
+
+    /// Lift verbatim comparative bounds (`>= 801 t`, `<= 50 ms`, `at least ...`) from
+    /// active statements that lack an extracted limit `M|` measurement, strictly when
+    /// entity, metric, and dimension resolve to a unique non-forecast slot.
+    fn statement_bounds(&mut self, a: &Analysis<'_>) {
+        let covered: BTreeSet<&StatementId> = a
+            .gauge
+            .bounds
+            .iter()
+            .filter_map(|b| self.s.measurements.get(&b.limit).map(|m| &m.statement))
+            .collect();
+        let active_sources: BTreeSet<&SourceId> = self
+            .p
+            .trusted_assumptions
+            .cost_0
+            .iter()
+            .filter_map(|l| self.s.statements.get(&l.statement))
+            .flat_map(|st| {
+                st.evidence
+                    .iter()
+                    .filter(|e| e.stance == Stance::Supports)
+                    .map(|e| &e.source)
+            })
+            .collect();
+        for st in self.s.statements.values() {
+            if crate::state::inactive(self.s, &st.id) || covered.contains(&st.id) {
+                continue;
+            }
+            if !st
+                .evidence
+                .iter()
+                .any(|e| e.stance == Stance::Supports && active_sources.contains(&e.source))
+            {
+                continue;
+            }
+            let Some((op, num_str, unit_str)) = parse_statement_bound(&st.text) else {
+                continue;
+            };
+            let Ok(parsed_u) = units::parse_unit(&unit_str) else {
+                continue;
+            };
+            let Ok(limit_box) = BoxQ::literal(&num_str, &unit_str, false) else {
+                continue;
+            };
+            let norm_text = format!(" {} ", crate::horizon::normalized(&st.text));
+            let q_metric = st.qualifiers.get("metric").map(|m| a.index.quotient.key(m));
+            let st_period = st
+                .qualifiers
+                .get("valid_from")
+                .or_else(|| st.qualifiers.get("period"))
+                .and_then(|p| crate::period::parse_key(p))
+                .map(|p| p.period.key());
+
+            let mut matches = Vec::new();
+            for (slot, &var) in &self.slots {
+                if slot.dim != parsed_u.dim
+                    || slot.record.is_some()
+                    || !slot.per.is_empty()
+                    || !matches!(slot.kind, "stock" | "flow")
+                    || !crate::facet::reality(&slot.basis).is_empty()
+                {
+                    continue;
+                }
+                // Never constrain a limit/threshold slot emitted by this same statement.
+                let from_self = self
+                    .p
+                    .trusted_assumptions
+                    .cost_0
+                    .iter()
+                    .any(|l| l.var == var && l.statement == st.id);
+                if from_self {
+                    continue;
+                }
+                if let Some(ref sp) = st_period
+                    && slot.period != *sp
+                {
+                    continue;
+                }
+                let ent_norm =
+                    crate::horizon::normalized(crate::causal::name(self.s, &slot.entity));
+                if ent_norm.len() < 3 || !norm_text.contains(&format!(" {ent_norm} ")) {
+                    continue;
+                }
+                let metric_ok = if let Some(ref qm) = q_metric {
+                    slot.metric == *qm
+                } else {
+                    !slot.metric.is_empty() && norm_text.contains(&format!(" {} ", slot.metric))
+                };
+                if metric_ok {
+                    matches.push(var);
+                }
+            }
+            matches.sort_unstable();
+            matches.dedup();
+            if matches.len() != 1 {
+                continue;
+            }
+            let x = matches[0];
+            let label = format!("stated limit {num_str} {unit_str}");
+            let y = self.fresh(&label, Op::Parameter(limit_box));
+            self.license(self.def[&y], std::slice::from_ref(&st.id), &[]);
+            let rule = match op {
+                Comparison::Ge | Comparison::Gt => Rule::AtLeast(x, y),
+                Comparison::Le | Comparison::Lt => Rule::AtMost(x, y),
+                Comparison::Eq => continue,
+            };
+            let i = self.p.rules.len();
+            if matches!(op, Comparison::Gt | Comparison::Lt) {
+                self.p.strict.insert(i);
+            }
+            self.p.rules.push(rule);
+            self.license(i, std::slice::from_ref(&st.id), &[]);
+        }
     }
     fn structural(&mut self, a: &Analysis<'_>) {
         for stage in &a.balances.stage_predictions {
@@ -1596,65 +1914,113 @@ impl Compiler<'_> {
         let mut seen = BTreeSet::new();
         let mut check = BoxQ::ZERO;
         let mut inputs = vec![];
-        for id in account.measurements.difference(&account.total_measurements) {
-            if account.premises.iter().any(|p| {
-                p.strip_prefix("transported via stated rate ")
-                    .and_then(|t| t.split_whitespace().next())
-                    == Some(id.as_str())
-            }) {
-                continue;
-            }
-            let src = *coords.get(id).ok_or(Stop::Missing)?;
-            let m = self.s.measurements.get(id).ok_or(Stop::Missing)?;
-            let st = self.s.statements.get(&m.statement).ok_or(Stop::Missing)?;
-            let v = *self.vars.get(id).ok_or(Stop::Missing)?;
-            let key = account.record_keys.iter().find(|key| {
-                let k = crate::role::canonical_key(key);
-                src.record
-                    .as_ref()
-                    .is_some_and(|r| crate::role::canonical_key(r) == k)
-                    || st.evidence.iter().any(|ev| {
-                        ev.quote
-                            .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
-                            .any(|t| crate::role::canonical_key(t) == k)
-                            || self
-                                .s
-                                .sources
-                                .get(&ev.source)
-                                .is_some_and(|s| crate::role::canonical_key(&s.title) == k)
-                    })
-            });
-            let identity = key.cloned().unwrap_or_else(|| format!("{src:?}"));
-            if !seen.insert(identity) {
-                continue;
-            }
-            let mut x = self.p.trusted_assumptions.cost_0[v as usize].bounds;
-            let negative = x.lo.n >= 0
-                && key.is_some_and(|k| {
-                    account
-                        .premises
-                        .contains(&format!("{k} is deducted in the stated expression"))
-                });
-            let mut transport = None;
-            if src.dim != dst.dim {
-                let rate = crate::transport::rate(self.s, &a.index, src, dst)?;
-                if !account.measurements.contains(&rate.measurement) {
-                    return Err(Stop::Unlicensed);
+        if !account.legs.is_empty() {
+            for leg in &account.legs {
+                let id = &leg.measurement;
+                let src = *coords.get(id).ok_or(Stop::Missing)?;
+                let v = *self.vars.get(id).ok_or(Stop::Missing)?;
+                let mut x = self.p.trusted_assumptions.cost_0[v as usize].bounds;
+                let negative = x.lo.n >= 0 && leg.deducted;
+                let mut transport = None;
+                if src.dim != dst.dim {
+                    let rate = crate::transport::rate(self.s, &a.index, src, dst)?;
+                    let r = if let Some(mid) = &rate.measurement {
+                        if !account.measurements.contains(mid) {
+                            return Err(Stop::Unlicensed);
+                        }
+                        *self.vars.get(mid).ok_or(Stop::Missing)?
+                    } else {
+                        if !account.statements.contains(&rate.statement) {
+                            return Err(Stop::Unlicensed);
+                        }
+                        let rv = self.fresh("stated rate", Op::Parameter(rate.fine));
+                        self.license(self.def[&rv], std::slice::from_ref(&rate.statement), &[]);
+                        rv
+                    };
+                    transport = Some(if rate.inverse && rate.measurement.is_some() {
+                        Op::Quotient(v, r)
+                    } else {
+                        Op::Product(v, r)
+                    });
+                    x = x.mul(rate.fine)?;
                 }
-                let r = *self.vars.get(&rate.measurement).ok_or(Stop::Missing)?;
-                transport = Some(if rate.inverse {
-                    Op::Quotient(v, r)
-                } else {
-                    Op::Product(v, r)
+                let sign = if negative { Rat::NEG_ONE } else { Rat::ONE };
+                if balance::count_noun(&account.unit) && x.width()? == Rat::ONE && x.mid()?.d == 1 {
+                    x = BoxQ::point(x.mid()?);
+                }
+                check = check.add(x.scale(sign)?)?;
+                inputs.push((v, sign, transport));
+            }
+        } else {
+            for id in account.measurements.difference(&account.total_measurements) {
+                if account.premises.iter().any(|p| {
+                    p.strip_prefix("transported via stated rate ")
+                        .and_then(|t| t.split_whitespace().next())
+                        == Some(id.as_str())
+                }) {
+                    continue;
+                }
+                let src = *coords.get(id).ok_or(Stop::Missing)?;
+                let m = self.s.measurements.get(id).ok_or(Stop::Missing)?;
+                let st = self.s.statements.get(&m.statement).ok_or(Stop::Missing)?;
+                let v = *self.vars.get(id).ok_or(Stop::Missing)?;
+                let key = account.record_keys.iter().find(|key| {
+                    let k = crate::role::canonical_key(key);
+                    src.record
+                        .as_ref()
+                        .is_some_and(|r| crate::role::canonical_key(r) == k)
+                        || st.evidence.iter().any(|ev| {
+                            ev.quote
+                                .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+                                .any(|t| crate::role::canonical_key(t) == k)
+                                || self
+                                    .s
+                                    .sources
+                                    .get(&ev.source)
+                                    .is_some_and(|s| crate::role::canonical_key(&s.title) == k)
+                        })
                 });
-                x = x.mul(rate.fine)?;
+                let identity = key.cloned().unwrap_or_else(|| format!("{src:?}"));
+                if !seen.insert(identity) {
+                    continue;
+                }
+                let mut x = self.p.trusted_assumptions.cost_0[v as usize].bounds;
+                let negative = x.lo.n >= 0
+                    && key.is_some_and(|k| {
+                        account
+                            .premises
+                            .contains(&format!("{k} is deducted in the stated expression"))
+                    });
+                let mut transport = None;
+                if src.dim != dst.dim {
+                    let rate = crate::transport::rate(self.s, &a.index, src, dst)?;
+                    let r = if let Some(mid) = &rate.measurement {
+                        if !account.measurements.contains(mid) {
+                            return Err(Stop::Unlicensed);
+                        }
+                        *self.vars.get(mid).ok_or(Stop::Missing)?
+                    } else {
+                        if !account.statements.contains(&rate.statement) {
+                            return Err(Stop::Unlicensed);
+                        }
+                        let rv = self.fresh("stated rate", Op::Parameter(rate.fine));
+                        self.license(self.def[&rv], std::slice::from_ref(&rate.statement), &[]);
+                        rv
+                    };
+                    transport = Some(if rate.inverse && rate.measurement.is_some() {
+                        Op::Quotient(v, r)
+                    } else {
+                        Op::Product(v, r)
+                    });
+                    x = x.mul(rate.fine)?;
+                }
+                let sign = if negative { Rat::NEG_ONE } else { Rat::ONE };
+                if balance::count_noun(&account.unit) && x.width()? == Rat::ONE && x.mid()?.d == 1 {
+                    x = BoxQ::point(x.mid()?);
+                }
+                check = check.add(x.scale(sign)?)?;
+                inputs.push((v, sign, transport.take()));
             }
-            let sign = if negative { Rat::NEG_ONE } else { Rat::ONE };
-            if balance::count_noun(&account.unit) && x.width()? == Rat::ONE && x.mid()?.d == 1 {
-                x = BoxQ::point(x.mid()?);
-            }
-            check = check.add(x.scale(sign)?)?;
-            inputs.push((v, sign, transport.take()));
         }
         if inputs.len() != account.checked_legs
             || check != account.sum.scale(crate::rat::unit_scale(&account.unit)?)?

@@ -3179,6 +3179,7 @@ mod closure_tests {
             ]),
             total_measurements: BTreeSet::from([total]),
             statements: BTreeSet::from([StatementId("source".into())]),
+            legs: Vec::new(),
             stressed_residual: Some(BoxQ::ZERO),
         };
         assert!(exact_closure(&law));

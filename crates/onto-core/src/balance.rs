@@ -204,6 +204,13 @@ pub enum RollupLicence {
     RecordKeys,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RollupLeg {
+    pub measurement: MeasurementId,
+    pub record_key: Option<String>,
+    pub deducted: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RollupAccount {
     pub title: String,
@@ -228,6 +235,8 @@ pub struct RollupAccount {
     pub(crate) total_measurements: BTreeSet<MeasurementId>,
     #[serde(skip)]
     pub(crate) statements: BTreeSet<StatementId>,
+    #[serde(skip)]
+    pub(crate) legs: Vec<RollupLeg>,
     #[serde(skip)]
     pub(crate) stressed_residual: Option<BoxQ>,
 }
@@ -814,6 +823,8 @@ struct Leg {
     measurements: Vec<MeasurementId>,
     statements: BTreeSet<StatementId>,
     header: bool,
+    record_key: Option<String>,
+    deducted: bool,
 }
 
 impl Leg {
@@ -828,6 +839,8 @@ impl Leg {
             measurements: readings.iter().map(|r| r.m.id.clone()).collect(),
             statements: readings.iter().map(|r| r.m.statement.clone()).collect(),
             header: readings.iter().all(|r| facet::header(r.m)),
+            record_key: None,
+            deducted: false,
         };
         let join = |a: BoxQ, b: BoxQ| BoxQ::new(a.lo.min(b.lo)?, a.hi.max(b.hi)?);
         let mut common = Some(out.fine);
@@ -859,11 +872,14 @@ impl Leg {
             self.fine = self.fine.mul(rate.fine)?;
             self.coarse = self.coarse.mul(rate.coarse)?;
             let direction = if rate.inverse { " (reciprocal)" } else { "" };
-            let detail = format!(
-                "transported via stated rate {}{direction}",
-                rate.measurement.0
-            );
-            self.measurements.push(rate.measurement);
+            let label = rate
+                .measurement
+                .as_ref()
+                .map_or(rate.statement.0.as_str(), |m| m.0.as_str());
+            let detail = format!("transported via stated rate {label}{direction}");
+            if let Some(mid) = rate.measurement {
+                self.measurements.push(mid);
+            }
             self.statements.insert(rate.statement);
             return Ok(Some(detail));
         }
@@ -878,6 +894,8 @@ impl Leg {
             measurements: n.support.iter().map(|r| r.m.id.clone()).collect(),
             statements: n.support.iter().map(|r| r.m.statement.clone()).collect(),
             header: n.support.iter().all(|r| facet::header(r.m)),
+            record_key: None,
+            deducted: false,
         }
     }
 }
@@ -978,6 +996,17 @@ impl Plan {
                 .collect(),
             total_measurements: self.total.measurements.iter().cloned().collect(),
             statements: self.statements().into_iter().collect(),
+            legs: self
+                .legs
+                .iter()
+                .filter_map(|l| {
+                    Some(RollupLeg {
+                        measurement: l.measurements.first()?.clone(),
+                        record_key: l.record_key.clone(),
+                        deducted: l.deducted,
+                    })
+                })
+                .collect(),
             stressed_residual: Some(stress),
         };
         if !self.solved {
@@ -1468,6 +1497,7 @@ fn record_plan(
             return None;
         }
         let mut leg = Leg::hull(copies).ok()?;
+        leg.record_key = Some((*name).clone());
         if expression.as_ref().map_or_else(
             || deductions.contains(*name),
             |terms| terms.get(*name) == Some(&true),
@@ -1481,6 +1511,7 @@ fn record_plan(
             } else if leg.fine.hi.n > 0 {
                 return None;
             }
+            leg.deducted = true;
             quoted.insert(format!("{name} is deducted in the stated expression"));
         }
         let cited = (expression.is_some() || listed.contains(*name))
