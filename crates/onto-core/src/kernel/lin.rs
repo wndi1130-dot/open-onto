@@ -3,6 +3,99 @@ use crate::kernel::{Checked, Rat, Stop, rat::require};
 
 pub type Mat = Vec<Vec<Rat>>;
 
+/// One allowance per request. Search cannot consume the independent proof
+/// replay allowance. Scratch counts live temporary storage, not returned data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestMeter {
+    pub search_steps_rem: u64,
+    pub replay_steps_rem: u64,
+    pub live_scratch_bytes: usize,
+    pub max_scratch_bytes: usize,
+}
+
+impl Default for RequestMeter {
+    fn default() -> Self {
+        Self {
+            search_steps_rem: 16_000_000,
+            replay_steps_rem: 8_000_000,
+            live_scratch_bytes: 0,
+            max_scratch_bytes: 32 * 1024 * 1024,
+        }
+    }
+}
+
+impl RequestMeter {
+    pub fn charge_search(&mut self, steps: u64) -> Checked<()> {
+        self.search_steps_rem = self
+            .search_steps_rem
+            .checked_sub(steps)
+            .ok_or(Stop::Limit)?;
+        Ok(())
+    }
+
+    pub fn charge_replay(&mut self, steps: u64) -> Checked<()> {
+        self.replay_steps_rem = self
+            .replay_steps_rem
+            .checked_sub(steps)
+            .ok_or(Stop::Limit)?;
+        Ok(())
+    }
+
+    /// Returns the byte count to pass to `release_scratch`.
+    pub fn reserve_scratch(&mut self, bytes: usize) -> Checked<usize> {
+        self.live_scratch_bytes = self
+            .live_scratch_bytes
+            .checked_add(bytes)
+            .filter(|&total| total <= self.max_scratch_bytes)
+            .ok_or(Stop::Limit)?;
+        Ok(bytes)
+    }
+
+    pub fn release_scratch(&mut self, bytes: usize) {
+        self.live_scratch_bytes = self.live_scratch_bytes.saturating_sub(bytes);
+    }
+
+    pub(crate) fn with_scratch<T>(
+        &mut self,
+        bytes: usize,
+        f: impl FnOnce(&mut Self) -> Checked<T>,
+    ) -> Checked<T> {
+        let reserved = self.reserve_scratch(bytes)?;
+        let result = f(self);
+        self.release_scratch(reserved);
+        result
+    }
+
+    /// Lend the remaining allowance to an existing dense kernel. Its cell
+    /// reservations are cumulative, so even overlapping blocks fit. Keep the
+    /// step charges on error as well as success.
+    pub(crate) fn with_budget<T>(
+        &mut self,
+        replay: bool,
+        f: impl FnOnce(&mut Budget) -> Checked<T>,
+    ) -> Checked<T> {
+        let bytes = self
+            .max_scratch_bytes
+            .checked_sub(self.live_scratch_bytes)
+            .ok_or(Stop::Limit)?;
+        let steps = if replay {
+            &mut self.replay_steps_rem
+        } else {
+            &mut self.search_steps_rem
+        };
+        let mut budget = Budget::new(*steps, bytes / size_of::<Rat>());
+        let result = f(&mut budget);
+        *steps = budget.steps;
+        result
+    }
+}
+
+pub(crate) fn scratch_bytes<T>(len: usize) -> Checked<usize> {
+    std::alloc::Layout::array::<T>(len)
+        .map(|layout| layout.size())
+        .map_err(|_| Stop::Limit)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
     pub steps: u64,
@@ -119,6 +212,19 @@ pub(crate) fn pivot(
     let Some((p, _)) = best else {
         return Ok(false);
     };
+    pivot_at(t, basis, p, col, b)?;
+    Ok(true)
+}
+
+fn pivot_at(
+    t: &mut [Vec<Rat>],
+    basis: &mut [usize],
+    p: usize,
+    col: usize,
+    b: &mut Budget,
+) -> Checked<()> {
+    let m = basis.len();
+    let rhs = t[m].len() - 1;
     let pivot = t[p][col];
     b.spend((rhs + 1).saturating_mul(2).saturating_add(m))?;
     for a in &mut t[p] {
@@ -133,7 +239,103 @@ pub(crate) fn pivot(
         eliminate(t, i, p, f)?;
     }
     basis[p] = col;
-    Ok(true)
+    Ok(())
+}
+
+fn optimize_tableau(
+    t: &mut [Vec<Rat>],
+    basis: &mut [usize],
+    cols: usize,
+    b: &mut Budget,
+) -> Checked<()> {
+    loop {
+        b.spend(cols.saturating_add(1))?;
+        let Some(col) = (0..cols).find(|&j| t[basis.len()][j].n < 0) else {
+            return Ok(());
+        };
+        if !pivot(t, basis, col, b)? {
+            return Err(Stop::Unsupported); // Unbounded objective.
+        }
+    }
+}
+
+/// Maximize c.x subject to rows of the form a.x <= h. Split free coordinates
+/// into positive and negative parts. A nonnegative dual needs no such split.
+/// One artificial column gives a feasible starting basis even for negative
+/// right-hand sides. Both phases use the same metered Bland pivot as Farkas.
+pub(crate) fn simplex(
+    c: &[Rat],
+    rows: &[(Vec<Rat>, Rat)],
+    free: bool,
+    b: &mut Budget,
+) -> Checked<(Rat, Vec<Rat>)> {
+    let n = c.len();
+    let m = rows.len();
+    let width = n.checked_mul(if free { 2 } else { 1 }).ok_or(Stop::Limit)?;
+    let artificial = width.checked_add(m).ok_or(Stop::Limit)?;
+    let cols = artificial.checked_add(2).ok_or(Stop::Limit)?;
+    let rhs = cols - 1;
+    b.reserve(m + 1, cols)?;
+    b.reserve(m + 1, 2)?;
+    b.reserve(n, 1)?;
+    let mut t = vec![vec![Rat::ZERO; cols]; m + 1];
+    let mut basis: Vec<_> = (width..artificial).collect();
+    for (i, (row, h)) in rows.iter().enumerate() {
+        require(row.len() == n)?;
+        h.validate()?;
+        for (j, &a) in row.iter().enumerate() {
+            a.validate()?;
+            t[i][j] = a;
+            if free {
+                t[i][n + j] = a.neg()?;
+            }
+        }
+        t[i][width + i] = Rat::ONE;
+        t[i][artificial] = Rat::integer(-1);
+        t[i][rhs] = *h;
+    }
+    if let Some(p) = (0..m).min_by(|&i, &j| t[i][rhs].cmp_valid(t[j][rhs]))
+        && t[p][rhs].n < 0
+    {
+        t[m][artificial] = Rat::ONE;
+        pivot_at(&mut t, &mut basis, p, artificial, b)?;
+        optimize_tableau(&mut t, &mut basis, artificial, b)?;
+        if t[m][rhs] != Rat::ZERO {
+            return Err(Stop::Uninhabited);
+        }
+        // A zero-valued artificial basic variable may remain in a degenerate
+        // optimum. The independent slack columns guarantee a replacement.
+        if let Some(p) = basis.iter().position(|&j| j == artificial) {
+            let j = (0..artificial)
+                .find(|&j| t[p][j].n != 0)
+                .ok_or(Stop::Invalid)?;
+            pivot_at(&mut t, &mut basis, p, j, b)?;
+        }
+    }
+    t[m].fill(Rat::ZERO);
+    for (j, &a) in c.iter().enumerate() {
+        t[m][j] = a.neg()?;
+        if free {
+            t[m][n + j] = a;
+        }
+    }
+    for (i, &j) in basis.iter().enumerate() {
+        let factor = t[m][j];
+        if factor.n != 0 {
+            b.spend(cols.saturating_mul(4))?;
+            eliminate(&mut t, m, i, factor)?;
+        }
+    }
+    optimize_tableau(&mut t, &mut basis, artificial, b)?;
+    let mut x = vec![Rat::ZERO; n];
+    for (i, &j) in basis.iter().enumerate() {
+        if j < n {
+            x[j] = x[j].add(t[i][rhs])?;
+        } else if j < width {
+            x[j - n] = x[j - n].sub(t[i][rhs])?;
+        }
+    }
+    Ok((t[m][rhs], x))
 }
 
 /// Fixed pivot order, never pivot on columns at or beyond `pivot_cols`.

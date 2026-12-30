@@ -7,7 +7,9 @@ use crate::kernel::{
 use std::{collections::BTreeMap, rc::Rc};
 
 pub const MAX_SYMBOLS: usize = 32;
+pub mod sensor_dual;
 mod volume;
+pub use sensor_dual::*;
 pub use volume::*;
 const TWO: Rat = Rat::integer(2);
 #[derive(Clone, Debug, PartialEq, Eq)]
