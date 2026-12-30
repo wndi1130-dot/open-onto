@@ -234,6 +234,11 @@ enum WorldCmd {
         #[command(flatten)]
         intervention: Intervention,
     },
+    /// Solve the compiled world through checked v5.2 exact-rational proof kernels (DM, Farkas, MUS, Sheaf H1, Tropical).
+    Solve {
+        #[arg(long)]
+        inquiry: Option<String>,
+    },
 }
 #[derive(Subcommand)]
 enum Cmd {

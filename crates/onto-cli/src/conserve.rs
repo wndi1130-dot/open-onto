@@ -485,8 +485,10 @@ pub(super) fn world_value(
     let parts = intervention.parts()?;
     match mode {
         "run" if parts.is_none() => return Err("world run needs --do, --shift or --regime".into()),
-        "check" | "predict" if parts.is_some() => return Err("unexpected intervention".into()),
-        "check" | "predict" | "run" | "verify" | "export" => {}
+        "check" | "predict" | "solve" if parts.is_some() => {
+            return Err("unexpected intervention".into());
+        }
+        "check" | "predict" | "run" | "verify" | "export" | "solve" => {}
         _ => return Err("invalid world mode".into()),
     }
     if (mode == "verify") != certificate.is_some() {
@@ -511,6 +513,11 @@ pub(super) fn world_value(
     }
     if mode == "predict" {
         return Ok(json!(predict::predict(&state, scope, &texts, !no_jepa)?));
+    }
+    if mode == "solve" {
+        let prog = program::compile(&state, scope, &texts)?;
+        let report = onto_core::kernel::bridge::solve_world(&state, &prog, &snapshot)?;
+        return serde_json::to_value(&report).map_err(|e| e.to_string());
     }
     let cert = program::certificate(&state, scope, &texts, &snapshot, pin.unwrap_or_default())?;
     let mut value = serde_json::to_value(&cert).map_err(|e| e.to_string())?;
@@ -583,6 +590,18 @@ fn world_output(dir: &Path, command: WorldCmd) -> Result<Output, String> {
             } else {
                 output(&cert, cert.json()?)
             };
+        }
+        WorldCmd::Solve { inquiry } => {
+            let WorldInputs {
+                state,
+                scope,
+                texts,
+                snapshot,
+            } = world_inputs(dir, inquiry.as_deref())?;
+            let prog = program::compile(&state, scope.as_ref(), &texts)?;
+            let report = onto_core::kernel::bridge::solve_world(&state, &prog, &snapshot)?;
+            let human = onto_core::kernel::bridge::format_human(&report);
+            return output(report, human);
         }
     };
     let human = pretty(&value)?;

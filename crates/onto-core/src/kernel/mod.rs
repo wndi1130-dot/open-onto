@@ -1,5 +1,6 @@
 //! Checked synchronous proof kernels. I/O is confined to the optional
 //! golden store and the separate local benchmark runner.
+pub mod bridge;
 pub mod dm_decomp;
 pub mod dream_lib;
 pub mod evalue_align;

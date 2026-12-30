@@ -162,8 +162,8 @@ fn tools_list(toolset: &str) -> Value {
             ),
             (
                 "onto_sim",
-                "Check arithmetic with units, propagate a sign, run audit/tornado/signposts, account for every number (conserve), find contradictory ratios (gauge), list values the records force (holes), or check, run and verify a read-only world.",
-                json!({"action":{"enum":["check","propagate","audit","tornado","signposts","conserve","gauge","holes","world"]},"mode":{"enum":["check","run","verify"]},"do":{"type":"string"},"shift":{"type":"string"},"regime":{"type":"string"},"certificate":{"type":"string"},"no_jepa":{"type":"boolean"},"expr":{"type":"string"},"against":{"type":"string"},"entity":{"type":"string"},"dir":{"enum":["up","down"]},"inquiry":{"type":"string"}}),
+                "Check arithmetic with units, propagate a sign, run audit/tornado/signposts, account for every number (conserve), find contradictory ratios (gauge), list values the records force (holes), or check, run, verify and solve a read-only world.",
+                json!({"action":{"enum":["check","propagate","audit","tornado","signposts","conserve","gauge","holes","world"]},"mode":{"enum":["check","run","verify","solve"]},"do":{"type":"string"},"shift":{"type":"string"},"regime":{"type":"string"},"certificate":{"type":"string"},"no_jepa":{"type":"boolean"},"expr":{"type":"string"},"against":{"type":"string"},"entity":{"type":"string"},"dir":{"enum":["up","down"]},"inquiry":{"type":"string"}}),
                 vec!["action"],
             ),
         ] {

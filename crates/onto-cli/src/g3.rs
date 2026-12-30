@@ -51,8 +51,8 @@ pub(super) fn world(dir: &Path, args: &Value) -> Result<Value, String> {
         no_jepa: bool,
     }
     let r: Request = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
-    if r.action != "world" || !matches!(r.mode.as_str(), "check" | "run" | "verify") {
-        return Err("expected world check, run or verify".into());
+    if r.action != "world" || !matches!(r.mode.as_str(), "check" | "run" | "verify" | "solve") {
+        return Err("expected world check, run, verify or solve".into());
     }
     let intervention = Intervention {
         set: r.set,
