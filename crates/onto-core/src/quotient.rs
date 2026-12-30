@@ -744,7 +744,8 @@ impl Quotient {
                     && support().any(|ev| {
                         let pre = format!("{cur} {raw_t}");
                         let post = format!("{raw_t} {cur}");
-                        ev.quote.contains(&pre) || ev.quote.contains(&post)
+                        crate::extract::contains_bounded_literal(&ev.quote, &pre)
+                            || crate::extract::contains_bounded_literal(&ev.quote, &post)
                     })
                 {
                     unit = cur;
@@ -774,7 +775,30 @@ impl Quotient {
                 && basis.as_ref().is_none_or(|b| {
                     crate::facet::printed_cached(b, passages.iter().copied(), &mut normalized)
                 });
-            if !basis_ok || per.is_some() && !per_ok {
+            let is_protected_basis = |b: &str| -> bool {
+                !crate::facet::reality(b).is_empty()
+                    || b.split_whitespace().any(|w| {
+                        matches!(
+                            w,
+                            "fcst"
+                                | "est"
+                                | "proj"
+                                | "adj"
+                                | "adjusted"
+                                | "gaap"
+                                | "ifrs"
+                                | "non"
+                                | "actual"
+                                | "actuals"
+                                | "act"
+                                | "unaudited"
+                                | "restated"
+                        )
+                    })
+            };
+            let need_local_q_walk =
+                (basis.is_none() || basis_is_range_clause) && st.qualifiers.contains_key("basis");
+            if !basis_ok || need_local_q_walk || (per.is_some() && !per_ok) {
                 let quoted = passages.len();
                 for ev in support() {
                     if let Some(body) = texts.get(&ev.source) {
@@ -807,10 +831,15 @@ impl Quotient {
                             }));
                 }
             }
-            if (basis.is_none() || !basis_ok) && has_header_or_q_basis {
+            // Heal missing, range-clause, or unprinted synthetic meta-bases (e.g. "derived"),
+            // while NEVER overwriting explicit accounting/reality bases (e.g. "Fcst" under "Actual")
+            // and NEVER performing whole-document bleed outside quote/local context/header.
+            let healable_basis = has_header_or_q_basis
+                && (basis.is_none()
+                    || basis_is_range_clause
+                    || (!basis_ok && basis.as_deref().is_some_and(|b| !is_protected_basis(b))));
+            if healable_basis {
                 let mut candidate: Option<String> = None;
-                // Check Q|basis first ONLY when verbatim printed in the statement's own
-                // quote/context passages (never whole-document bleed) and not a range clause.
                 if let Some(raw_q) = st.qualifiers.get("basis") {
                     let q_norm = crate::facet::basis(raw_q, unit);
                     if !q_norm.is_empty()
@@ -840,27 +869,6 @@ impl Quotient {
                     }
                     if all_have && !any_missing && uniq.len() == 1 {
                         candidate = uniq.into_iter().next();
-                    }
-                }
-                if candidate.is_none()
-                    && let Some(raw_q) = st.qualifiers.get("basis")
-                {
-                    let q_norm = crate::facet::basis(raw_q, unit);
-                    if !q_norm.is_empty()
-                        && !matches!(q_norm.as_str(), "none" | "unknown" | "n a")
-                        && !q_norm.contains(';')
-                        && !is_range_clause(&q_norm)
-                        && support().any(|ev| {
-                            texts.get(&ev.source).is_some_and(|body| {
-                                crate::facet::printed_cached(
-                                    &q_norm,
-                                    std::iter::once(body.as_str()),
-                                    &mut normalized,
-                                )
-                            })
-                        })
-                    {
-                        candidate = Some(q_norm);
                     }
                 }
                 if let Some(healed) = candidate {

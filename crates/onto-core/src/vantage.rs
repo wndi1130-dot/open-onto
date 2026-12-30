@@ -197,31 +197,57 @@ struct Draft {
     numbers: BTreeSet<String>,
 }
 
+fn is_currency_prefix(c: char) -> bool {
+    matches!(c, '$' | '€' | '£' | '¥' | '₩')
+}
+
 fn canonical_number_tokens(s: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        let sign_neg = matches!(bytes[i], b'-') || s[i..].starts_with('−');
-        let sign_pos = bytes[i] == b'+';
-        let sign_len = if s[i..].starts_with('−') {
-            '−'.len_utf8()
-        } else if sign_neg || sign_pos {
-            1
-        } else {
-            0
-        };
-        let num_start = i + sign_len;
+        let mut cur = i;
+        let mut sign_neg = false;
+        let mut saw_sign = false;
+        let mut saw_currency = false;
+        // Consume optional sign and/or currency symbol in either order (`-$345`, `$-345`, `$345`).
+        for _ in 0..2 {
+            if cur >= bytes.len() {
+                break;
+            }
+            if !saw_sign && (bytes[cur] == b'-' || s[cur..].starts_with('−')) {
+                sign_neg = true;
+                saw_sign = true;
+                cur += if s[cur..].starts_with('−') {
+                    '−'.len_utf8()
+                } else {
+                    1
+                };
+            } else if !saw_sign && bytes[cur] == b'+' {
+                saw_sign = true;
+                cur += 1;
+            } else if !saw_currency
+                && let Some(ch) = s[cur..].chars().next()
+                && is_currency_prefix(ch)
+            {
+                saw_currency = true;
+                cur += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let num_start = cur;
         if num_start >= bytes.len() || !bytes[num_start].is_ascii_digit() {
             i += s[i..].chars().next().map_or(1, char::len_utf8);
             continue;
         }
         // Reject numbers glued to an alphanumeric/identifier prefix (e.g., `VCH-01`, `s12`).
         let glued_before = i > 0
-            && s[..i]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '/' | '-' | '−' | '+'));
+            && s[..i].chars().next_back().is_some_and(|c| {
+                c.is_alphanumeric()
+                    || matches!(c, '_' | '/' | '-' | '−' | '+')
+                    || is_currency_prefix(c)
+            });
         let mut end = num_start;
         while end < bytes.len()
             && (bytes[end].is_ascii_digit()
@@ -238,27 +264,40 @@ fn canonical_number_tokens(s: &str) -> BTreeSet<String> {
                 .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '/' | '-' | '−' | '+'));
         if !glued_before && !glued_after {
             let core = &s[num_start..end];
-            // Strip thousands separators (commas followed by 3 digits) and canonicalize decimal zeros.
-            let stripped = core.replace(',', "");
-            if stripped.bytes().filter(|&b| b == b'.').count() <= 1 {
-                let mut norm = if let Some((int_p, frac_p)) = stripped.split_once('.') {
-                    let int_clean = int_p.trim_start_matches('0');
+            if core.bytes().filter(|&b| b == b'.').count() <= 1 {
+                let (int_raw, frac_raw) = match core.split_once('.') {
+                    Some((a, b)) => (a, Some(b)),
+                    None => (core, None),
+                };
+                // Only strip commas when they form strict 3-digit thousands groups (e.g. `1,200`),
+                // keeping European decimal commas (`7,80`) distinct from `780`.
+                let valid_thousands = !int_raw.contains(',')
+                    || (frac_raw.is_none_or(|f| !f.contains(','))
+                        && int_raw.split(',').enumerate().all(|(idx, g)| {
+                            if idx == 0 {
+                                (1..=3).contains(&g.len())
+                            } else {
+                                g.len() == 3
+                            }
+                        }));
+                let mut norm = if valid_thousands {
+                    let int_stripped = int_raw.replace(',', "");
+                    let int_clean = int_stripped.trim_start_matches('0');
                     let int_clean = if int_clean.is_empty() { "0" } else { int_clean };
-                    let frac_clean = frac_p.trim_end_matches('0');
-                    if frac_clean.is_empty() {
-                        int_clean.to_owned()
+                    if let Some(frac_p) = frac_raw {
+                        let frac_clean = frac_p.trim_end_matches('0');
+                        if frac_clean.is_empty() {
+                            int_clean.to_owned()
+                        } else {
+                            format!("{int_clean}.{frac_clean}")
+                        }
                     } else {
-                        format!("{int_clean}.{frac_clean}")
+                        int_clean.to_owned()
                     }
                 } else {
-                    let int_clean = stripped.trim_start_matches('0');
-                    if int_clean.is_empty() {
-                        "0".to_owned()
-                    } else {
-                        int_clean.to_owned()
-                    }
+                    core.to_owned()
                 };
-                if sign_neg && norm != "0" {
+                if sign_neg && norm.bytes().any(|b| matches!(b, b'1'..=b'9')) {
                     norm.insert(0, '-');
                 }
                 out.insert(norm);
@@ -2207,7 +2246,7 @@ fn assemble(
         for surp in tier_a.into_iter().take(3) {
             let obs = amount(surp.observed);
             let exp = amount(surp.predicted);
-            let covered = page.draft.cites(&surp.statement)
+            let covered = (engaged || page.draft.cites(&surp.statement))
                 && page.draft.covers_raw(&obs)
                 && page.draft.covers_raw(&exp);
             let line = format!(
@@ -2216,7 +2255,9 @@ fn assemble(
             );
             page.add(DECISION, 2, line, covered);
         }
-        if let Ok(trace) = prog.run(program::Query::Base) {
+        if (!engaged || !req.thresholds.is_empty())
+            && let Ok(trace) = prog.run(program::Query::Base)
+        {
             for tp in trace
                 .tipping_points
                 .iter()
@@ -2237,7 +2278,7 @@ fn assemble(
                 if engaged && (unit.is_empty() || tp.statements.is_empty()) {
                     continue;
                 }
-                let unit_suffix = if unit.is_empty() {
+                let unit_suffix = if unit.is_empty() || unit == "1" {
                     String::new()
                 } else {
                     format!(" {unit}")

@@ -640,13 +640,110 @@ fn sum_kind(k: &Slot, unit: &str) -> bool {
     k.net_of.is_empty() && sum_kind_shape(k, unit)
 }
 
-fn strip_consolidated(basis: &str, period: &str) -> String {
+fn strip_consolidated(basis: &str, period: &str) -> Option<String> {
+    if !basis.split_whitespace().any(|w| w == "consolidated") {
+        return None;
+    }
     let p_low = period.trim().to_ascii_lowercase();
-    basis
+    let core = basis
         .split_whitespace()
         .filter(|w| *w != "consolidated" && (p_low.is_empty() || *w != p_low))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    (!core.is_empty() && core != basis).then_some(core)
+}
+
+fn is_conflicting_basis_tail(tail: &str) -> bool {
+    let low = tail.to_ascii_lowercase();
+    !crate::facet::reality(&low).is_empty()
+        || low.split_whitespace().any(|w| {
+            matches!(
+                w,
+                "pro"
+                    | "forma"
+                    | "adjusted"
+                    | "adj"
+                    | "non"
+                    | "gaap"
+                    | "ifrs"
+                    | "restated"
+                    | "unaudited"
+                    | "preliminary"
+                    | "management"
+                    | "constant"
+                    | "currency"
+                    | "fcst"
+                    | "forecast"
+                    | "budget"
+                    | "estimate"
+                    | "est"
+                    | "guidance"
+                    | "target"
+                    | "plan"
+                    | "projected"
+                    | "proj"
+            )
+        })
+}
+
+fn net_of_record_ids(
+    item: &str,
+    expected: &BTreeSet<String>,
+    own: &BTreeSet<String>,
+) -> Option<BTreeSet<String>> {
+    let mut found = identifiers(item);
+    if found.is_empty()
+        && let Some(id) = spaced_listed_id(item, expected, own)
+    {
+        found.insert(id);
+    }
+    if found.is_empty() || !found.is_subset(expected) {
+        return None;
+    }
+    // Reject items that combine a record ID with extra unindexed deductions or
+    // relational prepositions (e.g., "CN-01 and withholding tax", "returns on INV-01").
+    let norm = crate::horizon::normalized(item);
+    let mut rem_words = Vec::new();
+    for tok in norm.split_whitespace() {
+        let key_norm = canonical_key(tok);
+        if found.contains(&key_norm)
+            || found.iter().any(|id| {
+                let id_low = id.to_ascii_lowercase();
+                let id_clean = id_low.replace('-', "");
+                id_clean == tok
+                    || id_low.split('-').any(|seg| seg == tok)
+                    || (id_clean.starts_with(tok) && tok.bytes().all(|b| b.is_ascii_alphabetic()))
+                    || (id_clean.ends_with(tok) && tok.bytes().all(|b| b.is_ascii_digit()))
+            })
+        {
+            continue;
+        }
+        rem_words.push(tok);
+    }
+    let allowed = |w: &str| {
+        matches!(
+            w,
+            "credit"
+                | "note"
+                | "memo"
+                | "debit"
+                | "voucher"
+                | "invoice"
+                | "ticket"
+                | "record"
+                | "adjustment"
+                | "deduction"
+                | "rebate"
+                | "refund"
+                | "no"
+                | "number"
+        )
+    };
+    if rem_words.iter().all(|w| allowed(w)) {
+        Some(found)
+    } else {
+        None
+    }
 }
 
 fn spaced_listed_id(
@@ -707,15 +804,7 @@ fn plan(owners: &Owners<'_>, index: &Index<'_>, n: &Node<'_>) -> Option<Plan> {
     if !k.net_of.is_empty() {
         let mut net_ids = BTreeSet::new();
         for item in &n.m().net_of {
-            let mut found = identifiers(item);
-            if found.is_empty()
-                && let Some(id) = spaced_listed_id(item, &list.expected, &own)
-            {
-                found.insert(id);
-            }
-            if found.is_empty() {
-                return None;
-            }
+            let found = net_of_record_ids(item, &list.expected, &own)?;
             net_ids.extend(found);
         }
         if net_ids.is_empty() || !net_ids.is_subset(&list.expected) {
@@ -790,13 +879,14 @@ fn plan(owners: &Owners<'_>, index: &Index<'_>, n: &Node<'_>) -> Option<Plan> {
                     || k.basis.split(';').any(|part| part.trim() == src.basis));
             let k_core_basis = strip_consolidated(&k.basis, &k.period);
             let cited_consolidated = cited
-                && !k_core_basis.is_empty()
-                && k_core_basis != k.basis
-                && (src.basis == k_core_basis
-                    || src
-                        .basis
-                        .strip_prefix(k_core_basis.as_str())
-                        .is_some_and(|tail| tail.starts_with(' ')))
+                && k_core_basis.as_deref().is_some_and(|core| {
+                    src.basis == core
+                        || src
+                            .basis
+                            .strip_prefix(core)
+                            .and_then(|t| t.strip_prefix(' '))
+                            .is_some_and(|t| !is_conflicting_basis_tail(t))
+                })
                 && facet::reality(&src.basis) == facet::reality(&k.basis)
                 && !crate::induced::stage_veto(s, index, src, &k.basis)
                 && !crate::induced::stage_veto(s, index, k, &src.basis);
@@ -898,15 +988,18 @@ fn plan(owners: &Owners<'_>, index: &Index<'_>, n: &Node<'_>) -> Option<Plan> {
             return None;
         }
         let k_core = strip_consolidated(&k.basis, &k.period);
-        let prefix = basis
-            .strip_prefix(k.basis.as_str())
-            .is_some_and(|tail| tail.starts_with(' '))
-            || (!k_core.is_empty()
-                && k_core != k.basis
-                && (*basis == &k_core
-                    || basis
-                        .strip_prefix(k_core.as_str())
-                        .is_some_and(|tail| tail.starts_with(' '))));
+        let prefix = crate::facet::reality(basis) == crate::facet::reality(&k.basis)
+            && (basis
+                .strip_prefix(k.basis.as_str())
+                .and_then(|t| t.strip_prefix(' '))
+                .is_some_and(|t| !is_conflicting_basis_tail(t))
+                || k_core.as_deref().is_some_and(|core| {
+                    *basis == core
+                        || basis
+                            .strip_prefix(core)
+                            .and_then(|t| t.strip_prefix(' '))
+                            .is_some_and(|t| !is_conflicting_basis_tail(t))
+                }));
         if bases.len() > 1 && !closed && linked.is_empty() {
             return None;
         }

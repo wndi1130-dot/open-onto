@@ -58,6 +58,9 @@ pub(crate) fn refinement(
 pub(crate) struct Rate {
     pub fine: BoxQ,
     pub coarse: BoxQ,
+    /// Un-inverted verbatim/stated rate interval so `reported_levels()` can divide
+    /// by the exact stated midpoint instead of taking the midpoint of `[1/u, 1/l]`.
+    pub raw_fine: BoxQ,
     pub measurement: Option<MeasurementId>,
     pub statement: StatementId,
     pub inverse: bool,
@@ -189,9 +192,11 @@ pub(crate) fn rate(s: &State, index: &Index<'_>, src: &Slot, dst: &Slot) -> Chec
             {
                 continue;
             }
+            let raw_fine = r.exact.ok_or(Stop::Missing)?;
             let candidate = Rate {
-                fine: directed(r.exact.ok_or(Stop::Missing)?, inverse)?,
+                fine: directed(raw_fine, inverse)?,
                 coarse: directed(r.coarse.ok_or(Stop::Missing)?, inverse)?,
+                raw_fine,
                 measurement: Some(r.m.id.clone()),
                 statement: r.m.statement.clone(),
                 inverse,
@@ -239,32 +244,32 @@ fn verbatim_currency_rate(
     let mut chosen: Option<Rate> = None;
 
     for st in s.statements.values() {
+        if crate::state::inactive(s, &st.id) {
+            continue;
+        }
         let Some(st_src) = crate::quantity::only_source(st) else {
             continue;
         };
         if !endpoint_sources.contains(st_src) {
             continue;
         }
+        // H2: scan ONLY verbatim supporting evidence quotes (never ungrounded `st.text`
+        // or qualifiers).
         let quotes: Vec<&str> = st
             .evidence
             .iter()
             .filter(|e| e.stance == Stance::Supports)
             .map(|e| e.quote.as_str())
             .collect();
-        let haystacks = quotes
-            .iter()
-            .copied()
-            .chain(std::iter::once(st.text.as_str()))
-            .chain(st.qualifiers.values().map(String::as_str));
 
-        for text in haystacks {
+        for text in &quotes {
             let tokens: Vec<&str> = text
                 .split_whitespace()
                 .map(|t| t.trim_matches(|c: char| matches!(c, ',' | ';' | '.' | '(' | ')' | ':')))
                 .filter(|t| !t.is_empty())
                 .collect();
-            for win in tokens.windows(2) {
-                let (num_tok, unit_tok) = (win[0], win[1]);
+            for idx in 0..tokens.len().saturating_sub(1) {
+                let (num_tok, unit_tok) = (tokens[idx], tokens[idx + 1]);
                 let unit_up = unit_tok.to_ascii_uppercase();
                 let inverse = if unit_up == fwd {
                     false
@@ -280,13 +285,23 @@ fn verbatim_currency_rate(
                 {
                     continue;
                 }
-                // Must be verbatim in the statement text or a supporting quote.
-                let verbatim = quotes
-                    .iter()
-                    .any(|q| q.contains(num_tok) && q.to_ascii_uppercase().contains(&unit_up))
-                    || (st.text.contains(num_tok)
-                        && st.text.to_ascii_uppercase().contains(&unit_up));
-                if !verbatim {
+                // Reject bare 4-digit calendar years (e.g. "In 2024 EUR/USD fluctuated")
+                // and require either a decimal literal or an explicit rate cue immediately before.
+                let is_bare_year = num_tok.len() == 4
+                    && num_tok.bytes().all(|b| b.is_ascii_digit())
+                    && num_tok
+                        .parse::<u32>()
+                        .is_ok_and(|y| (1900..=2100).contains(&y));
+                let prev_cue = idx > 0
+                    && matches!(
+                        tokens[idx - 1].to_ascii_lowercase().as_str(),
+                        "@" | "=" | "at" | "rate" | "rates" | "fx" | "converted" | "of"
+                    );
+                if is_bare_year || (!num_tok.contains('.') && !prev_cue) {
+                    continue;
+                }
+                let adjacent = format!("{num_tok} {unit_tok}");
+                if !crate::extract::contains_bounded_literal(text, &adjacent) {
                     continue;
                 }
                 let Ok(fine_raw) = BoxQ::literal(num_tok, "1", false) else {
@@ -295,9 +310,18 @@ fn verbatim_currency_rate(
                 let Ok(coarse_raw) = BoxQ::literal(num_tok, "1", true) else {
                     continue;
                 };
+                if fine_raw.lo.n <= 0 || coarse_raw.lo.n <= 0 {
+                    continue;
+                }
+                let (Ok(fine), Ok(coarse)) =
+                    (directed(fine_raw, inverse), directed(coarse_raw, inverse))
+                else {
+                    continue;
+                };
                 let candidate = Rate {
-                    fine: directed(fine_raw, inverse)?,
-                    coarse: directed(coarse_raw, inverse)?,
+                    fine,
+                    coarse,
+                    raw_fine: fine_raw,
                     measurement: None,
                     statement: st.id.clone(),
                     inverse,

@@ -986,7 +986,7 @@ pub(crate) fn is_identity_candidate(s: &State, a: &EntityId, b: &EntityId) -> bo
         return false;
     }
     let pair = |l: &EntityId, r: &EntityId| l == a && r == b || l == b && r == a;
-    if s.identities
+    !(s.identities
         .values()
         .any(|i| pair(&i.a, &i.b) && i.relation == IdentityRelation::DistinctFrom)
         || s.links.values().any(|l| {
@@ -995,11 +995,7 @@ pub(crate) fn is_identity_candidate(s: &State, a: &EntityId, b: &EntityId) -> bo
                     l.family,
                     LinkFamily::PartOf | LinkFamily::IsA | LinkFamily::Contrasts
                 )
-        })
-    {
-        return false;
-    }
-    true
+        }))
 }
 
 // Freeze lexical eligibility independently of the negative label.
@@ -3161,6 +3157,26 @@ pub fn apply_synchronous_evalue(
         verified_map.insert(cid, (claim, &task.witnesses));
     }
 
+    let anchors = layer_zero(s, scope, &base);
+    // Reject anchor-conflicting candidates upfront before freezing/running e-BH
+    // so post-hoc pruning cannot shrink the denominator below the e-BH threshold.
+    for (&cid, &(claim, witnesses)) in &verified_map {
+        if anchors
+            .iter()
+            .any(|a| conflicting_choices(s, (claim, witnesses), (&a.claim, &a.witnesses)))
+        {
+            return Err(format!(
+                "candidate {} ({}) contradicts a deterministic anchor",
+                cid, claim.id
+            ));
+        }
+    }
+
+    let design_alpha = design.alpha;
+    let m_total = crate::kernel::Rat::integer(
+        i128::try_from(design.candidates.len())
+            .map_err(|_| "candidate count overflow".to_owned())?,
+    );
     let mut family = SynchronousFamily::freeze(design)
         .map_err(|stop| format!("synchronous family rejected: {stop:?}"))?;
     for step in steps {
@@ -3176,7 +3192,52 @@ pub fn apply_synchronous_evalue(
         .collect();
     let fwer_ids: BTreeSet<u32> = family.select_anytime_fwer().into_iter().collect();
 
-    let anchors = layer_zero(s, scope, &base);
+    // Resolve mutual conflicts among e-BH selected candidates in descending e-value
+    // order (tie-break ascending cid), then run an exact e-BH fixed-point shrink so
+    // every surviving candidate satisfies E_i >= m / (alpha * |R*|) (preserving exact
+    // finite-sample FDR <= alpha even after conflict pruning).
+    let mut ranked_sel: Vec<(u32, crate::kernel::Rat)> = Vec::new();
+    for &cid in &selected_ids {
+        let ev = family
+            .evidence(cid)
+            .map_err(|stop| format!("missing evidence: {stop:?}"))?;
+        ranked_sel.push((cid, ev.e()));
+    }
+    ranked_sel.sort_by(|&(ca, ea), &(cb, eb)| {
+        eb.cmp_checked(ea)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| ca.cmp(&cb))
+    });
+    let mut conflict_free: Vec<(u32, crate::kernel::Rat)> = Vec::new();
+    for (cid, e_val) in ranked_sel {
+        let choice = verified_map[&cid];
+        let clashes = conflict_free
+            .iter()
+            .any(|&(other, _)| conflicting_choices(s, choice, verified_map[&other]));
+        if !clashes {
+            conflict_free.push((cid, e_val));
+        }
+    }
+    loop {
+        let k = conflict_free.len();
+        if k == 0 {
+            break;
+        }
+        let cutoff = m_total
+            .div(
+                design_alpha
+                    .mul(crate::kernel::Rat::integer(k as i128))
+                    .map_err(|stop| format!("e-BH shrink arithmetic failed: {stop:?}"))?,
+            )
+            .map_err(|stop| format!("e-BH shrink arithmetic failed: {stop:?}"))?;
+        let before_len = conflict_free.len();
+        conflict_free.retain(|&(_, e_val)| e_val.cmp_checked(cutoff).is_ok_and(|ord| !ord.is_lt()));
+        if conflict_free.len() == before_len {
+            break;
+        }
+    }
+    let admitted_ids: BTreeSet<u32> = conflict_free.into_iter().map(|(cid, _)| cid).collect();
+
     let mut active: Vec<Accepted<'_>> = Vec::new();
     let mut selected_claim_ids = Vec::new();
     let mut candidates = Vec::new();
@@ -3184,14 +3245,7 @@ pub fn apply_synchronous_evalue(
         let ev = family
             .evidence(cid)
             .map_err(|stop| format!("missing evidence: {stop:?}"))?;
-        let sel = selected_ids.contains(&cid);
-        let conflict_anchor = anchors
-            .iter()
-            .any(|a| conflicting_choices(s, (claim, witnesses), (&a.claim, &a.witnesses)));
-        let conflict_active = active
-            .iter()
-            .any(|&other| conflicting_choices(s, (claim, witnesses), other));
-        let admitted = sel && !conflict_anchor && !conflict_active;
+        let admitted = admitted_ids.contains(&cid);
         if admitted {
             selected_claim_ids.push(claim.id.clone());
             active.push((claim, witnesses));
@@ -3199,11 +3253,11 @@ pub fn apply_synchronous_evalue(
         candidates.push(SynchronousCandidateSummary {
             candidate_id: cid,
             claim_id: claim.id.clone(),
-            e_value: ev.e.to_string(),
-            wins: ev.wins,
-            losses: ev.losses,
-            ties: ev.ties,
-            eligible: ev.eligible,
+            e_value: ev.e().to_string(),
+            wins: ev.wins(),
+            losses: ev.losses(),
+            ties: ev.ties(),
+            eligible: ev.eligible(),
             selected_ebh: admitted,
             crossed_anytime_fwer: fwer_ids.contains(&cid),
         });

@@ -71,48 +71,64 @@ fn v13_unified_eprocess_exact_thresholds_ties_recovery_and_40_trial_no_overflow(
     for t in 1..=4_u16 {
         p = p.step(t, 1, true, 1)?;
     }
-    assert_eq!(p.e, Rat::new(23_697, 2_048)?);
-    assert!(p.e.cmp_checked(I(10))?.is_ge());
-    assert_eq!(p.first_crossing, Some(4));
+    assert_eq!(p.e(), Rat::new(23_697, 2_048)?);
+    assert!(p.e().cmp_checked(I(10))?.is_ge());
+    assert_eq!(p.first_crossing(), Some(4));
 
     // 2. Ties preserve wealth exactly (×1) with zero power penalty.
-    let before_tie = p.e;
+    let before_tie = p.e();
     let after_tie = p.step(5, 0, true, 1)?;
-    assert_eq!(after_tie.e, before_tie);
-    assert_eq!(after_tie.ties, 1);
+    assert_eq!(after_tie.e(), before_tie);
+    assert_eq!(after_tie.ties(), 1);
 
     // 3. m=2 at alpha=0.10 (cutoff 20): W=5, L=0 => 182517/8192 ≈ 22.280 >= 20.
     let p5 = p.step(5, 1, true, 1)?;
-    assert_eq!(p5.e, Rat::new(182_517, 8_192)?);
-    assert!(p5.e.cmp_checked(I(20))?.is_ge());
+    assert_eq!(p5.e(), Rat::new(182_517, 8_192)?);
+    assert!(p5.e().cmp_checked(I(20))?.is_ge());
 
     // 4. m=4 at alpha=0.10 (cutoff 40): W=6, L=0 => 1419657/32768 ≈ 43.324 >= 40.
     let p6 = p5.step(6, 1, true, 1)?;
-    assert_eq!(p6.e, Rat::new(1_419_657, 32_768)?);
-    assert!(p6.e.cmp_checked(I(40))?.is_ge());
+    assert_eq!(p6.e(), Rat::new(1_419_657, 32_768)?);
+    assert!(p6.e().cmp_checked(I(40))?.is_ge());
 
     // 5. Recovery after a loss: W=11, L=1 => arms[0]=0, arms[1]+arms[2] > 10!
     let mut rec = UnifiedEProcess::initial(Rat::new(1, 10)?)?;
     rec = rec.step(1, -1, true, 1)?;
-    assert_eq!(rec.arms[0], Rat::ZERO);
+    assert_eq!(rec.arms()[0], Rat::ZERO);
     for t in 2..=12_u16 {
         rec = rec.step(t, 1, true, 1)?;
     }
-    assert_eq!((rec.wins, rec.losses), (11, 1));
+    assert_eq!((rec.wins(), rec.losses()), (11, 1));
     assert!(
-        rec.e.cmp_checked(I(10))?.is_gt(),
+        rec.e().cmp_checked(I(10))?.is_gt(),
         "expected recovery > 10, got {}",
-        rec.e
+        rec.e()
     );
-    assert_eq!(rec.first_crossing, Some(12));
+    assert_eq!(rec.first_crossing(), Some(12));
 
-    // 6. Zero i128 overflow across all 40 consecutive wins.
+    // 6. Zero i128 overflow across all 40 consecutive wins, even when compared against
+    //    high-denominator e-BH cutoffs (t=40, m=16, alpha=3/20 & alpha=27/10^13).
     let mut max40 = UnifiedEProcess::initial(Rat::new(1, 10)?)?;
     for t in 1..=40_u16 {
         max40 = max40.step(t, 1, true, 1)?;
     }
-    assert_eq!(max40.eligible, 40);
-    assert!(max40.e.d > 0 && max40.e.n > 0);
+    assert_eq!(max40.eligible(), 40);
+    assert!(max40.e().d > 0 && max40.e().n > 0);
+    assert!(max40.e().cmp_checked(Rat::new(320, 27)?)?.is_gt());
+    // 5/8 * 2^40 ≈ 6.87e11 lies strictly between 16e12/27 (≈ 5.93e11) and 160e12/27 (≈ 5.93e12);
+    // exact continued-fraction comparison must succeed with zero i128 overflow.
+    assert!(
+        max40
+            .e()
+            .cmp_checked(Rat::new(16_000_000_000_000, 27)?)?
+            .is_gt()
+    );
+    assert!(
+        max40
+            .e()
+            .cmp_checked(Rat::new(160_000_000_000_000, 27)?)?
+            .is_lt()
+    );
     // 41st step hits deterministic Stop::Limit.
     assert_eq!(max40.step(41, 1, true, 1), Err(Stop::Limit));
     Ok(())
@@ -133,14 +149,14 @@ fn v13_exact_finite_sample_fdr_enumeration_independent_and_fully_correlated() ->
         for b in 1..=10_u16 {
             let sign = if path & (1 << (b - 1)) != 0 { 1 } else { -1 };
             fam.advance_block(sync_step(b, &[(1, sign)]))?;
-            if !stopped && fam.evidence(1)?.first_crossing.is_some() {
-                stopped_e_sum = stopped_e_sum.add(fam.evidence(1)?.e)?;
+            if !stopped && fam.evidence(1)?.first_crossing().is_some() {
+                stopped_e_sum = stopped_e_sum.add(fam.evidence(1)?.e())?;
                 anytime_rejections += 1;
                 stopped = true;
             }
         }
         if !stopped {
-            stopped_e_sum = stopped_e_sum.add(fam.evidence(1)?.e)?;
+            stopped_e_sum = stopped_e_sum.add(fam.evidence(1)?.e())?;
         }
         if !fam.select_ebh()?.is_empty() {
             fixed_rejections += 1;
@@ -755,4 +771,508 @@ fn d2_core_stock_point_vs_flow_interval_refuses_unsliced_subinterval() {
         check_temporal_query(&flow, TemporalQuery::Point(t_jun)).is_err(),
         "must refuse evaluating annual flow at an interior instant"
     );
+}
+
+// ───────────────────────── Neon xhigh Review Regression Suite (Blockers #1-#9, Majors #10-#12, Minor #13) ─────────────────────────
+
+#[test]
+fn d2_core_per_new_supersession_orphaned_withdrawal_and_pruned_supersedes() {
+    let t_jan = PartialDate("2025-01-01".into()).to_start_ts().unwrap().0;
+    let t_feb = PartialDate("2025-02-01".into()).to_start_ts().unwrap().0;
+    let t_mar = PartialDate("2025-03-01".into()).to_start_ts().unwrap().0;
+    let t_apr = PartialDate("2025-04-01".into()).to_start_ts().unwrap().0;
+
+    let b1 = make_batch(
+        "b1",
+        t_jan,
+        vec![
+            Event::Source(make_src("s1", t_jan)),
+            Event::Statement(make_stmt("st_old", "s1", Some("2025-01-01"))),
+        ],
+    );
+    // Two distinct supersessions of st_old: st_new_1 effective Feb, st_new_2 effective Jun.
+    let b2 = make_batch(
+        "b2",
+        t_feb,
+        vec![
+            Event::Source(make_src("s2", t_feb)),
+            Event::Statement(make_stmt("st_new_1", "s2", Some("2025-02-01"))),
+            Event::Statement(make_stmt("st_new_2", "s2", Some("2025-06-01"))),
+            Event::Supersede(Supersede {
+                old: StatementId("st_old".into()),
+                new: Some(StatementId("st_new_1".into())),
+                effective: Some(PartialDate("2025-02-01".into())),
+                reason: "feb restatement".into(),
+                withdrawn: false,
+            }),
+            Event::Supersede(Supersede {
+                old: StatementId("st_old".into()),
+                new: Some(StatementId("st_new_2".into())),
+                effective: Some(PartialDate("2025-06-01".into())),
+                reason: "jun restatement".into(),
+                withdrawn: false,
+            }),
+        ],
+    );
+    // In Mar, withdraw ONLY st_new_2 (whose supersession is not even effective yet at v=Mar!).
+    let b3 = make_batch(
+        "b3",
+        t_mar,
+        vec![Event::Supersede(Supersede {
+            old: StatementId("st_old".into()),
+            new: Some(StatementId("st_new_2".into())),
+            effective: None,
+            reason: "retract jun restatement".into(),
+            withdrawn: true,
+        })],
+    );
+    // In Apr, withdraw st_new_1.
+    let b4 = make_batch(
+        "b4",
+        t_apr,
+        vec![Event::Supersede(Supersede {
+            old: StatementId("st_old".into()),
+            new: Some(StatementId("st_new_1".into())),
+            effective: None,
+            reason: "retract feb restatement".into(),
+            withdrawn: true,
+        })],
+    );
+
+    let all = vec![b1, b2, b3, b4];
+
+    // At k=Mar, v=Mar: st_new_1 is still active (NOT cancelled by orphaned withdrawal of st_new_2),
+    // and st_new_2 is pruned from both statements AND st.supersedes.
+    let s_mar = State::at(&all, Ts(t_mar), Ts(t_mar)).unwrap();
+    assert_eq!(
+        state::derive(&s_mar)[&StatementId("st_old".into())].standing,
+        Standing::Superseded
+    );
+    assert!(
+        !s_mar
+            .statements
+            .contains_key(&StatementId("st_new_2".into()))
+    );
+    assert!(
+        s_mar
+            .supersedes
+            .values()
+            .flatten()
+            .all(|sup| sup.new.as_ref() != Some(&StatementId("st_new_2".into()))),
+        "future-pruned st_new_2 must not remain in s.supersedes"
+    );
+
+    // At k=Apr, v=Mar: st_new_1 is now withdrawn too, so st_old is restored to Supported.
+    let s_apr = State::at(&all, Ts(t_apr), Ts(t_mar)).unwrap();
+    assert_eq!(
+        state::derive(&s_apr)[&StatementId("st_old".into())].standing,
+        Standing::Supported
+    );
+}
+
+#[test]
+fn neon_review_statement_bound_grounding_polarity_and_guards() {
+    use onto_core::program::{self, Rule};
+
+    let count_ineq = |v: &MiniVault| -> (usize, usize) {
+        let p = program::compile(&v.state, None, &v.texts).unwrap();
+        let ge = p
+            .rules
+            .iter()
+            .filter(|r| matches!(r, Rule::AtLeast(..)))
+            .count();
+        let le = p
+            .rules
+            .iter()
+            .filter(|r| matches!(r, Rule::AtMost(..)))
+            .count();
+        (ge, le)
+    };
+
+    let with_covenant = |quote: &str, claim_text: &str| {
+        let mut v = MiniVault::default();
+        let body = format!("In 2025 Alpha Corp reported reserve of 900 t.\n{quote}");
+        let reply = format!(
+            "C|1|asserted|unknown|In 2025 Alpha Corp reported reserve of 900 t.\n\
+             M|Alpha Corp|reserve|stock|2025|900 t|audited|none|none|reserve\n\
+             C|2|asserted|unknown|{claim_text}"
+        );
+        v.add("base", &body, &reply);
+        v
+    };
+
+    // 1. Ungrounded st.text without bound in e.quote -> 0 inequality rules.
+    let v1 = with_covenant(
+        "Alpha Corp reserve was stable in 2025.",
+        "Alpha Corp reserve must be >= 801 t.",
+    );
+    assert_eq!(
+        count_ineq(&v1),
+        (0, 0),
+        "ungrounded st.text must not emit a bound"
+    );
+
+    // 2. Bare conditional without breach trigger -> 0 inequality rules.
+    let q2 = "If Alpha Corp reserve falls below 801 t, dividends are suspended.";
+    let v2 = with_covenant(q2, q2);
+    assert_eq!(
+        count_ineq(&v2),
+        (0, 0),
+        "bare conditional must not emit a bound"
+    );
+
+    // 3. Multi-bound sentence (`>= 500 t and <= 800 t`) -> 0 inequality rules.
+    let q3 = "Alpha Corp reserve must be >= 500 t and <= 950 t.";
+    let v3 = with_covenant(q3, q3);
+    assert_eq!(
+        count_ineq(&v3),
+        (0, 0),
+        "multi-bound sentence must fail closed"
+    );
+
+    // 4. Magnitude multiplier (`50 t million`) or rate (`50 t per year`) -> 0 inequality rules.
+    let q4 = "Alpha Corp reserve must be >= 50 t million.";
+    let v4 = with_covenant(q4, q4);
+    assert_eq!(count_ineq(&v4), (0, 0), "scaled unit must fail closed");
+
+    let q4b = "Alpha Corp reserve must be <= 50 t per year.";
+    let v4b = with_covenant(q4b, q4b);
+    assert_eq!(count_ineq(&v4b), (0, 0), "rate bound must fail closed");
+
+    // 5. Negated minimum (`must not fall below 801 t`) -> AtLeast (NOT AtMost!).
+    let q5 = "Alpha Corp reserve must not fall below 801 t.";
+    let v5 = with_covenant(q5, q5);
+    assert_eq!(
+        count_ineq(&v5),
+        (1, 0),
+        "must not fall below must emit AtLeast"
+    );
+
+    // 6. Affirmative bound followed by `; failure constitutes an event of default.` -> AtLeast (NOT inverted!).
+    let q6 =
+        "Covenant requires Alpha Corp reserve >= 801 t; failure constitutes an event of default.";
+    let v6 = with_covenant(q6, q6);
+    assert_eq!(
+        count_ineq(&v6),
+        (1, 0),
+        "trailing default clause after semicolon must not invert affirmative >= bound"
+    );
+
+    // 7. True breach trigger (`Event of default occurs if ... falls below 801 t`) -> inverted to AtLeast!
+    let q7 = "Event of default occurs if Alpha Corp reserve falls below 801 t.";
+    let v7 = with_covenant(q7, q7);
+    assert_eq!(
+        count_ineq(&v7),
+        (1, 0),
+        "event of default if falls below must invert to AtLeast"
+    );
+}
+
+#[test]
+fn neon_review_vantage_signed_currency_european_decimal_and_tipping_gate() {
+    let mut v = MiniVault::default();
+    v.reading(
+        "d1",
+        "In 2025 Alpha Corp reported profit of 345 USD on gross basis.",
+        "Alpha Corp|profit|flow|2025|345 USD|gross|none|none|profit",
+    );
+    v.reading(
+        "d1b",
+        "In 2025 Alpha Corp reported profit of 400 USD on net basis.",
+        "Alpha Corp|profit|flow|2025|400 USD|net|none|none|profit",
+    );
+    v.reading(
+        "d2",
+        "In 2025 Alpha Corp reported backlog of 780 USD on gross basis.",
+        "Alpha Corp|backlog|stock|2025|780 USD|gross|none|none|backlog",
+    );
+    v.reading(
+        "d2b",
+        "In 2025 Alpha Corp reported backlog of 900 USD on net basis.",
+        "Alpha Corp|backlog|stock|2025|900 USD|net|none|none|backlog",
+    );
+    v.add(
+        "d3",
+        "In 2025 Alpha Corp reported reserve of 900 t.\nAlpha Corp reserve must not fall below 801 t.",
+        "C|1|asserted|unknown|In 2025 Alpha Corp reported reserve of 900 t.\n\
+         M|Alpha Corp|reserve|stock|2025|900 t|audited|none|none|reserve\n\
+         C|2|asserted|unknown|Alpha Corp reserve must not fall below 801 t.",
+    );
+
+    // 1. Negative currency `-$345` must NOT mark positive `345 USD` as covered in DraftFootprint!
+    let bad_sign = "In 2025 Alpha Corp profit was -$345 (gross) vs 400 USD (net), backlog was 780 USD vs 900 USD, and reserve was 900 t.";
+    let r_sign = vantage::compute(
+        &v.state,
+        &v.texts,
+        VantageRequest {
+            complement: Some(bad_sign),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        r_sign.markdown().contains("345 USD"),
+        "-$345 must NOT cover positive 345 USD in DraftFootprint:\n{}",
+        r_sign.markdown()
+    );
+
+    // 2. European decimal `7,80` must NOT collide with `780` (so 780 USD stays uncovered!).
+    let euro_dec = "In 2025 Alpha Corp profit was 345 USD vs 400 USD, backlog was 7,80 USD vs 900 USD, and reserve was 900 t.";
+    let r_euro = vantage::compute(
+        &v.state,
+        &v.texts,
+        VantageRequest {
+            complement: Some(euro_dec),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        r_euro.markdown().contains("780 USD"),
+        "European decimal 7,80 must NOT cover 780 USD:\n{}",
+        r_euro.markdown()
+    );
+
+    // 3. Engaged --complement WITHOUT --threshold must NOT emit unsolicited internal Tipping point lines.
+    let clean = "In 2025 Alpha Corp reported profit of 345 USD (gross) vs 400 USD (net), backlog of 780 USD (gross) vs 900 USD (net), and reserve of 900 t.";
+    let r_clean = vantage::compute(
+        &v.state,
+        &v.texts,
+        VantageRequest {
+            complement: Some(clean),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        r_clean.silent && !r_clean.markdown().contains("Tipping point"),
+        "engaged --complement without --threshold must stay silent and emit no unsolicited tipping points:\n{}",
+        r_clean.markdown()
+    );
+}
+
+#[test]
+fn neon_review_quotient_currency_boundary_and_basis_bleed() {
+    use onto_core::program;
+
+    // 1. Blocker #5: raw="5" inside sentence "Unit cost was USD 500." must NOT infer "USD".
+    let mut v1 = MiniVault::default();
+    let body1 = "In 2025 Alpha Corp unit count was 5 while cost was USD 500.";
+    let hash1 = sha256_hex(body1.as_bytes());
+    let src1 = Source {
+        id: SourceId("s1".into()),
+        origin: Origin::File,
+        uri: "file:///s1.txt".into(),
+        title: "s1".into(),
+        published: None,
+        retrieved_at: Ts(1),
+        raw_sha256: hash1.clone(),
+        text_sha256: hash1,
+        extractor: "test".into(),
+        supersedes: None,
+    };
+    v1.texts.insert(src1.id.clone(), body1.into());
+    state::apply(
+        &mut v1.state,
+        &Batch {
+            v: LEDGER_VERSION,
+            id: BatchId("b1".into()),
+            at: Ts(1),
+            actor: Actor::Human,
+            events: vec![
+                Event::Source(src1),
+                Event::Entity(Entity {
+                    id: EntityId("e_alpha".into()),
+                    name: "Alpha Corp".into(),
+                    kind: "org".into(),
+                    context: None,
+                    aliases: vec![],
+                    external_ids: BTreeMap::new(),
+                }),
+                Event::Statement(Statement {
+                    id: StatementId("st1".into()),
+                    basis: Basis::Reported,
+                    modality: Modality::Asserted,
+                    text: body1.into(),
+                    speaker: None,
+                    qualifiers: BTreeMap::new(),
+                    valid_from: Some(PartialDate("2025".into())),
+                    valid_to: None,
+                    evidence: vec![Evidence {
+                        source: SourceId("s1".into()),
+                        span: Span {
+                            start: 0,
+                            end: body1.len() as u32,
+                        },
+                        quote: body1.into(),
+                        stance: Stance::Supports,
+                    }],
+                    support_sets: vec![],
+                }),
+                Event::Measurement(Measurement {
+                    id: MeasurementId("m1".into()),
+                    statement: StatementId("st1".into()),
+                    entity: EntityId("e_alpha".into()),
+                    metric: "unit_count".into(),
+                    kind: QuantityKind::Stock {
+                        at: Some(PartialDate("2025".into())),
+                    },
+                    raw: "5".into(),
+                    lo: 5.0,
+                    hi: 5.0,
+                    unit: String::new(),
+                    basis: Some("audited".into()),
+                    net_of: BTreeSet::new(),
+                    surrogate_of: None,
+                    per_denominator: None,
+                    cue: None,
+                    lineage: None,
+                    period_grounded: true,
+                    period_note: None,
+                }),
+            ],
+        },
+    )
+    .unwrap();
+    let p1 = program::compile(&v1.state, None, &v1.texts).unwrap();
+    assert!(
+        p1.trusted_assumptions
+            .cost_0
+            .iter()
+            .all(|l| l.unit != "USD"),
+        "raw=5 must not inherit USD from 'USD 500'"
+    );
+
+    // 2. Blocker #6: explicit basis="Fcst" under "Actual" header must NOT be overwritten,
+    //    and whole-document "pro forma" must NOT bleed onto unrelated sentences.
+    let mut v2 = MiniVault::default();
+    v2.add(
+        "d_act",
+        "Actual Results.\nIn 2025 Alpha Corp revenue was 120 USD.",
+        "C|2|asserted|unknown|In 2025 Alpha Corp revenue was 120 USD.\nM|Alpha Corp|revenue|flow|2025|120 USD|Actual|none|none|revenue",
+    );
+    v2.add(
+        "d_fcst",
+        "Actual Results.\nIn 2025 Alpha Corp revenue was 100 USD.",
+        "C|2|asserted|unknown|In 2025 Alpha Corp revenue was 100 USD.\nM|Alpha Corp|revenue|flow|2025|100 USD|Fcst|none|none|revenue",
+    );
+    let r2 = vantage::compute(&v2.state, &v2.texts, VantageRequest::default()).unwrap();
+    assert!(
+        !r2.markdown().contains("120 USD vs 100 USD")
+            && r2.markdown().to_ascii_lowercase().contains("fcst"),
+        "Fcst basis must stay distinct from Actual under an 'Actual Results' header:\n{}",
+        r2.markdown()
+    );
+}
+
+#[test]
+fn neon_review_ebh_conflict_shrink_enforces_fdr_floor() -> Checked<()> {
+    // 3 entities sharing an anchor give 2 mutually conflicting SameEntity claims;
+    // plus 2 non-conflicting alias pairs => m=4 candidates at alpha=1/4.
+    // Cutoff for k=2 is m/(alpha*2) = 8; cutoff for k=1 is m/(alpha*1) = 16.
+    // Give the 2 conflicting claims 4 wins (E = 23697/2048 ≈ 11.57 in [8, 16)),
+    // and the other 2 claims 0 wins (E = 1). Both conflicting claims pass initial e-BH
+    // at k=2, conflict resolution drops 1, and exact e-BH fixed-point shrink MUST drop
+    // the remaining survivor because 11.57 < 16!
+    let mut v = MiniVault::default();
+    v.reading(
+        "d1",
+        "In 2025 Alder Harbor reported output of 120 kg.",
+        "Alder Harbor|output|flow|2025|120 kg|audited|none|none|output",
+    );
+    v.reading(
+        "d2",
+        "In 2025 Alder Port reported output of 185 kg.",
+        "Alder Port|output|flow|2025|185 kg|audited|none|none|output",
+    );
+    v.reading(
+        "d3",
+        "In 2025 Alder Wharf reported output of 210 kg.",
+        "Alder Wharf|output|flow|2025|210 kg|audited|none|none|output",
+    );
+    v.reading(
+        "d4",
+        "In 2025 Birch Quay reported output of 40 kg.",
+        "Birch Quay|output|flow|2025|40 kg|audited|none|none|output",
+    );
+    v.reading(
+        "d5",
+        "In 2025 Birch Basin reported output of 95 kg.",
+        "Birch Basin|output|flow|2025|95 kg|audited|none|none|output",
+    );
+    v.reading(
+        "d6",
+        "In 2025 Cedar Depot reported output of 50 kg.",
+        "Cedar Depot|output|flow|2025|50 kg|audited|none|none|output",
+    );
+    v.reading(
+        "d7",
+        "In 2025 Cedar Yard reported output of 75 kg.",
+        "Cedar Yard|output|flow|2025|75 kg|audited|none|none|output",
+    );
+    let prompts = align::propose(&v.state, None, &v.texts).unwrap();
+    let real: Vec<_> = prompts
+        .iter()
+        .filter(|p| {
+            p.relation == BridgeRelation::SameEntity
+                && p.candidates.iter().any(|c| !p.decoy_ids.contains(&c.id))
+        })
+        .collect();
+    let mut all_claims = Vec::new();
+    for p in real {
+        let genuine = p
+            .candidates
+            .iter()
+            .find(|c| !p.decoy_ids.contains(&c.id))
+            .unwrap();
+        let resp = BridgeResponse {
+            task_id: p.task_id.clone(),
+            masked_input_sha256: p.masked_input_sha256.clone(),
+            candidate_id: Some(genuine.id.clone()),
+            proposer: "blind".into(),
+            retracted: false,
+        };
+        let aud = align::audit(&v.state, None, &v.texts, &[resp]).unwrap();
+        if let Some(c) = aud.claims.into_iter().next() {
+            all_claims.push(c);
+        }
+    }
+    // Find two claims that share an endpoint (mutual conflict: right==left or right==right).
+    let mut pair: Option<(usize, usize)> = None;
+    for i in 0..all_claims.len() {
+        for j in (i + 1)..all_claims.len() {
+            let (a, b) = (&all_claims[i], &all_claims[j]);
+            if a.right == b.left || b.right == a.left || (a.right == b.right && a.left != b.left) {
+                pair = Some((i, j));
+                break;
+            }
+        }
+        if pair.is_some() {
+            break;
+        }
+    }
+    let (ci, cj) = pair.expect("expected two mutually conflicting SameEntity claims");
+    let mut claims = BTreeMap::new();
+    claims.insert(1, all_claims[ci].clone());
+    claims.insert(2, all_claims[cj].clone());
+    let mut next_id = 3_u32;
+    for (idx, c) in all_claims.iter().enumerate() {
+        if idx != ci && idx != cj && next_id <= 4 {
+            claims.insert(next_id, c.clone());
+            next_id += 1;
+        }
+    }
+    assert_eq!(claims.len(), 4);
+    let design = sync_design(&[1, 2, 3, 4], 4, Rat::new(1, 4)?);
+    let steps: Vec<SyncBlockStep> = (1..=4_u16)
+        .map(|b| sync_step(b, &[(1, 1), (2, 1), (3, 0), (4, 0)]))
+        .collect();
+    let res =
+        align::apply_synchronous_evalue(&v.state, None, &v.texts, &claims, design, &steps).unwrap();
+    assert!(
+        res.selected_claim_ids.is_empty(),
+        "after conflict drops one of two e-BH survivors (E=11.57 < 16), e-BH fixed-point shrink must drop the other too; got {:?}",
+        res.selected_claim_ids
+    );
+    Ok(())
 }

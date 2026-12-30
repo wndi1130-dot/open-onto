@@ -1,0 +1,44 @@
+{
+  "base": "70b504f",
+  "effort": "xhigh",
+  "files": [
+    "crates/onto-core/src/kernel/bridge.rs",
+    "crates/onto-core/src/kernel/bridge/frontier.rs",
+    "crates/onto-core/src/kernel/lin.rs",
+    "crates/onto-core/src/kernel/sheaf_h1.rs",
+    "crates/onto-core/src/kernel/sheaf_h1/coprime.rs",
+    "crates/onto-core/src/kernel/tropical.rs",
+    "crates/onto-core/src/kernel/tropical/parametric.rs",
+    "crates/onto-core/src/kernel/zonotope_pi.rs",
+    "crates/onto-core/src/kernel/zonotope_pi/sensor_dual.rs",
+    "crates/onto-core/tests/v14_bridge.rs",
+    "crates/onto-core/tests/v14_d1.rs",
+    "crates/onto-core/tests/v14_d3.rs",
+    "crates/onto-core/tests/v14_d4.rs"
+  ],
+  "findings": [
+    {
+      "failure": "등식이 없고 1변수 부등식 제약 N개(예: 0 <= x <= 10이 100개)만 있는 WorldProgram에 대해 run_dm의 replay 비용만큼만 replay_steps_rem을 설정해 solve_world_metered를 호출하면, solve_component_farkas 진입 시 replay_steps_rem이 0인데도 try_singleton_consistent 내부의 전방 검증 루프(838~853줄)가 replay 예산을 전혀 검사·차감하지 않고 proof_verified: true(및 all_proofs_verified: true)를 반환한다. 반면 다변수 Farkas(934줄)나 sheaf section 검증(1271줄)은 replay 예산 소진 시 검증 실패 오류를 반환한다.",
+      "file": "crates/onto-core/src/kernel/bridge.rs",
+      "fix": "try_singleton_consistent가 true를 반환해 proof_verified: true를 내보내기 전에 meter.charge_replay(c_rows.len() as u64).map_err(|e| format!(\"singleton witness verification failed: {e}\"))?;로 독립 검증 비용을 replay 예산에서 차감하고, 부족 시 검증 실패로 거부하도록 수정한다.",
+      "line": 864,
+      "severity": "P2",
+      "title": "1변수 fast-path가 독립 검증을 수행하면서 replay 예산을 차감하지 않음"
+    },
+    {
+      "failure": "1변수 일관 부등식 컴포넌트에 많은 행(예: c_rows.len() = 10_000)이 있고 run_dm 이후 search_steps_rem이 c_rows.len()보다 작게 남은 RequestMeter로 solve_world_metered를 호출하면, solve_component_farkas는 865줄에서 charge_search 실패로 fast-path를 건너뛰고 limit_exceeded를 반환하지만, 이어지는 solve_component_tropical의 1382줄이 meter를 전혀 검사·차감하지 않고 try_singleton_consistent를 호출해 O(c_rows.len())회의 유리수 나눗셈·곱셈·비교를 예산 초과 상태로 실행하고 Ok(None)을 반환한다.",
+      "file": "crates/onto-core/src/kernel/bridge.rs",
+      "fix": "1382줄에서 try_singleton_consistent를 호출하기 전에 meter.charge_search(c_rows.len() as u64)를 먼저 검사해 예산이 부족하면 즉시 limit_exceeded TropicalReport를 반환하거나, 이미 solve_component_farkas에서 1변수 일관성이 증명된 경우에만 스킵 플래그를 전달해 중복·무계량 스캔을 제거한다.",
+      "line": 1382,
+      "severity": "P2",
+      "title": "solve_component_tropical의 1변수 스킵 검사가 RequestMeter를 우회함"
+    }
+  ],
+  "leftover_children": 0,
+  "model": "gemini-4-neon-xhigh",
+  "payload_chars": 380227,
+  "payload_sha256": "e7161065a794d9debcbb0b2bc51018b860fc069f5a4191d16fc65fd5b1e8ff51",
+  "schema": "agy_review/1",
+  "tokens": 227431,
+  "wall_ms": 868481
+}

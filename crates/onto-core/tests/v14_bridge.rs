@@ -169,3 +169,49 @@ fn v14_bridge_strict_zero_cycle_is_not_closed_feasibility() {
     assert!(d.t_star.is_none());
     assert!(d.proof_verified);
 }
+
+#[test]
+fn v14_bridge_singleton_fast_path_charges_replay_and_tropical_search() {
+    let mut p = WorldProgram::default();
+    p.define(
+        0,
+        Op::Parameter(BoxQ::new(Rat::integer(0), Rat::integer(10)).unwrap()),
+        "x",
+    );
+    // 1. Singleton consistent component must charge replay budget for witness verification.
+    let mut full_meter = RequestMeter::default();
+    let init_replay = full_meter.replay_steps_rem;
+    let ok = solve_world_metered(&State::default(), &p, "immutable", &mut full_meter).unwrap();
+    assert_eq!(ok.verdict, "consistent");
+    assert!(ok.all_proofs_verified);
+    assert!(
+        full_meter.replay_steps_rem < init_replay,
+        "singleton fast-path must charge replay_steps_rem"
+    );
+
+    let mut zero_replay = RequestMeter {
+        replay_steps_rem: 0,
+        ..Default::default()
+    };
+    assert!(
+        solve_world_metered(&State::default(), &p, "immutable", &mut zero_replay).is_err(),
+        "singleton fast-path must fail closed when replay budget is exhausted"
+    );
+
+    // 2. When search budget is exhausted before Farkas, tropical must NOT bypass RequestMeter.
+    let mut zero_search = RequestMeter {
+        search_steps_rem: 0,
+        ..Default::default()
+    };
+    let lim = solve_world_metered(&State::default(), &p, "immutable", &mut zero_search).unwrap();
+    assert_eq!(lim.verdict, "partial");
+    assert!(!lim.all_proofs_verified);
+    assert_eq!(lim.components[0].farkas.status, "limit_exceeded");
+    assert_eq!(
+        lim.components[0]
+            .tropical
+            .as_ref()
+            .map(|t| t.status.as_str()),
+        Some("limit_exceeded")
+    );
+}

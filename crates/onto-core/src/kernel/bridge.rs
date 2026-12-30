@@ -865,6 +865,9 @@ fn solve_component_farkas(
         && meter.charge_search(c_rows.len() as u64).is_ok()
         && try_singleton_consistent(c_vars, c_rows, all_rows)
     {
+        meter
+            .charge_replay(c_rows.len() as u64)
+            .map_err(|e| format!("singleton witness verification failed: {e}"))?;
         return Ok((
             FarkasReport {
                 status: "consistent".into(),
@@ -1369,6 +1372,7 @@ fn solve_component_tropical(
     c_rows: &[usize],
     all_rows: &[LinearRow],
     local_col: &BTreeMap<usize, usize>,
+    singleton_consistent: bool,
     meter: &mut RequestMeter,
     inspect_projection: impl FnOnce(&TropicalGraph, &[usize], usize, &mut RequestMeter),
 ) -> Result<Option<TropicalReport>, String> {
@@ -1378,9 +1382,22 @@ fn solve_component_tropical(
     if !has_ineq || c_vars.is_empty() {
         return Ok(None);
     }
-    // Skip singleton consistent intervals (handled by exact O(m) witness in Farkas).
-    if c_vars.len() == 1 && try_singleton_consistent(c_vars, c_rows, all_rows) {
+    // Skip singleton intervals already proved consistent in `solve_component_farkas`.
+    if singleton_consistent {
         return Ok(None);
+    }
+    if meter.charge_search(c_rows.len() as u64).is_err() {
+        return Ok(Some(TropicalReport {
+            status: "limit_exceeded".into(),
+            arcs: 0,
+            bounds: 0,
+            dropped_rows: c_rows.len(),
+            infeasible: false,
+            critical_mean: None,
+            critical_total: None,
+            cycle_origins: Vec::new(),
+            proof_verified: false,
+        }));
     }
 
     let mut doc_table = Vec::<Vec<String>>::new();
@@ -1702,11 +1719,14 @@ pub fn solve_world_metered(
         };
 
         let mut parametric_tropical = None;
+        let singleton_consistent =
+            c_vars.len() == 1 && farkas.status == "consistent" && farkas.proof_verified;
         let tropical = solve_component_tropical(
             &c_vars,
             &c_rows,
             &rows,
             &local_col,
+            singleton_consistent,
             meter,
             |graph, row_ids, dropped, meter| {
                 parametric_tropical = diagnostic(

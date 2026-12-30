@@ -20,24 +20,60 @@ pub const MAX_SYNC_DISCOVERY: usize = 4096;
 pub const MAX_SYNC_BLOCK_ORIGINS: usize = 128;
 
 /// Exact 3-arm dyadic-rational test supermartingale over $X_s \in \{-1, 0, +1\}$.
+/// All fields are private so external callers cannot forge an `EValue` or corrupt
+/// counters; inspect via read-only accessors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnifiedEProcess {
-    pub alpha: Rat,
+    alpha: Rat,
     /// Exact wealths of the three arms: bets `1`, `1/2`, `1/4`.
-    pub arms: [Rat; 3],
+    arms: [Rat; 3],
     /// Convex mixture `(5/8) * arms[0] + (1/4) * arms[1] + (1/8) * arms[2]`.
-    pub e: Rat,
-    pub maximum: Rat,
-    pub first_crossing: Option<u16>,
-    pub wins: u16,
-    pub losses: u16,
-    pub ties: u16,
-    pub skipped: u16,
-    pub eligible: u16,
-    pub origin_count: usize,
+    e: Rat,
+    maximum: Rat,
+    first_crossing: Option<u16>,
+    wins: u16,
+    losses: u16,
+    ties: u16,
+    skipped: u16,
+    eligible: u16,
+    origin_count: usize,
 }
 
 impl UnifiedEProcess {
+    pub fn alpha(&self) -> Rat {
+        self.alpha
+    }
+    pub fn arms(&self) -> [Rat; 3] {
+        self.arms
+    }
+    pub fn e(&self) -> Rat {
+        self.e
+    }
+    pub fn maximum(&self) -> Rat {
+        self.maximum
+    }
+    pub fn first_crossing(&self) -> Option<u16> {
+        self.first_crossing
+    }
+    pub fn wins(&self) -> u16 {
+        self.wins
+    }
+    pub fn losses(&self) -> u16 {
+        self.losses
+    }
+    pub fn ties(&self) -> u16 {
+        self.ties
+    }
+    pub fn skipped(&self) -> u16 {
+        self.skipped
+    }
+    pub fn eligible(&self) -> u16 {
+        self.eligible
+    }
+    pub fn origin_count(&self) -> usize {
+        self.origin_count
+    }
+
     pub fn initial(alpha: Rat) -> Checked<Self> {
         require(alpha.n >= 0 && alpha.cmp_checked(Rat::ONE)?.is_lt())?;
         Ok(Self {
@@ -88,9 +124,9 @@ impl UnifiedEProcess {
         }
         next.eligible = next.eligible.checked_add(1).ok_or(Stop::Overflow)?;
         match sign {
-            1 => next.wins += 1,
-            -1 => next.losses += 1,
-            _ => next.ties += 1,
+            1 => next.wins = next.wins.checked_add(1).ok_or(Stop::Overflow)?,
+            -1 => next.losses = next.losses.checked_add(1).ok_or(Stop::Overflow)?,
+            _ => next.ties = next.ties.checked_add(1).ok_or(Stop::Overflow)?,
         }
         next.origin_count = next
             .origin_count

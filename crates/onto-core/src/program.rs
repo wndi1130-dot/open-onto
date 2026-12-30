@@ -909,6 +909,15 @@ impl WorldProgram {
                                 exec: &Execution|
              -> Vec<Constraint> {
                 let conflict_vars: BTreeSet<Var> = exec.base_conflicts.iter().copied().collect();
+                let constraint_cones: Vec<(bool, BTreeSet<Var>)> = exec
+                    .base_constraints
+                    .iter()
+                    .filter_map(|other| {
+                        let (oa, ob) = sides(&prog.rules[other.rule])?;
+                        let oc = Self::dependencies(d, &prog.guard_values, [oa, ob]);
+                        Some((other.holds == Some(true), oc))
+                    })
+                    .collect();
                 exec.base_constraints
                     .iter()
                     .filter(|c| {
@@ -918,20 +927,32 @@ impl WorldProgram {
                         let Some((a, b)) = sides(&prog.rules[c.rule]) else {
                             return false;
                         };
-                        let cone = Self::dependencies(d, &prog.guard_values, [a, b]);
-                        if cone
+                        // Close over the full undirected connected component of constraints
+                        // sharing any variable in their dependency cones so an indirect
+                        // violated equation on a shared variable cannot leak a clean tip.
+                        let mut comp = Self::dependencies(d, &prog.guard_values, [a, b]);
+                        let mut changed = true;
+                        while changed {
+                            changed = false;
+                            for (_, oc) in &constraint_cones {
+                                if !oc.is_disjoint(&comp) {
+                                    for &v in oc {
+                                        if comp.insert(v) {
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if comp
                             .iter()
                             .any(|v| base.stops.contains_key(v) || conflict_vars.contains(v))
                         {
                             return false;
                         }
-                        exec.base_constraints.iter().all(|other| {
-                            let Some((oa, ob)) = sides(&prog.rules[other.rule]) else {
-                                return true;
-                            };
-                            let touches = cone.contains(&oa) || cone.contains(&ob);
-                            !touches || other.holds == Some(true)
-                        })
+                        constraint_cones
+                            .iter()
+                            .all(|(holds, oc)| oc.is_disjoint(&comp) || *holds)
                     })
                     .cloned()
                     .collect()
@@ -1363,89 +1384,169 @@ pub(crate) fn origins(
     out
 }
 
-/// Parse one explicit comparative bound (`>= 801 t`, `<= 50 ms`, `at least 100 kg`)
-/// from a statement. Returns `None` if negated, guarded by a waiver/exception clause,
-/// ambiguous, or missing a parseable unit. Reverses comparator polarity on explicit
-/// breach/default trigger modality (`default if X < 100` => `X >= 100`).
-fn parse_statement_bound(text: &str) -> Option<(Comparison, String, String)> {
-    let low = text.to_ascii_lowercase();
-    if [
+#[derive(Debug, PartialEq, Eq)]
+enum BoundParse {
+    None,
+    Ambiguous,
+    Found(Comparison, String, String),
+}
+
+fn has_waiver_clause(low: &str) -> bool {
+    [
         "except ",
         "subject to",
         "waived",
         "waiver",
         "carve-out",
+        "unless ",
         "단,",
         "예외적",
         "면제",
     ]
     .iter()
     .any(|w| low.contains(w))
-    {
-        return None;
-    }
-    let breach_trigger = [
+}
+
+fn has_breach_phrase(low: &str) -> bool {
+    [
         "event of default",
-        "default occurs if",
+        "constitutes a default",
+        "constitutes default",
+        "default occurs",
         "default if",
-        "breach occurs if",
+        "triggers a default",
+        "triggers default",
+        "is a default",
+        "breach occurs",
         "breach if",
+        "constitutes a breach",
+        "constitutes breach",
+        "triggers a breach",
+        "triggers breach",
         "violates if",
+        "violation occurs",
         "기한이익",
         "위반할 경우",
+        "채무불이행",
     ]
     .iter()
-    .any(|w| low.contains(w));
-    let markers: &[(&str, Comparison)] = &[
-        (">=", Comparison::Ge),
-        ("<=", Comparison::Le),
-        ("≥", Comparison::Ge),
-        ("≤", Comparison::Le),
-        ("at least", Comparison::Ge),
-        ("at most", Comparison::Le),
-        ("must not exceed", Comparison::Le),
-        ("no less than", Comparison::Ge),
-        ("no more than", Comparison::Le),
-        ("falls below", Comparison::Lt),
-        ("below", Comparison::Lt),
-        (">", Comparison::Gt),
-        ("<", Comparison::Lt),
+    .any(|w| low.contains(w))
+}
+
+fn local_clause_bounds(low: &str, pos: usize, end_pos: usize) -> (usize, usize) {
+    let bytes = low.as_bytes();
+    let mut start = 0usize;
+    let mut i = pos;
+    while i > 0 {
+        i -= 1;
+        if matches!(bytes[i], b';' | b'\n')
+            || (bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_whitespace())
+        {
+            start = i + 1;
+            break;
+        }
+    }
+    let mut end = low.len();
+    let mut j = end_pos;
+    while j < bytes.len() {
+        if matches!(bytes[j], b';' | b'\n')
+            || (bytes[j] == b'.' && (j + 1 == bytes.len() || bytes[j + 1].is_ascii_whitespace()))
+        {
+            end = j;
+            break;
+        }
+        j += 1;
+    }
+    (start, end)
+}
+
+fn find_word_pos(s: &str, word: &str) -> Option<usize> {
+    let mut off = 0usize;
+    while let Some(rel) = s[off..].find(word) {
+        let p = off + rel;
+        let q = p + word.len();
+        let left_ok = s[..p]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = s[q..].chars().next().is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return Some(p);
+        }
+        off = p + 1;
+    }
+    None
+}
+
+/// Parse one explicit comparative bound (`>= 801 t`, `<= 50 ms`, `must not fall below 100 kg`)
+/// from a verbatim supporting quote. Returns `BoundParse::Ambiguous` (fail-closed) on waivers,
+/// uncalibrated negations, bare conditionals without a breach trigger, multi-bound sentences,
+/// or scaled/rate units (`50 USD million`, `50 USD per ton`).
+fn parse_statement_bound(text: &str) -> BoundParse {
+    let low = text.to_ascii_lowercase();
+    if has_waiver_clause(&low) {
+        return BoundParse::Ambiguous;
+    }
+    // Longest-first markers; `explicit_negated = true` marks phrases whose negation is
+    // already resolved into the comparator polarity.
+    let markers: &[(&str, Comparison, bool)] = &[
+        ("must not fall below", Comparison::Ge, true),
+        ("shall not fall below", Comparison::Ge, true),
+        ("must not drop below", Comparison::Ge, true),
+        ("shall not drop below", Comparison::Ge, true),
+        ("cannot fall below", Comparison::Ge, true),
+        ("never falls below", Comparison::Ge, true),
+        ("not fall below", Comparison::Ge, true),
+        ("must not exceed", Comparison::Le, true),
+        ("shall not exceed", Comparison::Le, true),
+        ("cannot exceed", Comparison::Le, true),
+        ("never exceeds", Comparison::Le, true),
+        ("no less than", Comparison::Ge, true),
+        ("no more than", Comparison::Le, true),
+        ("not less than", Comparison::Ge, true),
+        ("not more than", Comparison::Le, true),
+        ("at least", Comparison::Ge, false),
+        ("at most", Comparison::Le, false),
+        ("falls below", Comparison::Lt, false),
+        ("drops below", Comparison::Lt, false),
+        ("below", Comparison::Lt, false),
+        (">=", Comparison::Ge, false),
+        ("<=", Comparison::Le, false),
+        ("≥", Comparison::Ge, false),
+        ("≤", Comparison::Le, false),
+        (">", Comparison::Gt, false),
+        ("<", Comparison::Lt, false),
     ];
+    let mut claimed: Vec<(usize, usize)> = Vec::new();
     let mut found: Option<(Comparison, String, String)> = None;
-    for &(mark, raw_op) in markers {
-        let op = if breach_trigger {
-            match raw_op {
-                Comparison::Lt => Comparison::Ge,
-                Comparison::Le => Comparison::Gt,
-                Comparison::Gt => Comparison::Le,
-                Comparison::Ge => Comparison::Lt,
-                Comparison::Eq => Comparison::Eq,
-            }
-        } else {
-            raw_op
-        };
+    for &(mark, raw_op, explicit_negated) in markers {
         let mut start = 0usize;
         while let Some(rel) = low[start..].find(mark) {
             let pos = start + rel;
-            start = pos + mark.len();
-            let before = low[..pos].trim_end();
-            // Reject negated comparatives or symbol substrings (e.g. '>' inside '>=').
-            if before.ends_with("not")
-                || before.ends_with('!')
-                || (mark == ">" && low[pos..].starts_with(">="))
+            let end_pos = pos + mark.len();
+            start = end_pos;
+            if claimed.iter().any(|&(s, e)| pos < e && s < end_pos) {
+                continue;
+            }
+            if (mark == ">" && low[pos..].starts_with(">="))
                 || (mark == "<" && low[pos..].starts_with("<="))
             {
                 continue;
             }
-            if mark.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
-                && low[..pos]
+            if mark.chars().all(|c| c.is_ascii_alphabetic() || c == ' ') {
+                let left_bad = low[..pos]
                     .chars()
-                    .last()
-                    .is_some_and(|c| c.is_alphanumeric())
-            {
-                continue;
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric());
+                let right_bad = low[end_pos..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric());
+                if left_bad || right_bad {
+                    continue;
+                }
             }
-            let after = text[pos + mark.len()..].trim_start();
+            let after = text[end_pos..].trim_start();
             let mut parts = after.split_whitespace();
             let Some(raw_num) = parts.next() else {
                 continue;
@@ -1462,24 +1563,141 @@ fn parse_statement_bound(text: &str) -> Option<(Comparison, String, String)> {
             let Some(raw_unit) = parts.next() else {
                 continue;
             };
+            let unit_ends_clause = raw_unit.ends_with([',', ';', '.', ')', ':']);
             let clean_unit = raw_unit.trim_end_matches([',', ';', '.', ')', ':']);
             if clean_unit.is_empty() {
                 continue;
             }
+            claimed.push((pos, end_pos));
+
+            // Reject magnitude multipliers (`50 USD million`) or rate connectors (`50 USD per ton`).
+            if !unit_ends_clause && let Some(next_raw) = parts.next() {
+                let nt = next_raw
+                    .trim_end_matches([',', ';', '.', ')', ':'])
+                    .to_ascii_lowercase();
+                if matches!(
+                    nt.as_str(),
+                    "thousand"
+                        | "million"
+                        | "billion"
+                        | "trillion"
+                        | "k"
+                        | "m"
+                        | "mm"
+                        | "mn"
+                        | "bn"
+                        | "tn"
+                        | "per"
+                        | "/"
+                        | "만"
+                        | "억"
+                        | "조"
+                ) || nt.starts_with('/')
+                {
+                    return BoundParse::Ambiguous;
+                }
+            }
+
+            let (clause_start, clause_end) = local_clause_bounds(&low, pos, end_pos);
+            let local_before = &low[clause_start..pos];
+            let local_after = &low[end_pos..clause_end];
+
+            // Reject negated comparatives unless handled by an explicit negated-bound phrase.
+            if !explicit_negated {
+                let sub_start = local_before.rfind(',').map_or(0, |k| k + 1);
+                let sub_before = local_before[sub_start..].trim_end();
+                let has_neg = sub_before.ends_with('!')
+                    || sub_before
+                        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+                        .any(|w| {
+                            matches!(
+                                w,
+                                "not"
+                                    | "never"
+                                    | "cannot"
+                                    | "can't"
+                                    | "no"
+                                    | "without"
+                                    | "neither"
+                                    | "nor"
+                                    | "isn't"
+                                    | "aren't"
+                                    | "doesn't"
+                                    | "don't"
+                                    | "won't"
+                                    | "mustn't"
+                                    | "shouldn't"
+                            )
+                        });
+                if has_neg {
+                    return BoundParse::Ambiguous;
+                }
+            }
+
+            // Conditional / breach-trigger polarity resolution within the local clause.
+            let cond_pos = ["if", "when", "whenever", "should"]
+                .iter()
+                .filter_map(|w| find_word_pos(local_before, w))
+                .min();
+            let ko_cond = local_after.contains("경우");
+            let invert = if let Some(cp) = cond_pos {
+                let before_cond = &local_before[..cp];
+                let pre_breach = [
+                    "default",
+                    "breach",
+                    "violat",
+                    "기한이익",
+                    "위반",
+                    "채무불이행",
+                ]
+                .iter()
+                .any(|w| before_cond.contains(w));
+                let post_breach = has_breach_phrase(local_after);
+                if pre_breach || post_breach {
+                    true
+                } else {
+                    // Bare conditional (`If cash falls below 100 USD, dividends are suspended`)
+                    // is NOT an asserted bound; fail closed.
+                    return BoundParse::Ambiguous;
+                }
+            } else if ko_cond {
+                if has_breach_phrase(local_before) || has_breach_phrase(local_after) {
+                    true
+                } else {
+                    return BoundParse::Ambiguous;
+                }
+            } else {
+                !explicit_negated
+                    && matches!(raw_op, Comparison::Lt | Comparison::Gt)
+                    && has_breach_phrase(local_before)
+            };
+
+            let op = if invert {
+                match raw_op {
+                    Comparison::Lt => Comparison::Ge,
+                    Comparison::Le => Comparison::Gt,
+                    Comparison::Gt => Comparison::Le,
+                    Comparison::Ge => Comparison::Lt,
+                    Comparison::Eq => Comparison::Eq,
+                }
+            } else {
+                raw_op
+            };
+
             let cand = (op, clean_num.to_owned(), clean_unit.to_owned());
             if let Some(prev) = &found {
                 if *prev != cand {
-                    return None;
+                    return BoundParse::Ambiguous;
                 }
             } else {
                 found = Some(cand);
             }
         }
-        if found.is_some() {
-            break;
-        }
     }
-    found
+    match found {
+        Some((op, num, unit)) => BoundParse::Found(op, num, unit),
+        None => BoundParse::None,
+    }
 }
 
 struct Compiler<'a> {
@@ -1714,7 +1932,40 @@ impl Compiler<'_> {
             {
                 continue;
             }
-            let Some((op, num_str, unit_str)) = parse_statement_bound(&st.text) else {
+            // H2: check waivers on both `st.text` and all supporting quotes, and parse
+            // bounds strictly from verbatim supporting `e.quote` passages (never ungrounded `st.text`).
+            if has_waiver_clause(&st.text.to_ascii_lowercase()) {
+                continue;
+            }
+            let mut parsed: Option<(Comparison, String, String, &str)> = None;
+            let mut ambiguous = false;
+            for ev in st
+                .evidence
+                .iter()
+                .filter(|e| e.stance == Stance::Supports && active_sources.contains(&e.source))
+            {
+                match parse_statement_bound(&ev.quote) {
+                    BoundParse::None => {}
+                    BoundParse::Ambiguous => {
+                        ambiguous = true;
+                        break;
+                    }
+                    BoundParse::Found(op, num_str, unit_str) => {
+                        if let Some((po, pn, pu, _)) = &parsed {
+                            if *po != op || *pn != num_str || *pu != unit_str {
+                                ambiguous = true;
+                                break;
+                            }
+                        } else {
+                            parsed = Some((op, num_str, unit_str, ev.quote.as_str()));
+                        }
+                    }
+                }
+            }
+            if ambiguous {
+                continue;
+            }
+            let Some((op, num_str, unit_str, matched_quote)) = parsed else {
                 continue;
             };
             let Ok(parsed_u) = units::parse_unit(&unit_str) else {
@@ -1723,7 +1974,7 @@ impl Compiler<'_> {
             let Ok(limit_box) = BoxQ::literal(&num_str, &unit_str, false) else {
                 continue;
             };
-            let norm_text = format!(" {} ", crate::horizon::normalized(&st.text));
+            let norm_text = format!(" {} ", crate::horizon::normalized(matched_quote));
             let q_metric = st.qualifiers.get("metric").map(|m| a.index.quotient.key(m));
             let st_period = st
                 .qualifiers
@@ -1933,11 +2184,11 @@ impl Compiler<'_> {
                         if !account.statements.contains(&rate.statement) {
                             return Err(Stop::Unlicensed);
                         }
-                        let rv = self.fresh("stated rate", Op::Parameter(rate.fine));
+                        let rv = self.fresh("stated rate", Op::Parameter(rate.raw_fine));
                         self.license(self.def[&rv], std::slice::from_ref(&rate.statement), &[]);
                         rv
                     };
-                    transport = Some(if rate.inverse && rate.measurement.is_some() {
+                    transport = Some(if rate.inverse {
                         Op::Quotient(v, r)
                     } else {
                         Op::Product(v, r)
@@ -2003,11 +2254,11 @@ impl Compiler<'_> {
                         if !account.statements.contains(&rate.statement) {
                             return Err(Stop::Unlicensed);
                         }
-                        let rv = self.fresh("stated rate", Op::Parameter(rate.fine));
+                        let rv = self.fresh("stated rate", Op::Parameter(rate.raw_fine));
                         self.license(self.def[&rv], std::slice::from_ref(&rate.statement), &[]);
                         rv
                     };
-                    transport = Some(if rate.inverse && rate.measurement.is_some() {
+                    transport = Some(if rate.inverse {
                         Op::Quotient(v, r)
                     } else {
                         Op::Product(v, r)

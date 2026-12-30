@@ -705,7 +705,10 @@ impl State {
                 apply(&mut st, batch)?;
             }
         }
-        // Resolve supersessions active at `(known_at, valid_at)`.
+        // Resolve supersessions active at `(known_at, valid_at)` per `(old, new)` pair:
+        // retain an active supersession with `eff <= valid_at` iff no later `withdrawn: true`
+        // record for the same `new` (effective at `None` or `<= valid_at`) cancels it,
+        // dropping both cancelled records and orphaned withdrawals for future supersessions.
         let new_valid_starts: BTreeMap<StatementId, Ts> = st
             .statements
             .iter()
@@ -716,23 +719,34 @@ impl State {
                     .map(|ts| (id.clone(), ts))
             })
             .collect();
+        let rec_eff = |rec: &SupersedeRec| -> Ts {
+            rec.effective
+                .as_ref()
+                .and_then(PartialDate::to_start_ts)
+                .or_else(|| {
+                    rec.new
+                        .as_ref()
+                        .and_then(|nid| new_valid_starts.get(nid).copied())
+                })
+                .unwrap_or(rec.at)
+        };
         for history in st.supersedes.values_mut() {
-            history.retain(|rec| {
-                if rec.withdrawn && rec.effective.is_none() {
-                    return true;
+            let mut active_by_new: BTreeMap<Option<StatementId>, SupersedeRec> = BTreeMap::new();
+            for rec in history.iter() {
+                if rec.withdrawn {
+                    let applies = rec
+                        .effective
+                        .as_ref()
+                        .and_then(PartialDate::to_start_ts)
+                        .is_none_or(|eff| eff <= valid_at);
+                    if applies {
+                        active_by_new.remove(&rec.new);
+                    }
+                } else if rec_eff(rec) <= valid_at {
+                    active_by_new.insert(rec.new.clone(), rec.clone());
                 }
-                let eff = rec
-                    .effective
-                    .as_ref()
-                    .and_then(PartialDate::to_start_ts)
-                    .or_else(|| {
-                        rec.new
-                            .as_ref()
-                            .and_then(|nid| new_valid_starts.get(nid).copied())
-                    })
-                    .unwrap_or(rec.at);
-                eff <= valid_at
-            });
+            }
+            *history = active_by_new.into_values().collect();
         }
         st.supersedes.retain(|_, h| !h.is_empty());
 
@@ -759,6 +773,13 @@ impl State {
             st.frames.retain(|id, _| !future_stmts.contains(id));
             st.conflicts
                 .retain(|(a, b), _| !future_stmts.contains(a) && !future_stmts.contains(b));
+            st.supersedes.retain(|old, h| {
+                if future_stmts.contains(old) {
+                    return false;
+                }
+                h.retain(|r| r.new.as_ref().is_none_or(|n| !future_stmts.contains(n)));
+                !h.is_empty()
+            });
         }
         Ok(st)
     }
