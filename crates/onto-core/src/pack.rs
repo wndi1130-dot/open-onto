@@ -573,7 +573,13 @@ pub(crate) fn bundles_from(
 
     let mut records = BTreeMap::<&StatementId, Vec<&Measurement>>::new();
     for m in s.measurements.values() {
-        records.entry(&m.statement).or_default().push(m);
+        if index
+            .placed
+            .get(&m.id)
+            .is_some_and(|p| p.binding.equality())
+        {
+            records.entry(&m.statement).or_default().push(m);
+        }
     }
     let boxes: BTreeMap<_, _> = index
         .slots
@@ -595,15 +601,8 @@ pub(crate) fn bundles_from(
     let mut emitted = BTreeSet::new();
     for c in horizon::numeric_conflicts_in(s, scope, index) {
         let measured = |id: &StatementId| {
-            records
-                .get(id)
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter_map(|m| Some((m, &index.placed.get(&m.id)?.home)))
-                .filter(|(_, h)| h.metric == c.metric)
-                .min_by_key(|(_, h)| h.entity != c.entity)
-                .map(|(m, _)| m)
+            let source = &c.sources[usize::from(id == &c.b)];
+            source.as_ref().and_then(|mid| s.measurements.get(mid))
         };
         let mut premise = None;
         if let (Some(a), Some(b)) = (measured(&c.a), measured(&c.b)) {
@@ -650,6 +649,44 @@ pub(crate) fn bundles_from(
         }));
     }
 
+    for check in &analysis.gauge.bounds {
+        if check.status != conservation::BoundStatus::Violated {
+            continue;
+        }
+        let Some(actual) = check.actual.as_ref().and_then(|id| s.measurements.get(id)) else {
+            continue;
+        };
+        let Some(limit) = s.measurements.get(&check.limit) else {
+            continue;
+        };
+        let weak = header(actual) && header(limit);
+        if weak && !check.robust {
+            continue;
+        }
+        let sides = [actual, limit]
+            .into_iter()
+            .filter_map(|m| side(s, index, &m.statement, Some(m)))
+            .collect();
+        add(WitnessBundle::new(
+            format!("Stated limit violated for {}", actual.metric),
+            sides,
+            statement_separator(s, &actual.statement, &limit.statement),
+            format!(
+                "{} does not satisfy {:?} {}",
+                actual.raw, check.operator, limit.raw
+            ),
+            "the bound applies to another period or quantity".into(),
+        )
+        .map(|b| {
+            if weak {
+                b.into_fork(DOC_ASSUMPTION.into())
+            } else if !check.robust {
+                b.into_fork(ROUNDING_ASSUMPTION.into())
+            } else {
+                b
+            }
+        }));
+    }
     for c in &analysis.gauge.conflicts {
         if let Some(&i) = c.measurements.first().and_then(|id| membership.get(id))
             && c.measurements
@@ -701,7 +738,10 @@ pub(crate) fn bundles_from(
             .statements
             .iter()
             .filter_map(|id| {
-                let m = records.get(id).and_then(|ms| ms.first()).copied();
+                let m = records.get(id).and_then(|ms| match ms.as_slice() {
+                    [m] => Some(*m),
+                    _ => None,
+                });
                 side(s, index, id, m)
             })
             .collect();
@@ -1011,11 +1051,16 @@ fn distinction(s: &State, index: &Index<'_>, mut family: Vec<Scope<'_>>) -> Opti
                 .join("; "),
         ),
     };
-    let topic = best
-        .iter()
-        .flat_map(|x| x.readings)
-        .flat_map(|r| r.topic.iter().cloned())
-        .collect();
+    // Only the packet needs the question vocabulary. Include both the
+    // shortened key and the surface label of every selected reading.
+    let mut topic = BTreeSet::new();
+    for x in &best {
+        topic.extend(x.slot.metric.split_whitespace().map(str::to_owned));
+        for r in x.readings {
+            let label = r.numerator.as_deref().unwrap_or(&r.m.metric);
+            topic.extend(name_key(label).split_whitespace().map(str::to_owned));
+        }
+    }
     WitnessBundle::new(
         title,
         sides.into_iter().map(|(side, _)| side).collect(),

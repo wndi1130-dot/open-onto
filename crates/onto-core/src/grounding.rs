@@ -45,7 +45,7 @@ fn lines_above(text: &str, start: usize) -> impl Iterator<Item = Range<usize>> {
 }
 
 /// `|---|---|`, `------`, `====`: a drawn line without words.
-fn drawn(line: &str) -> bool {
+pub(crate) fn drawn(line: &str) -> bool {
     let t = line.trim();
     t.chars()
         .all(|c| matches!(c, '-' | '=' | '+' | ':' | '|' | '─' | '━' | ' ' | '\t'))
@@ -157,6 +157,22 @@ pub(crate) fn context<'a>(text: &'a str, cited: &Evidence, lit: &str) -> Vec<&'a
             }
             break;
         }
+        if distance < HEADING_REACH
+            && units::extract_measures_spanned(above).is_empty()
+            && above.split('|').any(|part| {
+                part.split_once(':').is_some_and(|(k, v)| {
+                    let kt = k.trim();
+                    !kt.is_empty()
+                        && kt.len() <= 24
+                        && kt
+                            .chars()
+                            .all(|c| c.is_ascii_alphabetic() || c == ' ' || c == '-' || c == '_')
+                        && !v.trim().is_empty()
+                })
+            })
+        {
+            out.push(above);
+        }
         contiguous &= !above.trim().is_empty();
         if contiguous
             && let Some(place) = &place
@@ -181,7 +197,7 @@ pub(crate) fn currency<'a>(
     metric: &'a str,
 ) -> Option<&'a str> {
     let (_, code) = metric.trim_end().strip_suffix(')')?.rsplit_once('(')?;
-    if !matches!(code, "USD" | "EUR" | "GBP" | "JPY" | "CNY" | "KRW") {
+    if !units::currency_shape(code) {
         return None;
     }
     let present = |s: &str| !bounded_positions(s, code).is_empty();

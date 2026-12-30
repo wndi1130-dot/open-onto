@@ -75,11 +75,14 @@ fn words(name: &str, plus: &BTreeSet<String>) -> Vec<Word> {
                 }
                 continue;
             }
-            let twin = format!("{}+{}", cur.to_lowercase(), &after[..digits]);
             let grade = cur.len() <= 3
                 && cur.chars().all(|c| c.is_ascii_uppercase())
                 && !after.starts_with(char::is_alphanumeric);
-            if grade || (digits > 0 && plus.contains(&twin)) {
+            if grade
+                || (digits > 0
+                    && !plus.is_empty()
+                    && plus.contains(&format!("{}+{}", cur.to_lowercase(), &after[..digits])))
+            {
                 cur.push('-');
                 continue;
             }
@@ -95,9 +98,14 @@ fn words(name: &str, plus: &BTreeSet<String>) -> Vec<Word> {
         out.remove(0);
     }
     out.into_iter()
-        .map(|w| Word {
-            minor: w.starts_with(char::is_lowercase),
-            key: w.to_lowercase(),
+        .map(|mut key| {
+            let minor = key.starts_with(char::is_lowercase);
+            if key.is_ascii() {
+                key.make_ascii_lowercase();
+            } else {
+                key = key.to_lowercase();
+            }
+            Word { minor, key }
         })
         .collect()
 }
@@ -141,26 +149,10 @@ pub fn name_key(name: &str) -> String {
 }
 
 fn plain_key(name: &str) -> Option<String> {
-    if !name.bytes().all(|b| {
-        b.is_ascii_alphanumeric()
-            || b.is_ascii_whitespace()
-            || matches!(b, b'_' | b'/' | b'.' | b',' | b'(' | b')' | b':')
-    }) {
+    if !name.is_ascii() || name.contains(['+', '#', '%', '<', '>', '-']) {
         return None;
     }
-    let mut key = String::with_capacity(name.len());
-    let mut space = false;
-    for b in name.bytes() {
-        if b.is_ascii_alphanumeric() {
-            if space {
-                key.push(' ');
-                space = false;
-            }
-            key.push(char::from(b.to_ascii_lowercase()));
-        } else {
-            space = !key.is_empty();
-        }
-    }
+    let mut key = crate::horizon::normalized(name);
     if key.starts_with("the ") {
         key.drain(..4);
     }
@@ -168,8 +160,14 @@ fn plain_key(name: &str) -> Option<String> {
 }
 
 fn join(words: &[Word]) -> String {
-    let keys: Vec<&str> = words.iter().map(|w| w.key.as_str()).collect();
-    keys.join(" ")
+    let mut out = String::with_capacity(words.iter().map(|w| w.key.len() + 1).sum());
+    for (i, word) in words.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(&word.key);
+    }
+    out
 }
 
 /// Key of an acronym as its definition writes it, without a plural: `(JGBs)` defines `JGB`. Names
@@ -455,48 +453,56 @@ fn acronyms(s: &State, plus: &BTreeSet<String>) -> LongForms {
         }
     }
     if !open.is_empty() {
-        let forms: Vec<(&str, String)> = open
-            .iter()
-            .map(|(acronym, long)| (acronym.as_str(), format!(" {} ", join(long))))
-            .collect();
-        let mut spelled = BTreeMap::<&SourceId, BTreeSet<&str>>::new();
-        let mut mentions = BTreeMap::<&str, Vec<&str>>::new();
-        for e in &quotes {
-            // Several observers can cite exactly the same passage. Match
-            // its long forms once, then credit every original source.
-            let found = mentions.entry(&e.quote).or_insert_with(|| {
-                let text = format!(" {} ", join(&words(&e.quote, plus)));
-                forms
-                    .iter()
-                    .filter_map(|(acronym, long)| text.contains(long.as_str()).then_some(*acronym))
+        // A long form only needs checking in documents actually using
+        // that abbreviation as a name. Keep the original source IDs here,
+        // since a mirror must also spell out the abbreviation it uses.
+        let mut needed = BTreeMap::<&SourceId, BTreeSet<&str>>::new();
+        let mut unclear = BTreeSet::<String>::new();
+        let mut used = std::collections::HashMap::<&str, Vec<&str>>::new();
+        visit_names(s, |id, n| {
+            let candidates = used.entry(n).or_insert_with(|| {
+                let name = own_name(n);
+                let normalized = plain_key(name).unwrap_or_else(|| join(&words(name, plus)));
+                normalized
+                    .split_whitespace()
+                    .filter_map(|w| open.get_key_value(w).map(|(key, _)| key.as_str()))
                     .collect()
             });
-            if !found.is_empty() {
-                spelled
+            if candidates.is_empty() {
+                return;
+            }
+            let Some(st) = s.statements.get(id).filter(|st| !inactive(s, &st.id)) else {
+                return;
+            };
+            let mut cited = false;
+            for e in st.evidence.iter().filter(|e| e.stance == Stance::Supports) {
+                cited = true;
+                needed
                     .entry(&e.source)
                     .or_default()
-                    .extend(found.iter().copied());
+                    .extend(candidates.iter().copied());
             }
+            if !cited {
+                unclear.extend(candidates.iter().map(|k| (*k).to_owned()));
+            }
+        });
+        let forms: BTreeMap<_, _> = open
+            .iter()
+            .map(|(key, long)| (key.as_str(), format!(" {} ", join(long))))
+            .collect();
+        let mut normalized = BTreeMap::new();
+        for e in &quotes {
+            let Some(pending) = needed.get_mut(&e.source).filter(|set| !set.is_empty()) else {
+                continue;
+            };
+            let text = normalized.entry(e.quote.as_str()).or_insert_with(|| {
+                let key = plain_key(&e.quote).unwrap_or_else(|| join(&words(&e.quote, plus)));
+                format!(" {key} ")
+            });
+            pending.retain(|key| !text.contains(&forms[key]));
         }
-        let mut unclear = BTreeSet::<String>::new();
-        for (st, names) in names_by_statement(s) {
-            let sources: Vec<&SourceId> = st
-                .evidence
-                .iter()
-                .filter(|e| e.stance == Stance::Supports)
-                .map(|e| &e.source)
-                .collect();
-            for w in names.into_iter().flat_map(|n| words(own_name(n), plus)) {
-                let explained = !sources.is_empty()
-                    && sources.iter().all(|id| {
-                        spelled
-                            .get(id)
-                            .is_some_and(|known| known.contains(w.key.as_str()))
-                    });
-                if open.contains_key(&w.key) && !explained {
-                    unclear.insert(w.key);
-                }
-            }
+        for key in needed.into_values().flatten() {
+            unclear.insert(key.to_owned());
         }
         out.extend(
             open.into_iter()
@@ -514,42 +520,40 @@ fn acronyms(s: &State, plus: &BTreeSet<String>) -> LongForms {
     by_word
 }
 
-/// Names that each active statement uses for what it is about.
-fn names_by_statement(s: &State) -> Vec<(&Statement, Vec<&str>)> {
-    let mut out = BTreeMap::<&StatementId, Vec<&str>>::new();
+/// Visit name occurrences without grouping the entire ledger. Only names
+/// containing an unresolved acronym require looking up an active statement.
+fn visit_names<'a>(s: &'a State, mut visit: impl FnMut(&'a StatementId, &'a str)) {
     let name = |id: &EntityId| s.entities.get(id).map(|e| e.name.as_str());
     for m in s.measurements.values() {
         let names = [name(&m.entity), Some(m.metric.as_str()), m.denominator()];
-        out.entry(&m.statement)
-            .or_default()
-            .extend(names.into_iter().flatten());
+        for n in names.into_iter().flatten() {
+            visit(&m.statement, n);
+        }
     }
     for (statement, entity) in &s.mentions {
-        out.entry(statement).or_default().extend(name(entity));
+        if let Some(n) = name(entity) {
+            visit(statement, n);
+        }
     }
     for l in s.links.values() {
-        out.entry(&l.statement)
-            .or_default()
-            .extend([name(&l.src), name(&l.dst)].into_iter().flatten());
+        for n in [name(&l.src), name(&l.dst)].into_iter().flatten() {
+            visit(&l.statement, n);
+        }
     }
-    s.statements
-        .values()
-        .filter(|st| !inactive(s, &st.id))
-        .map(|st| {
-            let mut names = out.remove(&st.id).unwrap_or_default();
-            let said = ["metric", "attribute", "per", "denominator"];
-            names.extend(
-                said.iter()
-                    .filter_map(|k| st.qualifiers.get(*k))
-                    .map(String::as_str),
-            );
-            (st, names)
-        })
-        .collect()
+    for st in s.statements.values() {
+        for key in ["metric", "attribute", "per", "denominator"] {
+            if let Some(n) = st.qualifiers.get(key) {
+                visit(&st.id, n);
+            }
+        }
+    }
 }
 
 /// `Bank of Japan (BoJ)` explains itself; the bracket adds no word to the name.
 fn own_name(name: &str) -> &str {
+    if !name.contains('(') {
+        return name;
+    }
     aliases_in(name)
         .pop()
         .filter(|a| name[a.bracket.end..].trim().is_empty())
@@ -567,8 +571,18 @@ pub(crate) struct Home {
     /// The denominator as the source writes it. Keys may shorten names to acronyms; a writer should not
     /// be asked to.
     pub shown_per: String,
-    /// Words by which a question can ask for this metric.
-    pub topic: BTreeSet<String>,
+    /// Only a decomposed ratio needs a different label when a packet
+    /// asks for the original wording of this metric.
+    pub numerator: Option<String>,
+}
+
+// A clause can be parsed once across observers. Which phrase it licenses
+// still depends on the individual measurement's metric and denominator.
+#[derive(Default)]
+pub(crate) struct PhraseCache<'a> {
+    clauses: BTreeMap<(&'a str, &'a str), Vec<&'a str>>,
+    allowed: BTreeMap<&'a str, bool>,
+    names: BTreeMap<&'a str, Vec<Word>>,
 }
 
 impl Quotient {
@@ -577,11 +591,30 @@ impl Quotient {
     }
 
     pub fn with_texts(s: &State, texts: &BTreeMap<SourceId, String>) -> Self {
+        // The naming rules never consult a resolved unit or a table header.
+        let (names, evidence) = conservation::together(
+            s.entities.len() >= 512 && s.measurements.len() >= 512,
+            || Self::names(s),
+            || Self::evidence(s, texts),
+        );
+        Self {
+            doc_identifiers: evidence.doc_identifiers,
+            units: evidence.units,
+            unprinted: evidence.unprinted,
+            printed_per: evidence.printed_per,
+            ..names
+        }
+    }
+
+    fn evidence(s: &State, texts: &BTreeMap<SourceId, String>) -> Self {
         let mut out = Self::default();
         let mut mass = units::MassContext::default();
         let mut local = BTreeMap::<SourceId, units::MassContext>::new();
         let needs_mass = s.measurements.values().any(|m| m.unit == "MT");
         let mut identifiers = BTreeMap::new();
+        let mut document = BTreeMap::new();
+        let mut normalized = BTreeMap::new();
+        let mut contexts = BTreeMap::new();
         let documents = texts.iter().filter(|(id, _)| s.sources.contains_key(*id));
         let quotations = s
             .statements
@@ -601,9 +634,12 @@ impl Quotient {
                 mass.observe(body);
                 local.entry(id.clone()).or_default().observe(body);
             }
-            let keys = identifiers
+            let (first, keys) = identifiers
                 .entry(body.as_str())
-                .or_insert_with(|| printed_identifiers(body));
+                .or_insert_with(|| (id, printed_identifiers(body)));
+            if texts.contains_key(id) {
+                document.insert(id, *first);
+            }
             for key in keys.iter() {
                 out.doc_identifiers
                     .entry(key.clone())
@@ -654,25 +690,38 @@ impl Quotient {
             // Most bases are in the quote itself. Header and column walks
             // can only add tokens; avoid them once both predicates are true.
             let mut passages: Vec<_> = support().map(|ev| ev.quote.as_str()).collect();
-            let mut per_ok =
-                per.is_some_and(|p| crate::facet::printed(p, passages.iter().copied()));
-            let mut basis_ok = basis
-                .as_ref()
-                .is_none_or(|b| crate::facet::printed(b, passages.iter().copied()));
+            let mut per_ok = per.is_some_and(|p| {
+                crate::facet::printed_cached(p, passages.iter().copied(), &mut normalized)
+            });
+            let mut basis_ok = basis.as_ref().is_none_or(|b| {
+                crate::facet::printed_cached(b, passages.iter().copied(), &mut normalized)
+            });
             if !basis_ok || per.is_some() && !per_ok {
                 let quoted = passages.len();
                 for ev in support() {
                     if let Some(body) = texts.get(&ev.source) {
-                        passages.extend(grounding::context(body, ev, &m.raw));
+                        // Share header walks only across byte-identical documents.
+                        let doc = document.get(&ev.source).copied().unwrap_or(&ev.source);
+                        let key = (doc, ev.span, ev.quote.as_str(), m.raw.as_str());
+                        let extra = contexts
+                            .entry(key)
+                            .or_insert_with(|| grounding::context(body, ev, &m.raw));
+                        passages.extend(extra.iter().copied());
                     }
                 }
                 if passages.len() > quoted {
                     per_ok = per_ok
-                        || per.is_some_and(|p| crate::facet::printed(p, passages.iter().copied()));
+                        || per.is_some_and(|p| {
+                            crate::facet::printed_cached(
+                                p,
+                                passages.iter().copied(),
+                                &mut normalized,
+                            )
+                        });
                     basis_ok = basis_ok
-                        || basis
-                            .as_ref()
-                            .is_some_and(|b| crate::facet::printed(b, passages));
+                        || basis.as_ref().is_some_and(|b| {
+                            crate::facet::printed_cached(b, passages, &mut normalized)
+                        });
                 }
             }
             if per_ok {
@@ -682,6 +731,11 @@ impl Quotient {
                 out.unprinted.insert(m.id.clone());
             }
         }
+        out
+    }
+
+    fn names(s: &State) -> Self {
+        let mut out = Self::default();
         let names = s.entities.values().map(|e| e.name.as_str()).chain(
             s.measurements
                 .values()
@@ -719,43 +773,63 @@ impl Quotient {
 
     /// Join entities with equal keys, then give up every class that the vault itself objects to.
     fn join_entities(&mut self, s: &State) {
-        let canonical = canonical_entities(s).0;
-        let root = |id: &EntityId| canonical.get(id).unwrap_or(id).clone();
-        // Classes of `canonical` roots, grown by shared keys.
-        let mut class: BTreeMap<EntityId, EntityId> =
-            canonical.values().map(|r| (r.clone(), r.clone())).collect();
-        fn top(class: &BTreeMap<EntityId, EntityId>, id: &EntityId) -> EntityId {
-            let mut at = id;
-            while let Some(up) = class.get(at).filter(|up| *up != at) {
-                at = up;
+        // State keys are in canonical ID order. Union by the smaller index
+        // therefore elects the same representative without cloning IDs on
+        // every root lookup. Explicit SameAs roots survive a later veto.
+        let entities: Vec<_> = s.entities.values().collect();
+        let n = entities.len();
+        let position: std::collections::HashMap<_, _> = entities
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (&e.id, i))
+            .collect();
+        let roots: Vec<usize> = if s.identities.is_empty() {
+            (0..n).collect()
+        } else {
+            let canonical = canonical_entities(s).0;
+            entities
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    canonical
+                        .get(&e.id)
+                        .and_then(|root| position.get(root))
+                        .copied()
+                        .unwrap_or(i)
+                })
+                .collect()
+        };
+        fn top(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
             }
-            at.clone()
+            i
         }
-        let mut first = BTreeMap::<&str, EntityId>::new();
-        let mut keys = BTreeMap::new();
-        for e in s.entities.values() {
+        let mut keys = std::collections::HashMap::new();
+        for e in &entities {
             keys.entry(e.name.as_str())
                 .or_insert_with(|| self.key(&e.name));
         }
-        for e in s.entities.values() {
+        let mut first = std::collections::HashMap::<&str, usize>::new();
+        let mut parent = roots.clone();
+        for (i, e) in entities.iter().enumerate() {
             let key = keys[e.name.as_str()].as_str();
-            if key.is_empty() {
-                continue;
-            }
-            let own = top(&class, &root(&e.id));
-            let other = first.entry(key).or_insert_with(|| own.clone()).clone();
-            let other = top(&class, &other);
-            if own != other {
-                // The smallest id names the class, as in `canonical_entities`.
-                let (low, high) = (own.clone().min(other.clone()), own.max(other));
-                class.insert(high, low);
+            if !key.is_empty() {
+                let a = top(&mut parent, i);
+                let b = top(&mut parent, *first.entry(key).or_insert(i));
+                parent[a.max(b)] = a.min(b);
             }
         }
-        let of = |id: &EntityId| top(&class, &root(id));
-        let mut vetoed = BTreeSet::<EntityId>::new();
-        let mut kinds = BTreeMap::<EntityId, BTreeSet<String>>::new();
-        let mut ext_ids = BTreeMap::<(EntityId, String), BTreeSet<String>>::new();
-        let mut contexts = BTreeMap::<EntityId, Vec<BTreeSet<String>>>::new();
+        let groups: Vec<_> = (0..n).map(|i| top(&mut parent, i)).collect();
+        let mut sizes = vec![0; n];
+        for &group in &groups {
+            sizes[group] += 1;
+        }
+        let mut vetoed = vec![false; n];
+        let mut kinds = BTreeMap::<usize, String>::new();
+        let mut ext_ids = BTreeMap::<(usize, String), String>::new();
+        let mut contexts = BTreeMap::<usize, Vec<BTreeSet<String>>>::new();
         let ctx_tokens = |raw: &str| -> BTreeSet<String> {
             const STOP: &[&str] = &["the", "and", "for", "with", "from", "that", "this", "into"];
             raw.split(|c: char| !c.is_alphanumeric())
@@ -766,95 +840,85 @@ impl Quotient {
                 })
                 .collect()
         };
-        for e in s.entities.values() {
-            let group = of(&e.id);
+        for (e, &group) in entities.iter().zip(&groups) {
+            if sizes[group] < 2 || vetoed[group] {
+                continue;
+            }
             let kind = e.kind.trim().to_lowercase();
             if !matches!(kind.as_str(), "" | "unknown") {
-                kinds.entry(group.clone()).or_default().insert(kind);
-            }
-            if let Some(ctx) = e.context.as_deref() {
-                let toks = ctx_tokens(ctx);
-                if !toks.is_empty() {
-                    contexts.entry(group.clone()).or_default().push(toks);
+                if kinds.get(&group).is_some_and(|other| other != &kind) {
+                    vetoed[group] = true;
+                    continue;
                 }
+                kinds.insert(group, kind);
             }
             for (k, v) in &e.external_ids {
                 let norm = v.trim().to_lowercase();
                 if !norm.is_empty() {
-                    ext_ids
-                        .entry((group.clone(), k.trim().to_lowercase()))
-                        .or_default()
-                        .insert(norm);
+                    let key = (group, k.trim().to_lowercase());
+                    if ext_ids.get(&key).is_some_and(|other| other != &norm) {
+                        vetoed[group] = true;
+                        break;
+                    }
+                    ext_ids.insert(key, norm);
                 }
             }
-        }
-        // R1 + H3: Merge paraphrases of the same gloss (overlapping content words), but still
-        // veto homonyms whose non-empty disambiguation contexts share ZERO content words
-        // (e.g. "US state" vs "country in the Caucasus") so Cost-0 never merges distinct referents.
-        for (id, sets) in &contexts {
-            'pair: for i in 0..sets.len() {
-                for j in (i + 1)..sets.len() {
-                    if sets[i].is_disjoint(&sets[j]) {
-                        vetoed.insert(id.clone());
-                        break 'pair;
+            // Every pair of non-empty glosses needs a shared content word.
+            if let Some(ctx) = e.context.as_deref() {
+                let tokens = ctx_tokens(ctx);
+                if !tokens.is_empty() {
+                    let previous = contexts.entry(group).or_default();
+                    if previous.iter().any(|old| old.is_disjoint(&tokens)) {
+                        vetoed[group] = true;
+                    } else if !previous.contains(&tokens) {
+                        previous.push(tokens);
                     }
                 }
             }
         }
-        for (id, set) in &kinds {
-            if set.len() > 1 {
-                vetoed.insert(id.clone());
-            }
-        }
-        for ((id, _), set) in &ext_ids {
-            if set.len() > 1 {
-                vetoed.insert(id.clone());
-            }
-        }
         for l in s.links.values() {
-            // A parent and its part under one name would pile the part's numbers into the parent.
             if matches!(
                 l.family,
                 LinkFamily::PartOf | LinkFamily::IsA | LinkFamily::Contrasts
-            ) && root(&l.src) != root(&l.dst)
-                && of(&l.src) == of(&l.dst)
+            ) && let (Some(&a), Some(&b)) = (position.get(&l.src), position.get(&l.dst))
+                && roots[a] != roots[b]
+                && groups[a] == groups[b]
             {
-                vetoed.insert(of(&l.src));
+                vetoed[groups[a]] = true;
             }
         }
-        let mut relation = BTreeMap::<(&EntityId, &EntityId), (bool, IdentityRelation)>::new();
+        let mut relation = BTreeMap::new();
         for i in s.identities.values() {
-            let pair = ((&i.a).min(&i.b), (&i.a).max(&i.b));
-            let entry = relation.entry(pair).or_insert((false, i.relation));
+            let (Some(&a), Some(&b)) = (position.get(&i.a), position.get(&i.b)) else {
+                continue;
+            };
+            let entry = relation
+                .entry((a.min(b), a.max(b)))
+                .or_insert((false, i.relation));
             entry.0 |= i.relation == IdentityRelation::DistinctFrom;
             entry.1 = i.relation;
         }
         for ((a, b), (parted, last)) in relation {
-            if parted && last != IdentityRelation::Withdrawn && of(a) == of(b) {
-                vetoed.insert(of(a));
+            if parted && last != IdentityRelation::Withdrawn && groups[a] == groups[b] {
+                vetoed[groups[a]] = true;
             }
         }
-        let resolved: Vec<(EntityId, EntityId)> = s
-            .entities
-            .keys()
-            .map(|id| {
-                let joint = of(id);
-                let rep = if vetoed.contains(&joint) {
-                    root(id)
-                } else {
-                    joint
-                };
-                (id.clone(), rep)
+        self.entity = entities
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let group = groups[i];
+                let rep = &entities[if vetoed[group] { roots[i] } else { group }].id;
+                let key = &keys[e.name.as_str()];
+                if !key.is_empty() {
+                    self.named
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(rep.clone());
+                }
+                (e.id.clone(), rep.clone())
             })
             .collect();
-        self.entity = resolved.into_iter().collect();
-        for e in s.entities.values() {
-            let key = &keys[e.name.as_str()];
-            if !key.is_empty() {
-                let rep = self.entity(&e.id).clone();
-                self.named.entry(key.clone()).or_default().insert(rep);
-            }
-        }
     }
 
     /// The entity whose slots hold the numbers of `id`.
@@ -893,9 +957,10 @@ impl Quotient {
 
     /// Comparison key of an entity, metric or denominator name.
     pub fn key(&self, name: &str) -> String {
-        if self.acronyms.is_empty()
-            && !name.contains('(')
+        if !name.contains('(')
             && let Some(key) = plain_key(name)
+            && (self.acronyms.is_empty()
+                || !key.split(' ').any(|word| self.acronyms.contains_key(word)))
         {
             return key;
         }
@@ -910,10 +975,14 @@ impl Quotient {
         per: Option<&str>,
         clause: &str,
     ) -> Option<Decomposed> {
-        if units::extract_measures_spanned(clause).len() > 1
-            || states_change(clause)
-            || states_change(metric_raw)
-        {
+        if units::extract_measures_spanned(clause).len() > 1 || states_change(clause) {
+            return None;
+        }
+        self.ratio_phrase(metric_raw, per)
+    }
+
+    fn ratio_phrase(&self, metric_raw: &str, per: Option<&str>) -> Option<Decomposed> {
+        if states_change(metric_raw) {
             return None;
         }
         let metric = metric_raw.replace('_', " ");
@@ -970,9 +1039,18 @@ impl Quotient {
     }
 
     /// `Nominal GDP of Japan | nominal GDP` measures Japan, if the vault knows Japan.
-    fn rehomed(&self, s: &State, own: &EntityId, metric: &str) -> Option<EntityId> {
+    fn rehomed<'a>(
+        &self,
+        s: &'a State,
+        own: &EntityId,
+        metric: &str,
+        cache: &mut PhraseCache<'a>,
+    ) -> Option<EntityId> {
         let name = &s.entities.get(own)?.name;
-        let all = self.shortened(name);
+        let all = cache
+            .names
+            .entry(name)
+            .or_insert_with(|| self.shortened(name));
         let wanted: Vec<&str> = metric.split(' ').collect();
         let at = all
             .windows(wanted.len())
@@ -996,7 +1074,13 @@ impl Quotient {
         hits.next().is_none().then(|| hit.clone())
     }
 
-    pub(crate) fn home(&self, s: &State, m: &Measurement, info: &PeriodInfo) -> Home {
+    pub(crate) fn home<'a>(
+        &self,
+        s: &'a State,
+        m: &'a Measurement,
+        info: &PeriodInfo,
+        cache: &mut PhraseCache<'a>,
+    ) -> Home {
         let mut definition = Definition::of(m);
         if let Some(st) = s.statements.get(&m.statement) {
             let coord = |key: &str| {
@@ -1010,8 +1094,7 @@ impl Quotient {
             definition.cohort = coord("cohort");
         }
         let per = m.denominator().map(|p| clean_denominator(p, info.period));
-        let mut numerator = m.metric.clone();
-        let mut shown_per = per.clone().unwrap_or_default();
+        let mut numerator = None;
         let mut basis: Vec<String> = m
             .basis
             .iter()
@@ -1020,11 +1103,13 @@ impl Quotient {
         let level = matches!(m.kind, QuantityKind::Intensive { .. })
             && units::parse_unit(self.effective_unit(m))
                 .is_ok_and(|u| u.dim == units::Dim::default());
-        if level && let Some(d) = self.phrase(s, m, per.as_deref()) {
-            numerator = d.numerator;
-            shown_per = d.denominator;
+        let mut shown_per = if level && let Some(d) = self.phrase(s, m, per.as_deref(), cache) {
+            numerator = Some(d.numerator);
             basis.extend(d.basis.map(|b| name_key(&b)));
-        }
+            d.denominator
+        } else {
+            per.unwrap_or_default()
+        };
         // A base period keeps its own key: `FY2023` is a date, not a metric called "fy2023".
         if let Some(period) = base_period(&shown_per) {
             shown_per = period.key();
@@ -1042,15 +1127,9 @@ impl Quotient {
             basis.push(rest);
         }
         basis.retain(|b| !b.is_empty());
-        let metric = self.key(&numerator);
-        let topic = metric
-            .split(' ')
-            .map(str::to_owned)
-            .chain(name_key(&numerator).split(' ').map(str::to_owned))
-            .filter(|w| !w.is_empty())
-            .collect();
+        let metric = self.key(numerator.as_deref().unwrap_or(&m.metric));
         let entity = self
-            .rehomed(s, &m.entity, &metric)
+            .rehomed(s, &m.entity, &metric, cache)
             .unwrap_or_else(|| self.entity(&m.entity).clone());
         Home {
             entity,
@@ -1058,12 +1137,21 @@ impl Quotient {
             basis: basis.join(" "),
             definition,
             shown_per,
-            topic,
+            numerator,
         }
     }
 
     /// Decompose the metric of a record against the clause(s) where its number stands.
-    fn phrase(&self, s: &State, m: &Measurement, per: Option<&str>) -> Option<Decomposed> {
+    fn phrase<'a>(
+        &self,
+        s: &'a State,
+        m: &'a Measurement,
+        per: Option<&str>,
+        cache: &mut PhraseCache<'a>,
+    ) -> Option<Decomposed> {
+        // A number or change in the clause can veto a ratio, but cannot
+        // create one. Check the short label before scanning the evidence.
+        let candidate = self.ratio_phrase(&m.metric, per)?;
         let st = s.statements.get(&m.statement)?;
         let quotes: Vec<&str> = st
             .evidence
@@ -1076,29 +1164,33 @@ impl Quotient {
         } else {
             quotes
         };
-        let clauses: Vec<&str> = quotes
-            .iter()
-            .flat_map(|q| {
-                let own = grounding::own_clauses(q, &m.raw);
-                let own = if own.is_empty() {
-                    conservation::clauses(q)
-                } else {
-                    own
-                };
-                own.into_iter().map(|c| &q[c])
-            })
-            .collect();
-        let mut out = None;
-        for c in clauses {
-            // Every clause that could hold the number has to allow the reading.
-            out = Some(self.decompose(&m.metric, per, c)?);
+        let mut any = false;
+        for q in quotes {
+            let parts = cache.clauses.entry((q, &m.raw)).or_insert_with(|| {
+                let mut own = grounding::own_clauses(q, &m.raw);
+                if own.is_empty() {
+                    own = conservation::clauses(q);
+                }
+                own.into_iter().map(|c| &q[c]).collect()
+            });
+            for &c in parts.iter() {
+                if !*cache.allowed.entry(c).or_insert_with(|| {
+                    units::extract_measures_spanned(c).len() <= 1 && !states_change(c)
+                }) {
+                    return None;
+                }
+                any = true;
+            }
         }
-        out
+        any.then_some(candidate)
     }
 }
 
 /// The period a denominator names, when it names nothing else.
 pub(crate) fn base_period(per: &str) -> Option<Period> {
+    if per.is_empty() {
+        return None;
+    }
     period::parse_stated(per)
         .filter(|p| p.rest.is_empty())
         .map(|p| p.period)

@@ -8,6 +8,7 @@
 //!
 //! `NOT CHECKED` never means `PASS`, and `Held` never means true: it means one value has a cue
 //! tied to one number and nothing equally strong opposes it. No verdict here counts votes.
+pub use crate::role::Comparison;
 use crate::{
     causal,
     horizon::{normalized, within},
@@ -21,10 +22,34 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
     sync::Arc,
 };
+
+// Independent work within one timing span. Always join before returning
+// and preserve left/right order, including on a single core or a host
+// that cannot create a worker thread. Neither closure touches the vault.
+pub(crate) fn together<A: Send, B>(
+    large: bool,
+    left: impl Fn() -> A + Sync,
+    right: impl FnOnce() -> B,
+) -> (A, B) {
+    if !large || !std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+        return (left(), right());
+    }
+    std::thread::scope(|scope| {
+        let Ok(task) = std::thread::Builder::new().spawn_scoped(scope, &left) else {
+            return (left(), right());
+        };
+        let b = right();
+        let a = task
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (a, b)
+    })
+}
 
 // ───────────────────────── Balance accounts ─────────────────────────
 
@@ -281,21 +306,73 @@ pub enum Attribution {
     Quarantined,
 }
 
-pub fn grade(anchor: &CensusAnchor, cue: &str) -> WitnessGrade {
-    let cue = fold(cue);
-    if cue.is_empty() || fold(&anchor.raw).contains(&cue) {
-        WitnessGrade::Absent
-    } else if bounded(&fold(anchor.clause_text()), &cue) {
-        if anchor.nums_in_clause <= 1 {
-            WitnessGrade::Discriminating
-        } else {
-            WitnessGrade::Local
+struct Grades<'a> {
+    anchor: &'a CensusAnchor,
+    raw: String,
+    clause: String,
+    results: std::cell::RefCell<BTreeMap<String, Option<WitnessGrade>>>,
+    dates: std::cell::OnceCell<Vec<period::DateToken>>,
+}
+
+impl<'a> Grades<'a> {
+    fn new(anchor: &'a CensusAnchor) -> Self {
+        Self {
+            anchor,
+            raw: fold(&anchor.raw),
+            clause: fold(anchor.clause_text()),
+            results: Default::default(),
+            dates: Default::default(),
         }
-    } else if bounded(&anchor.doc.folded, &cue) {
-        WitnessGrade::Remote
-    } else {
-        WitnessGrade::Absent
     }
+    // None means that a decoy missed the clause. Resolve Remote vs Absent
+    // only if a real witness later asks for a full grade for that same cue.
+    fn clause_grade(&self, cue: &str) -> Option<WitnessGrade> {
+        if cue.is_empty() || self.raw.contains(cue) {
+            Some(WitnessGrade::Absent)
+        } else if !bounded(&self.clause, cue) {
+            None
+        } else if self.anchor.nums_in_clause <= 1 {
+            Some(WitnessGrade::Discriminating)
+        } else {
+            Some(WitnessGrade::Local)
+        }
+    }
+
+    fn grade(&self, cue: &str) -> WitnessGrade {
+        let cue = fold(cue);
+        let cached = self.results.borrow().get(&cue).copied();
+        if let Some(Some(g)) = cached {
+            return g;
+        }
+        let local = cached.unwrap_or_else(|| self.clause_grade(&cue));
+        let g = local.unwrap_or_else(|| {
+            if bounded(&self.anchor.doc.folded, &cue) {
+                WitnessGrade::Remote
+            } else {
+                WitnessGrade::Absent
+            }
+        });
+        self.results.borrow_mut().insert(cue, Some(g));
+        g
+    }
+
+    fn local(&self, cue: &str) -> bool {
+        let cached = self.results.borrow().get(cue).copied();
+        let hit = cached.unwrap_or_else(|| {
+            let hit = self.clause_grade(cue);
+            self.results.borrow_mut().insert(cue.to_owned(), hit);
+            hit
+        });
+        hit.is_some_and(|g| g >= WitnessGrade::Local)
+    }
+}
+
+fn grades(a: &[CensusAnchor]) -> Vec<Grades<'_>> {
+    a.iter().map(Grades::new).collect()
+}
+
+pub fn grade(anchor: &CensusAnchor, cue: &str) -> WitnessGrade {
+    Grades::new(anchor).grade(cue)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -373,6 +450,10 @@ pub fn grade_and_fuse(
     anchors: &[CensusAnchor],
     witnesses: &[Witness],
 ) -> Result<FusionReport, String> {
+    fuse_cached(&grades(anchors), witnesses)
+}
+
+fn fuse_cached(anchors: &[Grades<'_>], witnesses: &[Witness]) -> Result<FusionReport, String> {
     let mut cells = BTreeMap::<(usize, &str), BTreeSet<GradedWitness>>::new();
     let mut fields: BTreeSet<&str> = WITNESS_FIELDS.into_iter().collect();
     for w in witnesses {
@@ -388,7 +469,7 @@ pub fn grade_and_fuse(
             .entry((w.anchor, &w.field))
             .or_default()
             .insert(GradedWitness {
-                grade: grade(anchor, &w.cue),
+                grade: anchor.grade(&w.cue),
                 value,
                 cue: w.cue.clone(),
                 lineage: w.lineage.clone(),
@@ -492,28 +573,42 @@ pub struct DecoyStats {
 /// Move every witness to a number it was not claimed for and grade it again. No labels needed.
 /// Decoys: half a document further on, and the next number in the same sentence.
 pub fn decoy_calibrate(anchors: &[CensusAnchor], witnesses: &[Witness]) -> Vec<DecoyStats> {
+    decoys_cached(anchors, witnesses, &grades(anchors))
+}
+fn decoys_cached(
+    anchors: &[CensusAnchor],
+    witnesses: &[Witness],
+    local: &[Grades<'_>],
+) -> Vec<DecoyStats> {
     let mut docs = BTreeMap::<&str, Vec<usize>>::new();
     let mut sentences = BTreeMap::<(&str, usize), Vec<usize>>::new();
     // All three tests use the same threshold, so neither Remote nor
     // Absent needs a full-document search. Fold a clause once per anchor.
-    let mut local = Vec::with_capacity(anchors.len());
     for (i, a) in anchors.iter().enumerate() {
-        local.push((fold(&a.raw), fold(a.clause_text())));
         docs.entry(&a.doc_id).or_default().push(i);
         sentences
             .entry((&a.doc_id, a.sentence_id))
             .or_default()
             .push(i);
     }
-    let shifted = |group: Option<&Vec<usize>>, i: usize, by: usize| -> Option<usize> {
-        let group = group?;
-        let at = group.binary_search(&i).ok()?;
-        let j = *group.get((at + by) % group.len())?;
-        (j != i).then_some(j)
-    };
+    // The two rotations depend on the census, not on the field or lineage.
+    let mut shifted = vec![(None, None); anchors.len()];
+    for group in docs.values().filter(|g| g.len() > 1) {
+        for (pos, &i) in group.iter().enumerate() {
+            shifted[i].0 = Some(group[(pos + group.len() / 2) % group.len()]);
+        }
+    }
+    for group in sentences.values().filter(|g| g.len() > 1) {
+        for (pos, &i) in group.iter().enumerate() {
+            shifted[i].1 = Some(group[(pos + 1) % group.len()]);
+        }
+    }
     let mut out = BTreeMap::<&str, DecoyStats>::new();
-    for w in witnesses.iter().collect::<BTreeSet<_>>() {
-        let Some(a) = anchors.get(w.anchor) else {
+    let mut unique: Vec<_> = witnesses.iter().collect();
+    unique.sort_unstable();
+    unique.dedup();
+    for w in unique {
+        let Some(&(doc, sentence)) = shifted.get(w.anchor) else {
             continue;
         };
         let row = out.entry(&w.field).or_insert_with(|| DecoyStats {
@@ -530,19 +625,13 @@ pub fn decoy_calibrate(anchors: &[CensusAnchor], witnesses: &[Witness]) -> Vec<D
         });
         row.proposed += 1;
         let cue = fold(&w.cue);
-        let accepts = |i: usize| {
-            let (raw, clause) = &local[i];
-            usize::from(!raw.contains(&cue) && bounded(clause, &cue))
-        };
+        let accepts = |i: usize| usize::from(local[i].local(&cue));
         row.accepted += accepts(w.anchor);
-        let doc = docs.get(a.doc_id.as_str());
-        let half = doc.map_or(0, |d| d.len() / 2);
-        if let Some(j) = shifted(doc, w.anchor, half) {
+        if let Some(j) = doc {
             row.tried_doc += 1;
             row.passed_doc += accepts(j);
         }
-        let sentence = sentences.get(&(a.doc_id.as_str(), a.sentence_id));
-        if let Some(j) = shifted(sentence, w.anchor, 1) {
+        if let Some(j) = sentence {
             row.tried_sent += 1;
             row.passed_sent += accepts(j);
         }
@@ -619,17 +708,30 @@ pub fn wilson_lower(hits: usize, n: usize) -> f64 {
 }
 
 /// Words and adjacent word pairs of a sentence.
-fn context(sentence: &str) -> BTreeSet<String> {
-    let low = sentence.to_lowercase();
-    let words: Vec<&str> = low
+// Borrow each word from the folded sentence. An empty second word is
+// a unigram. Only a token selected for an omission needs a display string.
+fn context<'a>(
+    sentence: &'a str,
+    vocabulary: &mut HashMap<(&'a str, &'a str), usize>,
+) -> Vec<usize> {
+    let mut ids = Vec::new();
+    let mut add = |key| {
+        let next = vocabulary.len();
+        ids.push(*vocabulary.entry(key).or_insert(next));
+    };
+    let mut previous = None;
+    for word in sentence
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
-        .collect();
-    words
-        .windows(2)
-        .map(|w| format!("{} {}", w[0], w[1]))
-        .chain(words.iter().map(|w| (*w).to_owned()))
-        .collect()
+    {
+        add((word, ""));
+        if let Some(first) = previous.replace(word) {
+            add((first, word));
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 /// Omissions the corpus itself predicts. The vocabulary comes only from numbers whose fields
@@ -655,21 +757,23 @@ pub fn residue(anchors: &[CensusAnchor], fused: &FusionReport) -> ResidueReport 
     }
 
     // Numbers in one sentence share its context, so tokenize each sentence once.
-    let mut vocabulary = BTreeMap::<String, usize>::new();
-    let mut contexts = BTreeMap::<(&str, usize), Vec<usize>>::new();
+    let mut indices = BTreeMap::new();
+    let mut sentences = Vec::new();
+    let mut sentence_of = Vec::with_capacity(anchors.len());
     for a in anchors {
-        contexts
+        let index = indices
             .entry((&a.doc_id, a.sentence_id))
             .or_insert_with(|| {
-                context(a.sentence_text())
-                    .into_iter()
-                    .map(|t| {
-                        let next = vocabulary.len();
-                        *vocabulary.entry(t).or_insert(next)
-                    })
-                    .collect()
+                sentences.push(a.sentence_text().to_lowercase());
+                sentences.len() - 1
             });
+        sentence_of.push(*index);
     }
+    let mut vocabulary = HashMap::new();
+    let contexts: Vec<_> = sentences
+        .iter()
+        .map(|text| context(text, &mut vocabulary))
+        .collect();
     let mut by_doc: Vec<usize> = (0..anchors.len()).collect();
     by_doc.sort_by(|a, b| (&anchors[*a].doc_id, *a).cmp(&(&anchors[*b].doc_id, *b)));
     let tokens = vocabulary.len();
@@ -693,11 +797,7 @@ pub fn residue(anchors: &[CensusAnchor], fused: &FusionReport) -> ResidueReport 
                 field_docs[f].insert(doc_no);
             }
         }
-        for &t in contexts
-            .get(&(a.doc_id.as_str(), a.sentence_id))
-            .into_iter()
-            .flatten()
-        {
+        for &t in &contexts[sentence_of[i]] {
             seen[t] += 1;
             for f in 0..f_count {
                 let k = t * f_count + f;
@@ -728,21 +828,25 @@ pub fn residue(anchors: &[CensusAnchor], fused: &FusionReport) -> ResidueReport 
             }
         }
     }
-    let names: BTreeMap<usize, &str> = vocabulary.iter().map(|(t, i)| (*i, t.as_str())).collect();
+    let mut names = vec![("", ""); tokens];
+    for (name, t) in vocabulary {
+        names[t] = name;
+    }
     let mut omissions = Vec::new();
-    for (i, a) in anchors.iter().enumerate() {
-        let Some(ctx) = contexts.get(&(a.doc_id.as_str(), a.sentence_id)) else {
-            continue;
-        };
+    for (i, &sentence) in sentence_of.iter().enumerate() {
+        let ctx = &contexts[sentence];
         for f in 0..f_count {
             if filled[i * f_count + f] {
                 continue;
             }
-            // Ties go to the alphabetically first token, which is the context order.
+            // Pair order is lexical display order: a space precedes every
+            // alphanumeric character. Token IDs never resolve a tie.
             let mut best: Option<(f64, usize)> = None;
             for &t in ctx {
                 let score = lift[t * f_count + f];
-                if score > 0.0 && best.is_none_or(|(b, _)| score > b) {
+                if score > 0.0
+                    && best.is_none_or(|(b, old)| score > b || score == b && names[t] < names[old])
+                {
                     best = Some((score, t));
                 }
             }
@@ -751,7 +855,10 @@ pub fn residue(anchors: &[CensusAnchor], fused: &FusionReport) -> ResidueReport 
                 omissions.push(Omission {
                     anchor: i,
                     field: fields[f].to_owned(),
-                    token: names.get(&t).copied().unwrap_or_default().to_owned(),
+                    token: match names[t] {
+                        (one, "") => one.to_owned(),
+                        (one, two) => format!("{one} {two}"),
+                    },
                     score,
                     seen: seen[t],
                     filled: hits[k],
@@ -930,13 +1037,29 @@ struct RelationGraph {
 
 /// Does this slot relate two quantities? `1,450 kg/m^2` recorded with `per = m^2` repeats its unit,
 /// and a stock or a flow is an amount whatever stands in that field.
-fn divides(slot: &Slot, readings: &[quantity::Reading<'_>]) -> bool {
-    slot.kind == "intensive"
-        && !slot.per.is_empty()
-        && !readings
-            .iter()
-            .filter_map(|r| r.m.denominator())
-            .any(units::names_unit)
+fn divides(index: &Index<'_>, slot: &Slot, readings: &[quantity::Reading<'_>]) -> bool {
+    if slot.kind != "intensive" || slot.per.is_empty() {
+        return false;
+    }
+    readings
+        .iter()
+        .filter_map(|r| r.m.denominator())
+        .all(|per| {
+            if !units::names_unit(per) {
+                return true;
+            }
+            // A three-letter abbreviation can also name a reported quantity. A bare
+            // denominator lacks the amount or rate syntax that licenses a new currency.
+            slot.dim == Dim::default()
+                && units::currency_shape(per)
+                && !units::iso_currency(per)
+                && index.of_entity(&slot.entity).any(|(k, _)| {
+                    k.record == slot.record
+                        && k.metric == slot.per
+                        && matches!(k.kind, "stock" | "flow")
+                        && k.per.is_empty()
+                })
+        })
 }
 
 /// Dimensions of all vertices relative to each other: a union-find whose links carry
@@ -1011,17 +1134,20 @@ struct EdgeFact {
     value: Interval,
 }
 
-/// Entity, metric, period, basis, deductions and lane (see [`lanes`]).
-type AmountKey = (
-    EntityId,
-    String,
-    String,
-    String,
-    BTreeSet<String>,
-    String,
-    String,
-    String,
-);
+/// Stated amounts borrow the index coordinates. Only a lane is built
+/// separately from the slot and needs to be owned by the index.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct AmountKey<'a> {
+    entity: &'a EntityId,
+    record: Option<&'a str>,
+    metric: &'a str,
+    period: &'a str,
+    basis: &'a str,
+    net_of: &'a BTreeSet<String>,
+    lane: Cow<'a, str>,
+    arm: &'a str,
+    cohort: &'a str,
+}
 
 impl RelationGraph {
     fn vertex(&mut self, s: &State, slot: Slot) -> usize {
@@ -1063,7 +1189,7 @@ impl RelationGraph {
         };
         let mut amounts = Amounts::default();
         let (ratios, plain): (Vec<_>, Vec<_>) =
-            index.slots.iter().partition(|(k, r)| divides(k, r));
+            index.slots.iter().partition(|(k, r)| divides(index, k, r));
         for (slot, _) in plain {
             for (lane, stated) in lanes(s, index, slot) {
                 let v = g.vertex(s, slot.clone());
@@ -1071,7 +1197,7 @@ impl RelationGraph {
                 if slot.kind != "intensive" && slot.per.is_empty() {
                     amounts
                         .stated
-                        .entry(amount_key(slot, &lane))
+                        .entry(amount_key(slot, lane))
                         .or_default()
                         .push(v);
                 }
@@ -1118,7 +1244,9 @@ impl RelationGraph {
                 return;
             }
         };
-        if amount_key(&from, lane) == amount_key(&to, lane) {
+        // Both synthetic endpoints always have an empty kind, unit dimension
+        // and denominator, and use the very same lane.
+        if from == to {
             self.skipped_ambiguous += stated.len();
             return;
         }
@@ -1140,9 +1268,12 @@ impl RelationGraph {
                     return;
                 }
                 Bound::Nothing => {
-                    let key = amount_key(&end, lane);
-                    let v = self.vertex(s, end);
-                    amounts.implied.insert(key, v);
+                    let v = self.vertex(s, end.clone());
+                    amounts
+                        .implied
+                        .entry(end)
+                        .or_default()
+                        .insert(lane.to_owned(), v);
                     v
                 }
             };
@@ -1248,17 +1379,18 @@ impl RelationGraph {
     }
 }
 
-fn amount_key(slot: &Slot, lane: &str) -> AmountKey {
-    (
-        slot.entity.clone(),
-        slot.metric.clone(),
-        slot.period.clone(),
-        slot.basis.clone(),
-        slot.net_of.clone(),
-        lane.to_owned(),
-        slot.arm.clone(),
-        slot.cohort.clone(),
-    )
+fn amount_key<'a>(slot: &'a Slot, lane: impl Into<Cow<'a, str>>) -> AmountKey<'a> {
+    AmountKey {
+        entity: &slot.entity,
+        record: slot.record.as_deref(),
+        metric: &slot.metric,
+        period: &slot.period,
+        basis: &slot.basis,
+        net_of: &slot.net_of,
+        lane: lane.into(),
+        arm: &slot.arm,
+        cohort: &slot.cohort,
+    }
 }
 
 /// What one statement says about one slot.
@@ -1393,13 +1525,14 @@ enum Bound {
 
 /// Vertices that a ratio may bind to.
 #[derive(Default)]
-struct Amounts {
-    stated: BTreeMap<AmountKey, Vec<usize>>,
-    /// Amounts that only relations mention.
-    implied: BTreeMap<AmountKey, usize>,
+struct Amounts<'a> {
+    stated: BTreeMap<AmountKey<'a>, Vec<usize>>,
+    /// Synthetic slots are already canonicalized by `relate`. Index those
+    /// by their entire slot and lane, allocating only on first mention.
+    implied: BTreeMap<Slot, BTreeMap<String, usize>>,
 }
 
-impl Amounts {
+impl Amounts<'_> {
     /// Exact basis and period first. A ratio at an instant may then take the flow whose window
     /// closes at that instant (debt at end-2025 over the GDP of 2025), and a denominator may be
     /// stated without the basis of the ratio ("net debt as % of GDP" names no net GDP).
@@ -1411,18 +1544,24 @@ impl Amounts {
         closing: bool,
         plain: bool,
     ) -> Bound {
-        let bare = Slot {
-            basis: String::new(),
-            ..end.clone()
-        };
-        for want in [Some(end), plain.then_some(&bare)].into_iter().flatten() {
-            let exact = self.stated.get(&amount_key(want, lane));
-            let found = match exact {
-                Some(v) => v.clone(),
-                None if closing => self.closing_flows(slots, want, lane),
-                None => Vec::new(),
+        let mut key = amount_key(end, lane);
+        for bare in [false, true] {
+            if bare {
+                if !plain || key.basis.is_empty() {
+                    break;
+                }
+                key.basis = "";
+            }
+            let flows;
+            let found = match self.stated.get(&key) {
+                Some(v) => v.as_slice(),
+                None if closing => {
+                    flows = self.closing_flows(slots, end, lane, key.basis);
+                    flows.as_slice()
+                }
+                None => &[],
             };
-            match found[..] {
+            match *found {
                 [] => {}
                 [v] => return Bound::To(v),
                 // A stock and a flow of one name, or a year and its last quarter.
@@ -1430,7 +1569,8 @@ impl Amounts {
             }
         }
         self.implied
-            .get(&amount_key(end, lane))
+            .get(end)
+            .and_then(|lanes| lanes.get(lane))
             .map_or(Bound::Nothing, |v| Bound::To(*v))
     }
 
@@ -1487,9 +1627,11 @@ impl Amounts {
             };
             clauses.push(clause.clone());
         }
-        if clauses.is_empty() {
+        clauses.sort_unstable();
+        clauses.dedup();
+        let Some(shortest) = clauses.iter().min_by_key(|c| c.len()) else {
             return Bound::Nothing;
-        }
+        };
         // "unit X per Y" licenses X or total X. A second hit blocks the rule.
         if let Some(stem) = ratio.metric.strip_prefix("unit ")
             && clauses
@@ -1499,25 +1641,25 @@ impl Amounts {
             names.insert(stem.to_owned());
             names.insert(format!("total {stem}"));
         }
-        // Other numerators must themselves be named by the number's clause.
-        for q in &clauses {
-            let words: Vec<_> = q.split_whitespace().collect();
-            for width in 1..=words.len().min(8) {
-                for w in words.windows(width) {
-                    let name = w.join(" ");
-                    if clauses.iter().all(|q| q.contains(&format!(" {name} "))) {
-                        names.insert(name);
-                    }
+        // A common phrase occurs in every clause, hence also the shortest.
+        // Generate the candidates once, still checking every distinct wording.
+        let words: Vec<_> = shortest.split_whitespace().collect();
+        for width in 1..=words.len().min(8) {
+            for w in words.windows(width) {
+                let name = w.join(" ");
+                let phrase = format!(" {name} ");
+                if clauses.iter().all(|q| q.contains(&phrase)) {
+                    names.insert(name);
                 }
             }
         }
         let mut hit = None;
-        for metric in names {
-            if metric == ratio.per || metric == ratio.metric {
+        let mut key = amount_key(ratio, lane);
+        for metric in &names {
+            if metric == &ratio.per || metric == &ratio.metric {
                 continue;
             }
-            let mut key = amount_key(ratio, lane);
-            key.1 = metric;
+            key.metric = metric;
             for &v in self.stated.get(&key).into_iter().flatten() {
                 let Some(candidate) = slots.get(v).and_then(Option::as_ref) else {
                     continue;
@@ -1533,31 +1675,47 @@ impl Amounts {
         hit.map_or(Bound::Nothing, Bound::To)
     }
 
-    fn closing_flows(&self, slots: &[Option<Slot>], want: &Slot, lane: &str) -> Vec<usize> {
+    fn closing_flows(
+        &self,
+        slots: &[Option<Slot>],
+        want: &Slot,
+        lane: &str,
+        basis: &str,
+    ) -> Vec<usize> {
         let at = period::parse_key(&want.period).map(|p| p.period);
         let Some(at) = at.filter(Period::is_instant) else {
             return Vec::new();
         };
-        let first = Slot {
-            period: String::new(),
-            basis: String::new(),
-            net_of: BTreeSet::new(),
-            ..want.clone()
+        let first = AmountKey {
+            entity: &want.entity,
+            record: want.record.as_deref(),
+            metric: &want.metric,
+            period: "",
+            basis: "",
+            net_of: &BTreeSet::new(),
+            lane: Cow::Borrowed(""),
+            arm: "",
+            cohort: "",
         };
+        let at = at.key();
         self.stated
-            .range(amount_key(&first, "")..)
-            .take_while(|(k, _)| k.0 == want.entity && k.1 == want.metric)
-            .filter(|(k, _)| {
-                k.3 == want.basis
-                    && k.4 == want.net_of
-                    && k.5 == lane
-                    && k.6 == want.arm
-                    && k.7 == want.cohort
+            .range(first..)
+            .take_while(|(k, _)| {
+                k.entity == &want.entity
+                    && k.record == want.record.as_deref()
+                    && k.metric == want.metric
             })
             .filter(|(k, _)| {
-                period::parse_key(&k.2)
+                k.basis == basis
+                    && k.net_of == &want.net_of
+                    && k.lane == lane
+                    && k.arm == want.arm
+                    && k.cohort == want.cohort
+            })
+            .filter(|(k, _)| {
+                period::parse_key(k.period)
                     .and_then(|p| p.period.closing())
-                    .is_some_and(|end| end.key() == at.key())
+                    .is_some_and(|end| end.key() == at)
             })
             .flat_map(|(_, v)| v)
             .copied()
@@ -1588,6 +1746,8 @@ pub struct GaugeConflict {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GaugeReport {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bounds: Vec<BoundCheck>,
     pub skipped_exact: usize,
     pub multi_assumption_suppressed: usize,
     /// `NOT CHECKED` when no cycle exists: a forest of relations is consistent by construction.
@@ -1635,6 +1795,7 @@ fn gauge_report(index: &Index<'_>, g: &RelationGraph) -> GaugeReport {
     };
     let (abs_only, full) = (betti1(n, pairs(false)), betti1(n, pairs(true)));
     let mut report = GaugeReport {
+        bounds: bound_checks(index),
         skipped_exact: 0,
         multi_assumption_suppressed: 0,
         status: Coverage::from_count(full),
@@ -1665,6 +1826,10 @@ fn gauge_report(index: &Index<'_>, g: &RelationGraph) -> GaugeReport {
         report.status = Coverage::NotChecked;
     }
     loop {
+        prune_leaves(n, &mut live);
+        if live.is_empty() {
+            break;
+        }
         match exact_cycle(n, &live, &g.facts) {
             Ok(None) => break,
             Ok(Some(_)) if report.conflicts.len() == MAX_CONFLICTS => {
@@ -1692,6 +1857,30 @@ fn gauge_report(index: &Index<'_>, g: &RelationGraph) -> GaugeReport {
         }
     }
     report
+}
+
+// Count original facts, not reciprocal arcs. Parallel facts and self-loops
+// survive. Retain the graph's canonical statement order for Bellman–Ford ties.
+fn prune_leaves(n: usize, live: &mut Vec<&GaugeEdge>) {
+    let mut adjacent = vec![Vec::new(); n];
+    for e in live.iter() {
+        adjacent[e.from].push(e.to);
+        adjacent[e.to].push(e.from);
+    }
+    let mut degree: Vec<_> = adjacent.iter().map(Vec::len).collect();
+    let mut leaves: Vec<_> = (0..n).filter(|&i| degree[i] == 1).collect();
+    while let Some(i) = leaves.pop() {
+        degree[i] = 0;
+        for &j in &adjacent[i] {
+            if degree[j] > 0 {
+                degree[j] -= 1;
+                if degree[j] == 1 {
+                    leaves.push(j);
+                }
+            }
+        }
+    }
+    live.retain(|e| degree[e.from] >= 2 && degree[e.to] >= 2);
 }
 
 /// Multiplicative Bellman–Ford. Keep the public log-edge utility for old clients,
@@ -2591,6 +2780,15 @@ pub fn ledger_witnesses(
     anchors: &[CensusAnchor],
     doc_of: &BTreeMap<SourceId, String>,
 ) -> LedgerWitnesses {
+    witnesses_cached(s, scope, anchors, doc_of, &grades(anchors))
+}
+fn witnesses_cached(
+    s: &State,
+    scope: Option<&InquiryId>,
+    anchors: &[CensusAnchor],
+    doc_of: &BTreeMap<SourceId, String>,
+    cache: &[Grades<'_>],
+) -> LedgerWitnesses {
     let mut by_doc = BTreeMap::<&str, Vec<usize>>::new();
     for (i, a) in anchors.iter().enumerate() {
         by_doc.entry(&a.doc_id).or_default().push(i);
@@ -2622,9 +2820,9 @@ pub fn ledger_witnesses(
             })
             .filter(|i| {
                 let a = &anchors[*i];
-                let written = fold(&a.raw);
+                let written = cache[*i].raw.as_str();
                 written == raw
-                    || ((raw.contains(&written) || written.contains(&raw))
+                    || ((raw.contains(written) || written.contains(&raw))
                         && a.value == m.lo
                         && a.unit == m.unit)
             })
@@ -2635,7 +2833,7 @@ pub fn ledger_witnesses(
             let near: Vec<usize> = found
                 .iter()
                 .copied()
-                .filter(|i| grade(&anchors[*i], cue) >= WitnessGrade::Local)
+                .filter(|i| cache[*i].grade(cue) >= WitnessGrade::Local)
                 .collect();
             if !near.is_empty() {
                 found = near;
@@ -2657,7 +2855,16 @@ pub fn ledger_witnesses(
             })
             .unwrap_or_else(|| "unattributed".into());
         let mut push = |field: &str, value: String, cue: String| {
-            if !canonical_value(field, &value).is_empty() {
+            // Fusion normalizes the retained value once. Here only the
+            // distinction between empty and nonempty is needed.
+            let present = if field == "period" {
+                !value.trim().is_empty()
+            } else if value.is_ascii() {
+                value.bytes().any(|b| b.is_ascii_alphanumeric())
+            } else {
+                !canonical_value(field, &value).is_empty()
+            };
+            if present {
                 out.witnesses.push(Witness {
                     anchor,
                     field: field.to_owned(),
@@ -2667,7 +2874,7 @@ pub fn ledger_witnesses(
                 });
             }
         };
-        let a = &anchors[anchor];
+        let a = &cache[anchor];
         let row_cue = m.cue.as_deref().unwrap_or_default();
         push("metric", m.metric.clone(), best_cue(a, &m.metric, row_cue));
         if let Some(b) = &m.basis {
@@ -2682,7 +2889,7 @@ pub fn ledger_witnesses(
             let cue = items
                 .iter()
                 .map(|i| best_cue(a, i, row_cue))
-                .min_by_key(|c| grade(a, c))
+                .min_by_key(|c| a.grade(c))
                 .unwrap_or_default();
             push("net_of", items.join("; "), cue);
         }
@@ -2701,13 +2908,16 @@ pub fn ledger_witnesses(
 /// Period of a record as text. A flow with one known end is described by that end.
 /// The best-placed way of writing the period of `m`: its key, a date of the clause that names it,
 /// its four-digit year, or the header the record was grounded in.
-fn period_cue(a: &CensusAnchor, info: &PeriodInfo, key: &str) -> String {
+fn period_cue(cache: &Grades<'_>, info: &PeriodInfo, key: &str) -> String {
+    let a = cache.anchor;
     let mut cues = vec![key.to_owned()];
     if let Some(p) = info.period {
         let year = format!("{:04}", p.year());
         let clause = a.clause_text();
-        let (own, other): (Vec<_>, Vec<_>) = period::date_tokens(clause)
-            .into_iter()
+        let (own, other): (Vec<_>, Vec<_>) = cache
+            .dates
+            .get_or_init(|| period::date_tokens(clause))
+            .iter()
             .partition(|t| t.period.cal() == p.cal());
         // "fiscal 2025" contains the characters 2025 but does not name the calendar year.
         let foreign = other
@@ -2716,7 +2926,7 @@ fn period_cue(a: &CensusAnchor, info: &PeriodInfo, key: &str) -> String {
         let own: Vec<String> = own
             .into_iter()
             .filter(|t| t.period == p || t.period.touches_year(p.year()))
-            .map(|t| clause[t.span].to_owned())
+            .map(|t| clause[t.span.clone()].to_owned())
             .collect();
         if foreign && own.is_empty() {
             let calendar = match p.cal() {
@@ -2743,7 +2953,7 @@ fn period_cue(a: &CensusAnchor, info: &PeriodInfo, key: &str) -> String {
         cues.push(year.to_owned());
     }
     let mut best = cues.swap_remove(0);
-    let mut best_grade = grade(a, &best);
+    let mut best_grade = cache.grade(&best);
     for cue in cues {
         if best_grade >= WitnessGrade::Local {
             break;
@@ -2751,7 +2961,7 @@ fn period_cue(a: &CensusAnchor, info: &PeriodInfo, key: &str) -> String {
         if cue == best {
             continue;
         }
-        let current = grade(a, &cue);
+        let current = cache.grade(&cue);
         if current > best_grade {
             best = cue;
             best_grade = current;
@@ -2760,14 +2970,20 @@ fn period_cue(a: &CensusAnchor, info: &PeriodInfo, key: &str) -> String {
     best
 }
 
-fn best_cue(a: &CensusAnchor, value: &str, row_cue: &str) -> String {
+fn best_cue(a: &Grades<'_>, value: &str, row_cue: &str) -> String {
     if row_cue.is_empty() || value == row_cue {
         return value.to_owned();
     }
-    let words =
-        |t: &str| -> BTreeSet<String> { normalized(t).split(' ').map(str::to_owned).collect() };
-    let related = !words(value).is_disjoint(&words(row_cue));
-    if related && grade(a, row_cue) > grade(a, value) {
+    let normalized_value = normalized(value);
+    let row = normalized(row_cue);
+    let related = if normalized_value.len() <= 64 {
+        row.split(' ')
+            .any(|w| normalized_value.split(' ').any(|term| term == w))
+    } else {
+        let words: BTreeSet<_> = normalized_value.split(' ').collect();
+        row.split(' ').any(|w| words.contains(w))
+    };
+    if related && a.grade(row_cue) > a.grade(value) {
         row_cue.to_owned()
     } else {
         value.to_owned()
@@ -2875,7 +3091,17 @@ impl<'a> Analysis<'a> {
         scope: Option<&InquiryId>,
         texts: &BTreeMap<SourceId, String>,
     ) -> Result<Self, String> {
+        Self::profiled(s, scope, texts, &mut |_| {})
+    }
+
+    fn profiled(
+        s: &'a State,
+        scope: Option<&InquiryId>,
+        texts: &BTreeMap<SourceId, String>,
+        phase: &mut impl FnMut(&'static str),
+    ) -> Result<Self, String> {
         let index = Index::with_texts(s, scope, texts);
+        phase("quotient");
         let (gauge, holes) = reports(s, scope, &index)?;
         let mut assumptions = crate::facet::AssumptionStats {
             rounding_dependent: gauge
@@ -2889,9 +3115,13 @@ impl<'a> Analysis<'a> {
         };
         let forks = crate::facet::candidates(s, &index, &mut assumptions);
         let contrasts = crate::contrast::scan(s, scope, &index);
+        phase("gauge");
         let balances = crate::balance::analyze(s, scope, &index, texts, &mut assumptions);
+        phase("balance");
+        let slot_pressure = crate::horizon::group_values(s, &index);
+        phase("horizon");
         Ok(Self {
-            slot_pressure: crate::horizon::group_values(s, &index),
+            slot_pressure,
             index,
             gauge,
             holes,
@@ -2935,6 +3165,16 @@ pub fn conserve(
     scope: Option<&InquiryId>,
     texts: &BTreeMap<SourceId, String>,
 ) -> Result<ConservationReport, String> {
+    conserve_profiled(s, scope, texts, |_| {})
+}
+
+/// The observer marks the end of each exclusive phase. The caller owns the clock and output.
+pub fn conserve_profiled(
+    s: &State,
+    scope: Option<&InquiryId>,
+    texts: &BTreeMap<SourceId, String>,
+    mut phase: impl FnMut(&'static str),
+) -> Result<ConservationReport, String> {
     let doc_of = census_sources(s, scope);
     let mut docs = BTreeMap::<&str, Option<&str>>::new();
     for (id, doc) in &doc_of {
@@ -2943,17 +3183,27 @@ pub fn conserve(
             *text = texts.get(id).map(String::as_str);
         }
     }
-    let mut anchors = Vec::new();
-    let mut without_text = 0;
-    for (&doc, &body) in &docs {
-        match body {
-            Some(text) => anchors.extend(census(doc, text)),
-            None => without_text += 1,
-        }
-    }
-    let bound = ledger_witnesses(s, scope, &anchors, &doc_of);
-    let fused = grade_and_fuse(&anchors, &bound.witnesses)?;
-    let residue = residue(&anchors, &fused);
+    let present: Vec<_> = docs
+        .iter()
+        .filter_map(|(&doc, &text)| Some((doc, text?)))
+        .collect();
+    let without_text = docs.len() - present.len();
+    let (left, right) = present.split_at(present.len() / 2);
+    let scan = |docs: &[(&str, &str)]| {
+        docs.iter()
+            .flat_map(|&(id, body)| census(id, body))
+            .collect::<Vec<_>>()
+    };
+    let (mut anchors, tail) = together(present.len() >= 16, || scan(left), || scan(right));
+    anchors.extend(tail);
+    let cache = grades(&anchors);
+    let bound = witnesses_cached(s, scope, &anchors, &doc_of, &cache);
+    let fused = fuse_cached(&cache, &bound.witnesses)?;
+    let (residue, decoys) = together(
+        anchors.len() >= 512,
+        || residue(&anchors, &fused),
+        || decoys_cached(&anchors, &bound.witnesses, &cache),
+    );
     let typed: BTreeSet<usize> = fused.cells.iter().map(|c| c.anchor).collect();
     let cells = |want: Attribution| {
         fused
@@ -2991,7 +3241,7 @@ pub fn conserve(
             .take(LIST_CAP)
             .map(|(_, a)| AnchorView::of(a))
             .collect(),
-        decoys: decoy_calibrate(&anchors, &bound.witnesses),
+        decoys,
         rules_learned: residue.rules_learned,
         not_observable_fields: residue.not_observable_fields,
         fields: residue.fields,
@@ -3006,7 +3256,8 @@ pub fn conserve(
             })
             .collect(),
     };
-    let analysis = Analysis::new(s, scope, texts)?;
+    phase("census_grade");
+    let analysis = Analysis::profiled(s, scope, texts, &mut phase)?;
     let near = crate::near::from_analysis(s, scope, &analysis, &[]);
     let Analysis {
         slot_pressure,
@@ -3050,4 +3301,291 @@ pub fn conserve(
     report.text.balance.check("text account")?;
     report.holes.balance.check("relation account")?;
     Ok(report)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum BoundStatus {
+    Satisfied,
+    Violated,
+    Unresolved,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BoundCheck {
+    pub limit: MeasurementId,
+    pub actual: Option<MeasurementId>,
+    pub span: Option<Span>,
+    pub operator: Comparison,
+    pub status: BoundStatus,
+    pub robust: bool,
+    /// For strict bounds the final row describes the closed relaxation.
+    /// The strict endpoint is checked separately with rational comparison.
+    pub rows: Vec<crate::certify::Row>,
+}
+
+fn bound_status(
+    actual: BoxQ,
+    limit: BoxQ,
+    op: crate::role::Comparison,
+) -> crate::rat::Checked<BoundStatus> {
+    use crate::role::Comparison::*;
+    let (left, right) = match op {
+        Ge | Gt => (actual, limit),
+        Le | Lt => (limit, actual),
+        Eq => return Err(Stop::Invalid),
+    };
+    let strict = matches!(op, Gt | Lt);
+    let min = left.lo.cmp_checked(right.hi)?;
+    let max = left.hi.cmp_checked(right.lo)?;
+    Ok(if min.is_gt() || (!strict && min.is_eq()) {
+        BoundStatus::Satisfied
+    } else if max.is_lt() || (strict && max.is_eq()) {
+        BoundStatus::Violated
+    } else {
+        BoundStatus::Unresolved
+    })
+}
+
+fn bound_rows(
+    actual: BoxQ,
+    limit: BoxQ,
+    op: crate::role::Comparison,
+) -> crate::rat::Checked<Vec<crate::certify::Row>> {
+    use crate::{certify::Row, role::Comparison::*};
+    let mut rows = Row::bounds(0, actual, 0)?.to_vec();
+    rows.extend(Row::bounds(1, limit, 1)?);
+    let (positive, negative) = match op {
+        Ge | Gt => (1, 0),
+        Le | Lt => (0, 1),
+        Eq => return Err(Stop::Invalid),
+    };
+    rows.push(Row::new(
+        vec![(positive, Rat::ONE), (negative, Rat::NEG_ONE)],
+        Rat::ZERO,
+        1,
+    ));
+    Ok(rows)
+}
+
+fn bound_checks(index: &Index<'_>) -> Vec<BoundCheck> {
+    let mut checks = Vec::new();
+    for (slot, limits) in &index.limits {
+        for limit in limits {
+            let binding = &index.placed[&limit.m.id].binding;
+            let base = BoundCheck {
+                limit: limit.m.id.clone(),
+                actual: None,
+                span: binding.span,
+                operator: binding.op,
+                status: BoundStatus::Unresolved,
+                robust: false,
+                rows: Vec::new(),
+            };
+            let before = checks.len();
+            for r in index.slots.get(slot).into_iter().flatten() {
+                if slot.period.is_empty() && r.m.statement != limit.m.statement {
+                    continue;
+                }
+                let mut check = base.clone();
+                check.actual = Some(r.m.id.clone());
+                if let (Some(x), Some(y)) = (r.exact, limit.exact)
+                    && let Ok(rows) = bound_rows(x, y, binding.op)
+                    && let Ok(status) = bound_status(x, y, binding.op)
+                {
+                    check.rows = rows;
+                    check.status = status;
+                    check.robust = matches!((r.coarse,limit.coarse),(Some(a),Some(b)) if bound_status(a,b,binding.op)==Ok(status));
+                }
+                checks.push(check);
+            }
+            if checks.len() == before {
+                checks.push(base);
+            }
+        }
+    }
+    checks
+}
+
+#[cfg(test)]
+mod wave_a_tests {
+    use super::*;
+
+    #[test]
+    fn residue_counts_each_token_once_and_breaks_ties_by_spelling() {
+        let anchors: Vec<_> = (0..20)
+            .flat_map(|i| {
+                let text = if i < 4 {
+                    "Zulu alpha alpha 1 kg."
+                } else {
+                    "Other 1 kg."
+                };
+                census(&format!("doc{i}"), text)
+            })
+            .collect();
+        let witnesses: Vec<_> = (0..3)
+            .map(|anchor| Witness {
+                anchor,
+                field: "metric".into(),
+                value: "mass".into(),
+                cue: "Zulu".into(),
+                lineage: "a".into(),
+            })
+            .collect();
+        let fused = grade_and_fuse(&anchors, &witnesses).unwrap();
+        let residual = residue(&anchors, &fused);
+        assert_eq!(residual.omissions.len(), 1);
+        let item = &residual.omissions[0];
+        assert_eq!((item.anchor, item.token.as_str()), (3, "alpha"));
+        assert_eq!((item.seen, item.filled, item.docs), (4, 3, 3));
+    }
+
+    #[test]
+    fn cached_rounding_models_check_bounds_and_keep_each_precision() {
+        let mut m = Measurement {
+            id: MeasurementId("m".into()),
+            statement: StatementId("s".into()),
+            entity: EntityId("e".into()),
+            metric: "mass".into(),
+            kind: QuantityKind::Stock { at: None },
+            raw: "120 kg".into(),
+            lo: 120.,
+            hi: 120.,
+            unit: "kg".into(),
+            basis: None,
+            net_of: BTreeSet::new(),
+            surrogate_of: None,
+            per_denominator: None,
+            cue: None,
+            lineage: None,
+            period_grounded: true,
+            period_note: None,
+        };
+        let (_, exact, coarse) = BoxQ::rounding_models(&m, "kg");
+        assert_eq!(exact, BoxQ::measurement(&m, "kg", false).ok());
+        assert_eq!(coarse, BoxQ::measurement(&m, "kg", true).ok());
+        assert_ne!(exact.unwrap(), coarse.unwrap());
+        let (_, exact, coarse) = BoxQ::rounding_models(&m, "g");
+        assert_eq!((exact, coarse), (None, None));
+        m.lo = 119.;
+        let (_, exact, coarse) = BoxQ::rounding_models(&m, "kg");
+        assert_eq!((exact, coarse), (None, None));
+    }
+
+    #[test]
+    fn amount_lookup_keeps_lanes_and_cohorts_separate() {
+        let stated = Slot {
+            record: None,
+            entity: EntityId("issuer".into()),
+            metric: "mass".into(),
+            period: "2025".into(),
+            basis: String::new(),
+            net_of: BTreeSet::new(),
+            kind: "stock",
+            per: String::new(),
+            arm: "first".into(),
+            cohort: "sample".into(),
+            dim: units::parse_unit("kg").unwrap().dim,
+        };
+        let mut amounts = Amounts::default();
+        amounts
+            .stated
+            .insert(amount_key(&stated, String::from("a")), vec![1]);
+        let mut endpoint = Slot {
+            kind: "",
+            dim: Dim::default(),
+            basis: "reported".into(),
+            ..stated.clone()
+        };
+        assert!(matches!(
+            amounts.bind(&[], &endpoint, "a", false, false),
+            Bound::Nothing
+        ));
+        assert!(matches!(
+            amounts.bind(&[], &endpoint, "a", false, true),
+            Bound::To(1)
+        ));
+        assert!(matches!(
+            amounts.bind(&[], &endpoint, "b", false, true),
+            Bound::Nothing
+        ));
+        amounts
+            .implied
+            .entry(endpoint.clone())
+            .or_default()
+            .insert("b".into(), 2);
+        assert!(matches!(
+            amounts.bind(&[], &endpoint, "b", false, true),
+            Bound::To(2)
+        ));
+        endpoint.cohort.clear();
+        assert!(matches!(
+            amounts.bind(&[], &endpoint, "a", false, true),
+            Bound::Nothing
+        ));
+        assert!(matches!(
+            amounts.bind(&[], &endpoint, "b", false, true),
+            Bound::Nothing
+        ));
+    }
+
+    #[test]
+    fn two_core_keeps_parallel_evidence_and_loops_in_statement_order() {
+        let edges: Vec<_> = [
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 2),
+            (3, 4),
+            (4, 5),
+            (6, 6),
+            (7, 8),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(statement, (from, to))| GaugeEdge {
+            from,
+            to,
+            lo: 0.0,
+            hi: 0.0,
+            statement,
+        })
+        .collect();
+        let mut live: Vec<_> = edges.iter().collect();
+        prune_leaves(9, &mut live);
+        assert_eq!(live, [&edges[2], &edges[3], &edges[6]]);
+        live.remove(0);
+        prune_leaves(9, &mut live);
+        assert_eq!(live, [&edges[6]]);
+    }
+
+    #[test]
+    fn repeated_folded_cues_keep_dissent_and_decoy_grades_separate() {
+        let anchors = census("one", "Alpha measured 25 kg. Beta measured 12 kg.");
+        assert_eq!(anchors.len(), 2);
+        let cache = grades(&anchors);
+        let witnesses: Vec<_> = [
+            ("a", "ALPHA", "mass"),
+            ("b", " alpha ", "mass"),
+            ("c", "Alpha", "weight"),
+        ]
+        .into_iter()
+        .map(|(lineage, cue, value)| Witness {
+            anchor: 0,
+            field: "metric".into(),
+            value: value.into(),
+            cue: cue.into(),
+            lineage: lineage.into(),
+        })
+        .collect();
+        let fused = fuse_cached(&cache, &witnesses).unwrap();
+        assert_eq!(fused.contested, 1);
+        assert_eq!(fused.cells[0].witnesses.len(), 3);
+        assert_eq!(cache[0].results.borrow().len(), 1);
+        assert!(!cache[1].local("alpha"));
+        assert_eq!(cache[1].grade("Alpha"), WitnessGrade::Remote);
+        assert_eq!(fused, grade_and_fuse(&anchors, &witnesses).unwrap());
+        let decoys = decoys_cached(&anchors, &witnesses, &cache);
+        assert_eq!(decoys, decoy_calibrate(&anchors, &witnesses));
+        assert_eq!((decoys[0].accepted, decoys[0].passed_doc), (3, 0));
+    }
 }

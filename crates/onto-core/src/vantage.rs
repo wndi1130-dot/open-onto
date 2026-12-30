@@ -1,10 +1,11 @@
 //! A read-only summary of exact repairs. The page can omit detail, but its
 //! structured audit trail always retains every component and decision class.
 use crate::{
-    conservation::Analysis,
+    conservation::{self, Analysis},
     frontier::MAX_TOKENS,
     gates::{self, Gate, GatesReport, RadarCounters},
     model::*,
+    predict, program,
     quotient::name_key,
     rat::{BoxQ, Rat, unit_scale},
     text, units,
@@ -55,14 +56,35 @@ pub struct Section {
     pub lines: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftFindingKind {
+    ValueConflict,
+    PeriodShift,
+    BasisUpgrade,
+    ProvenanceLaundering,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DraftFinding {
+    pub kind: DraftFindingKind,
+    pub slot: String,
+    pub detail: String,
+    pub evidence: Vec<StatementId>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VantageReport {
     pub near: crate::near::NearSummary,
     pub expect: crate::expect::ExpectSummary,
     pub worlds: Vec<Worlds>,
     pub gates: Vec<Gate>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub condition_origins: gates::ConditionOrigins,
     pub radar: RadarCounters,
     pub who_says_it: Vec<Attribution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub draft_audit: Vec<DraftFinding>,
     pub sections: Vec<Section>,
     pub tokens_used: usize,
     pub omitted_as_covered: usize,
@@ -253,11 +275,11 @@ impl Page {
             self.covered += 1;
             return;
         }
-        if section == NEXT
+        if matches!(section, NEXT | RADAR)
             && self
                 .items
                 .iter()
-                .any(|i| i.section == NEXT && i.line == line)
+                .any(|i| i.section == section && i.line == line)
         {
             return;
         }
@@ -307,7 +329,9 @@ impl Page {
         }
         report.omitted_for_budget = omitted;
         selected.sort_unstable_by_key(|&(i, _)| (self.items[i].section, i));
+        let mut actionable = Vec::with_capacity(selected.len());
         for (i, _) in selected {
+            actionable.push(self.items[i].priority <= 2);
             let item = &self.items[i];
             let heading = HEADINGS[item.section];
             if report.sections.last().is_none_or(|s| s.heading != heading) {
@@ -320,8 +344,7 @@ impl Page {
                 section.lines.push(item.line.clone());
             }
         }
-        report.silent =
-            report.sections.is_empty() && (omitted == 0 || estimated_tokens(&note(omitted)) > cap);
+        report.silent = !actionable.contains(&true);
         report.tokens_used = estimated_tokens(&render(report));
         // L5: Enforce the token ceiling in release builds as well as debug builds.
         while report.tokens_used > cap && !report.sections.is_empty() {
@@ -333,10 +356,13 @@ impl Page {
                     report.sections.pop();
                 }
             }
-            report.silent = report.sections.is_empty()
-                && (report.omitted_for_budget == 0
-                    || estimated_tokens(&note(report.omitted_for_budget)) > cap);
+            actionable.pop();
+            report.silent = !actionable.contains(&true);
             report.tokens_used = estimated_tokens(&render(report));
+        }
+        if report.silent {
+            report.sections.clear();
+            report.tokens_used = 0;
         }
         debug_assert!(report.tokens_used <= cap);
     }
@@ -455,7 +481,7 @@ fn decisions(page: &mut Page, n: usize, w: &Worlds, check: Option<usize>) {
         let (priority, line) = if let Some(reason) = &repair.excluded_by {
             (1, format!("{tag} Excluded — {change}. {reason}."))
         } else {
-            (3, format!("{tag} Drop {change}."))
+            (2, format!("{tag} Drop {change}."))
         };
         page.add(DECISION, priority, line, covered);
     }
@@ -616,40 +642,39 @@ fn provenance(
     out
 }
 
-fn gate_lines(s: &State, scope: Option<&InquiryId>, page: &mut Page, gates: &[Gate]) {
+fn gate_lines(s: &State, scope: Option<&InquiryId>, page: &mut Page, report: &gates::GatesReport) {
     let targets = gates::condition_targets(s, scope);
-    for gate in gates {
+    for gate in &report.gates {
         match gate {
-            Gate::Open { condition, quote }
-            | Gate::Addressed {
-                condition, quote, ..
-            } => {
-                let cited = page.draft.cites(condition)
+            Gate::Addressed { .. } => continue,
+            Gate::Open { condition, quote } => {
+                let originals = report.condition_origins.get(condition);
+                let members = || {
+                    std::iter::once(condition).chain(
+                        originals
+                            .into_iter()
+                            .flat_map(|m| m.keys())
+                            .filter(|id| *id != condition),
+                    )
+                };
+                let entities = members()
+                    .filter_map(|id| targets.get(id))
+                    .flatten()
+                    .copied()
+                    .collect::<BTreeSet<_>>();
+                let cited = members().any(|id| page.draft.cites(id))
                     || page.draft.mentions(quote)
-                    || targets.get(condition).is_some_and(|entities| {
-                        entities
+                    || !entities.is_empty()
+                        && entities
                             .iter()
-                            .all(|id| page.draft.mentions(s.display_entity_name(id)))
-                    });
+                            .all(|id| page.draft.mentions(s.display_entity_name(id)));
                 let source = format!("“{}” [{condition}]", excerpt(quote, 180));
-                if let Gate::Addressed { by, .. } = gate {
-                    for (id, reply) in by {
-                        let covered = cited && (page.draft.cites(id) || page.draft.mentions(reply));
-                        page.add(
-                            GATES,
-                            2,
-                            format!("Addressed — {source} / “{}” [{id}]", excerpt(reply, 180)),
-                            covered,
-                        );
-                    }
+                let missing = if entities.len() > 1 {
+                    "At least one condition here has no other mention in scope."
                 } else {
-                    let missing = if targets.get(condition).is_some_and(|t| t.len() > 1) {
-                        "At least one condition here has no other mention in scope."
-                    } else {
-                        "No other statement in scope mentions the condition."
-                    };
-                    page.add(GATES, 1, format!("Open — {source}. {missing}"), cited);
-                }
+                    "No other statement in scope mentions the condition."
+                };
+                page.add(GATES, 1, format!("Open — {source}. {missing}"), cited);
             }
             Gate::OutOfScope {
                 law,
@@ -673,7 +698,7 @@ fn gate_lines(s: &State, scope: Option<&InquiryId>, page: &mut Page, gates: &[Ga
 }
 
 fn radar_lines(s: &State, page: &mut Page, r: &RadarCounters) {
-    let mut line = |item: String| page.add(RADAR, 5, item, false);
+    let mut line = |prio: u8, item: String| page.add(RADAR, prio, item, false);
     let c = &r.sentence_census;
     if c.uncovered > 0 {
         let sample = c
@@ -681,10 +706,13 @@ fn radar_lines(s: &State, page: &mut Page, r: &RadarCounters) {
             .first()
             .map(|(id, q)| format!(" [{id}] “{}”", excerpt(q, 80)))
             .unwrap_or_default();
-        line(format!(
-            "Sentences without a record — {} of {}.{sample}",
-            c.uncovered, c.total
-        ));
+        line(
+            6,
+            format!(
+                "Sentences without a record — {} of {}.{sample}",
+                c.uncovered, c.total
+            ),
+        );
     }
     for (n, issue) in [
         (r.unknown_width, "Proofs stopped by a width or check limit"),
@@ -693,41 +721,1094 @@ fn radar_lines(s: &State, page: &mut Page, r: &RadarCounters) {
         (r.slots_lost_to_agreement, "Slots lost to agreement"),
     ] {
         if n > 0 {
-            line(format!("{issue} — {n}."));
+            line(5, format!("{issue} — {n}."));
         }
     }
     for missing in &r.stopped_reporting {
-        line(format!(
-            "{} stopped reporting {} after {}. Other reports continue in {}.",
-            s.display_entity_name(&missing.entity),
-            missing.metric,
-            missing.last_reported,
-            missing.latest_period
-        ));
+        line(
+            5,
+            format!(
+                "{} stopped reporting {} after {}. Other reports continue in {}.",
+                s.display_entity_name(&missing.entity),
+                missing.metric,
+                missing.last_reported,
+                missing.latest_period
+            ),
+        );
     }
     for change in &r.regime_breaks {
-        line(format!(
-            "Possible regime break in {} {} [{}] from {} ({:?}).",
-            s.display_entity_name(&change.entity),
-            change.metric,
-            change.unit,
-            change.period,
-            change.kind
-        ));
+        line(
+            5,
+            format!(
+                "Possible regime break in {} {} [{}] from {} ({:?}).",
+                s.display_entity_name(&change.entity),
+                change.metric,
+                change.unit,
+                change.period,
+                change.kind
+            ),
+        );
     }
     if r.flood > 1 {
-        line(format!(
-            "Copy flood — {} documents share one origin on a disputed value.",
-            r.flood
-        ));
+        line(
+            5,
+            format!(
+                "Copy flood — {} documents share one origin on a disputed value.",
+                r.flood
+            ),
+        );
     }
     let stats = &r.singleton_metrics;
     if stats.singletons > 0 {
-        line(format!(
-            "Metrics reported only once — {} of {}.",
-            stats.singletons, stats.total_metrics
-        ));
+        line(
+            6,
+            format!(
+                "Metrics reported only once — {} of {}.",
+                stats.singletons, stats.total_metrics
+            ),
+        );
     }
+}
+
+fn ratio_class(unit: &str) -> bool {
+    let u = unit.trim().to_ascii_lowercase();
+    matches!(
+        u.as_str(),
+        "%" | "percent" | "pct" | "pp" | "bp" | "bps" | "‰" | "permille" | "ppm" | "ppb"
+    )
+}
+
+fn same_year_cy_fy(a: &str, b: &str) -> bool {
+    fn parse(p: &str) -> Option<(bool, &str)> {
+        let up = p.trim();
+        let rest = up
+            .strip_prefix("FY")
+            .or_else(|| up.strip_prefix("fy"))
+            .map(|r| (true, r.trim()))
+            .or_else(|| {
+                up.strip_prefix("CY")
+                    .or_else(|| up.strip_prefix("cy"))
+                    .map(|r| (false, r.trim()))
+            })?;
+        (rest.1.len() == 4 && rest.1.bytes().all(|c| c.is_ascii_digit())).then_some(rest)
+    }
+    matches!((parse(a), parse(b)), (Some((fa, ya)), Some((fb, yb))) if fa != fb && ya == yb)
+}
+
+fn is_dimensionless(dim: &units::Dim) -> bool {
+    dim.si == [0; 7] && dim.custom.is_empty()
+}
+
+fn slot_qualifier(slot: &crate::quantity::Slot) -> String {
+    let mut parts = Vec::new();
+    if !slot.period.is_empty() {
+        parts.push(slot.period.clone());
+    }
+    if !slot.basis.is_empty() {
+        parts.push(slot.basis.clone());
+    }
+    if !slot.per.is_empty() {
+        parts.push(format!("per {}", slot.per));
+    }
+    if !slot.arm.is_empty() {
+        parts.push(format!("arm {}", slot.arm));
+    }
+    if !slot.cohort.is_empty() {
+        parts.push(format!("cohort {}", slot.cohort));
+    }
+    if parts.is_empty() {
+        "unqualified".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// Surface uncovered cross-basis / cross-denominator / CY-vs-FY value splits from
+/// grounded ledger slots. Domain-agnostic: compares only disjoint intervals sharing
+/// `(entity, metric, dim, unit-class)` across differing `basis`/`per`/`arm`/`cohort`
+/// or same-year CY/FY windows.
+fn basis_and_scope_splits(s: &State, a: &Analysis<'_>, page: &mut Page) {
+    struct SlotRep<'a> {
+        entity_name: String,
+        slot: &'a crate::quantity::Slot,
+        interval: units::Interval,
+        exact: Option<BoxQ>,
+        raw: &'a str,
+        raw_norm: String,
+        statement: &'a StatementId,
+    }
+
+    let mut groups: BTreeMap<(EntityId, String, units::Dim, bool, String), Vec<SlotRep<'_>>> =
+        BTreeMap::new();
+    for (slot, readings) in &a.index.slots {
+        if slot.record.is_some() {
+            continue;
+        }
+        let entity_name = s.display_entity_name(&slot.entity).to_owned();
+        let met_key = name_key(&slot.metric);
+        if name_key(&entity_name).len() < 2 || met_key.len() < 3 {
+            continue;
+        }
+        let Some(r) = readings.first() else {
+            continue;
+        };
+        let eff_unit = a.index.quotient.effective_unit(r.m);
+        let dimless = is_dimensionless(&slot.dim);
+        let is_ratio = dimless && ratio_class(eff_unit);
+        let count_bucket = if dimless && !is_ratio {
+            name_key(eff_unit)
+        } else {
+            String::new()
+        };
+        let raw_norm = text::normalize(r.m.raw.trim());
+        if raw_norm.is_empty() {
+            continue;
+        }
+        groups
+            .entry((
+                slot.entity.clone(),
+                met_key,
+                slot.dim.clone(),
+                is_ratio,
+                count_bucket,
+            ))
+            .or_default()
+            .push(SlotRep {
+                entity_name,
+                slot,
+                interval: r.value,
+                exact: r.exact,
+                raw: r.m.raw.as_str(),
+                raw_norm,
+                statement: &r.m.statement,
+            });
+    }
+
+    struct SplitCandidate {
+        partial_hit: bool,
+        spread_bp: u64,
+        key: String,
+        line: String,
+        covered: bool,
+    }
+
+    let mut picks: Vec<SplitCandidate> = Vec::new();
+    for reps in groups.values() {
+        if reps.len() < 2 {
+            continue;
+        }
+        let mut best: Option<SplitCandidate> = None;
+        for i in 0..reps.len() {
+            for j in (i + 1)..reps.len() {
+                let (x, y) = (&reps[i], &reps[j]);
+                let disjoint = match (x.exact, y.exact) {
+                    (Some(a), Some(b)) => matches!(a.meet(b), Ok(None)),
+                    _ => !intervals_overlap(x.interval, y.interval),
+                };
+                if !disjoint {
+                    continue;
+                }
+                let diff_scope = x.slot.basis != y.slot.basis
+                    || x.slot.per != y.slot.per
+                    || x.slot.arm != y.slot.arm
+                    || x.slot.cohort != y.slot.cohort;
+                let same_period = x.slot.period == y.slot.period;
+                let cy_fy = same_year_cy_fy(&x.slot.period, &y.slot.period);
+                let compat_period =
+                    same_period || cy_fy || x.slot.period.is_empty() || y.slot.period.is_empty();
+                let both_named_basis = compat_period
+                    && !x.slot.basis.is_empty()
+                    && !y.slot.basis.is_empty()
+                    && x.slot.basis != y.slot.basis;
+                if !((same_period && diff_scope) || cy_fy || both_named_basis) {
+                    continue;
+                }
+                let has_x = page.draft.value(&x.raw_norm) || page.draft.cites(x.statement);
+                let has_y = page.draft.value(&y.raw_norm) || page.draft.cites(y.statement);
+                let covered = has_x && has_y;
+                let partial_hit = has_x != has_y;
+                let mx = (x.interval.lo + x.interval.hi) * 0.5;
+                let my = (y.interval.lo + y.interval.hi) * 0.5;
+                let denom = mx.abs().max(my.abs());
+                let spread_bp = if denom > 0.0 {
+                    (((mx - my).abs() / denom) * 10_000.0).min(1e12) as u64
+                } else {
+                    0
+                };
+                let line = format!(
+                    "Basis/scope split — {} {}: {} ({}) [{}] vs {} ({}) [{}].",
+                    x.entity_name,
+                    x.slot.metric,
+                    x.raw.trim(),
+                    slot_qualifier(x.slot),
+                    x.statement,
+                    y.raw.trim(),
+                    slot_qualifier(y.slot),
+                    y.statement,
+                );
+                let cand = SplitCandidate {
+                    partial_hit,
+                    spread_bp,
+                    key: format!(
+                        "{} {}|{}|{}",
+                        x.entity_name, x.slot.metric, x.statement, y.statement
+                    ),
+                    line,
+                    covered,
+                };
+                // Choose each group's representative pair independently of the draft so
+                // h7 monotonicity holds even when a group has 3+ distinct slots.
+                let better = best
+                    .as_ref()
+                    .is_none_or(|b| (cand.spread_bp, &b.key) > (b.spread_bp, &cand.key));
+                if better {
+                    best = Some(cand);
+                }
+            }
+        }
+        if let Some(cand) = best {
+            picks.push(cand);
+        }
+    }
+
+    picks.sort_by(|a, b| {
+        a.covered
+            .cmp(&b.covered)
+            .then_with(|| b.partial_hit.cmp(&a.partial_hit))
+            .then_with(|| b.spread_bp.cmp(&a.spread_bp))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    for cand in picks.into_iter().take(6) {
+        let prio = if cand.partial_hit { 1 } else { 2 };
+        page.add(DECISION, prio, cand.line, cand.covered);
+    }
+}
+
+/// Surface uncovered single-origin copy floods from `a.slot_pressure` even when
+/// no balance-law world contradiction exists.
+fn copy_flood_lines(s: &State, a: &Analysis<'_>, who_says_it: &[Attribution], page: &mut Page) {
+    let existing: BTreeSet<&str> = who_says_it
+        .iter()
+        .map(|r| r.slot.rsplit_once(" [").map_or(r.slot.as_str(), |(n, _)| n))
+        .collect();
+    let acknowledges_single = has_any_phrase(
+        &page.draft.words,
+        &[
+            "single origin",
+            "one origin",
+            "1 origin",
+            "same origin",
+            "shared origin",
+            "copy flood",
+            "not independent",
+        ],
+    );
+    let mut emitted = 0usize;
+    for sp in &a.slot_pressure {
+        if emitted >= 4 || existing.contains(sp.slot.as_str()) {
+            continue;
+        }
+        for group in &sp.values {
+            let (docs, origins) = gates::origin_roots(group);
+            if docs >= 2 && origins == 1 {
+                let raw_val = group
+                    .measurements
+                    .first()
+                    .and_then(|mid| s.measurements.get(mid))
+                    .map(|m| m.raw.trim().to_owned())
+                    .unwrap_or_else(|| amount(group.value));
+                let cite = group
+                    .statements
+                    .first()
+                    .map(|id| format!(" [{id}]"))
+                    .unwrap_or_default();
+                let line = format!(
+                    "Copy flood — {} = {} appears in {} documents from only 1 origin{cite}.",
+                    sp.slot, raw_val, docs
+                );
+                page.add(WHO, 1, line, acknowledges_single);
+                emitted += 1;
+                break;
+            }
+        }
+    }
+}
+
+/// Surface uncovered Cost-0 gauge conflicts not already covered by `worlds`.
+fn gauge_conflict_lines(a: &Analysis<'_>, worlds: &[Worlds], page: &mut Page) {
+    let mut world_stmts: BTreeSet<&StatementId> = BTreeSet::new();
+    for w in worlds {
+        for suspect in &w.suspects {
+            if let Suspect::Value { statements, .. } = suspect {
+                world_stmts.extend(statements.iter());
+            }
+        }
+    }
+    let mut emitted = 0usize;
+    for c in a.gauge.conflicts.iter().filter(|c| c.assumption_cost == 0) {
+        if emitted >= 4 {
+            break;
+        }
+        if !c.statements.is_empty() && c.statements.iter().all(|id| world_stmts.contains(id)) {
+            continue;
+        }
+        let stated = amount(c.stated_exact);
+        let implied = amount(c.implied_exact);
+        let covered = page.draft.value(&stated) && page.draft.value(&implied);
+        let label = c
+            .quantities
+            .first()
+            .map_or("Gauge conflict", String::as_str);
+        let cite = c
+            .statements
+            .first()
+            .map(|id| format!(" [{id}]"))
+            .unwrap_or_default();
+        let line = format!(
+            "Gauge conflict — {label}: stated {stated} vs implied {implied} ({}){cite}.",
+            excerpt(&c.arithmetic, 100)
+        );
+        page.add(DECISION, 0, line, covered);
+        emitted += 1;
+    }
+}
+
+fn intervals_overlap(a: units::Interval, b: units::Interval) -> bool {
+    let scale = a.lo.abs().max(a.hi.abs()).max(b.lo.abs()).max(b.hi.abs());
+    let eps = 1e-12 * scale;
+    a.lo <= b.hi + eps && b.lo <= a.hi + eps
+}
+
+fn canonical_anchor_interval(
+    anchor: &conservation::CensusAnchor,
+) -> Option<(units::Dim, units::Interval)> {
+    let u = units::parse_unit(&anchor.unit).ok()?;
+    if !u.scale.is_finite() || u.scale <= 0.0 {
+        return None;
+    }
+    let lit = units::literal_interval(&anchor.raw, anchor.value)
+        .or_else(|_| units::Interval::new(anchor.value, anchor.value))
+        .ok()?;
+    let lo = lit.lo * u.scale;
+    let hi = lit.hi * u.scale;
+    let iv = units::Interval::new(lo.min(hi), lo.max(hi)).ok()?;
+    Some((u.dim, iv))
+}
+
+fn canonical_boxq_interval(slot: &str, bounds: BoxQ) -> Option<(units::Dim, units::Interval)> {
+    let (_, unit) = slot.rsplit_once(" [")?;
+    let unit = unit.strip_suffix(']')?;
+    let u = units::parse_unit(unit).ok()?;
+    if !u.scale.is_finite() || u.scale <= 0.0 {
+        return None;
+    }
+    let lo = (bounds.lo.n as f64 / bounds.lo.d as f64) * u.scale;
+    let hi = (bounds.hi.n as f64 / bounds.hi.d as f64) * u.scale;
+    let iv = units::Interval::new(lo.min(hi), lo.max(hi)).ok()?;
+    Some((u.dim, iv))
+}
+
+fn has_phrase(haystack_padded: &str, needle: &str) -> bool {
+    let key = name_key(needle);
+    !key.is_empty() && haystack_padded.contains(&format!(" {key} "))
+}
+
+fn has_any_phrase(haystack_padded: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| has_phrase(haystack_padded, n))
+}
+
+fn clause_has_non_assertive_context(clause: &str, sent_padded: &str, local_prefix: &str) -> bool {
+    let lp_lower = local_prefix.to_ascii_lowercase();
+    let lp_padded = format!(" {} ", name_key(local_prefix));
+    let cl_lower = clause.to_ascii_lowercase();
+    // Skip hypothetical/counterfactual sentences.
+    if has_any_phrase(
+        sent_padded,
+        &[
+            "what if",
+            "suppose",
+            "assuming",
+            "hypothetical",
+            "counterfactual",
+            "would be",
+            "would drop",
+            "would fall",
+            "would rise",
+            "would reach",
+            "would exceed",
+            "would breach",
+        ],
+    ) {
+        return true;
+    }
+    // Skip thresholds/inequalities/deltas immediately preceding the anchor.
+    if lp_lower.contains(">=")
+        || lp_lower.contains("<=")
+        || lp_lower.contains('>')
+        || lp_lower.contains('<')
+        || lp_lower.contains('±')
+        || lp_lower.ends_with('+')
+        || lp_lower.ends_with('-')
+        || lp_lower.ends_with('−')
+        || cl_lower.contains(">=")
+        || cl_lower.contains("<=")
+    {
+        return true;
+    }
+    has_any_phrase(
+        &lp_padded,
+        &[
+            "by",
+            "gap",
+            "difference",
+            "diff",
+            "delta",
+            "shortfall",
+            "surplus",
+            "variance",
+            "spread",
+            "increase",
+            "increased",
+            "decrease",
+            "decreased",
+            "higher",
+            "lower",
+            "more than",
+            "less than",
+            "up",
+            "down",
+            "gain",
+            "loss",
+            "swing",
+            "shift",
+            "change",
+            "additional",
+            "extra",
+            "discrepancy",
+            "overstate",
+            "understate",
+            "at least",
+            "at most",
+            "threshold",
+            "floor",
+            "ceiling",
+            "cap",
+            "limit",
+            "minimum",
+            "maximum",
+            "min",
+            "max",
+            "exceed",
+            "exceeds",
+            "below",
+            "above",
+            "under",
+            "over",
+            "target",
+            "breach",
+            "trigger",
+            "required",
+            "requirement",
+            "covenant",
+            "buffer",
+            "between",
+            "versus",
+            "vs",
+            "compared to",
+            "rather than",
+            "instead of",
+        ],
+    )
+}
+
+fn is_tentative_basis(basis: &str) -> bool {
+    let b = format!(" {} ", name_key(basis));
+    has_any_phrase(
+        &b,
+        &[
+            "forecast",
+            "estimate",
+            "estimated",
+            "projected",
+            "projection",
+            "preliminary",
+            "unaudited",
+            "unverified",
+            "target",
+            "guidance",
+            "budgeted",
+            "provisional",
+            "indicative",
+            "planned",
+        ],
+    )
+}
+
+fn is_confirmed_basis(basis: &str) -> bool {
+    let b = format!(" {} ", name_key(basis));
+    has_any_phrase(
+        &b,
+        &[
+            "audited",
+            "confirmed",
+            "actual",
+            "verified",
+            "finalized",
+            "certified",
+            "settled",
+        ],
+    ) && !is_tentative_basis(basis)
+}
+
+/// Treat the user's draft as an in-memory 9th document and check four strictly
+/// tuple-bound defect classes against the vault ledger without writing to disk.
+fn audit_draft(
+    s: &State,
+    a: &Analysis<'_>,
+    worlds: &[Worlds],
+    who_says_it: &[Attribution],
+    draft_raw: &str,
+) -> Vec<DraftFinding> {
+    if draft_raw.trim().is_empty() {
+        return Vec::new();
+    }
+    const MAX_FINDINGS: usize = 6;
+    let mut findings = Vec::new();
+    let mut seen: BTreeSet<(DraftFindingKind, String)> = BTreeSet::new();
+
+    struct Entry<'a> {
+        entity_name: String,
+        metric: &'a str,
+        period: &'a str,
+        raw_period: Option<&'a str>,
+        basis: &'a str,
+        dim: units::Dim,
+        interval: units::Interval,
+        raw: &'a str,
+        unit: &'a str,
+        statement: StatementId,
+    }
+
+    let period_hit = |e: &Entry<'_>, entries: &[Entry<'_>], padded: &str| -> bool {
+        if !e.period.is_empty() && has_phrase(padded, e.period) {
+            return true;
+        }
+        if e.raw_period
+            .is_some_and(|rp| !rp.is_empty() && has_phrase(padded, rp))
+        {
+            return true;
+        }
+        if e.period.len() >= 4
+            && e.period.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+            && has_phrase(padded, &e.period[..4])
+        {
+            let year = &e.period[..4];
+            let same_year: BTreeSet<&str> = entries
+                .iter()
+                .filter(|x| x.period.starts_with(year))
+                .map(|x| x.period)
+                .collect();
+            if same_year.len() == 1 {
+                return true;
+            }
+        }
+        false
+    };
+
+    // Group typed vault readings by (EntityId, metric_key).
+    let mut by_em: BTreeMap<(EntityId, String), Vec<Entry<'_>>> = BTreeMap::new();
+    for (slot, readings) in &a.index.slots {
+        let entity_name = s.display_entity_name(&slot.entity).to_owned();
+        if name_key(&entity_name).len() < 2 || name_key(&slot.metric).len() < 3 {
+            continue;
+        }
+        let key = (slot.entity.clone(), name_key(&slot.metric));
+        let bucket = by_em.entry(key).or_default();
+        for r in readings {
+            bucket.push(Entry {
+                entity_name: entity_name.clone(),
+                metric: slot.metric.as_str(),
+                period: slot.period.as_str(),
+                raw_period: r.m.period_note.as_ref().map(|p| p.raw.as_str()),
+                basis: slot.basis.as_str(),
+                dim: slot.dim.clone(),
+                interval: r.value,
+                raw: r.m.raw.as_str(),
+                unit: r.m.unit.as_str(),
+                statement: r.m.statement.clone(),
+            });
+        }
+    }
+
+    // Collect viable world-derived canonical intervals per (subject_key, dim) so
+    // quoting a derived alternative (e.g. 295 MWh) is never flagged as a draft error.
+    let mut derived_by_subject: BTreeMap<(String, units::Dim), Vec<units::Interval>> =
+        BTreeMap::new();
+    for w in worlds {
+        for repair in w.worlds.iter().filter(|r| r.excluded_by.is_none()) {
+            for &(i, bounds) in &repair.implied {
+                if let Suspect::Value { slot, .. } = &w.suspects[i]
+                    && let Some((dim, iv)) = canonical_boxq_interval(slot, bounds)
+                {
+                    derived_by_subject
+                        .entry((name_key(subject(slot)), dim))
+                        .or_default()
+                        .push(iv);
+                }
+            }
+        }
+    }
+
+    // 1 & 2. Tuple-bound ValueConflict and PeriodShift via in-memory census().
+    let anchors = conservation::census("draft", draft_raw);
+    for anchor in &anchors {
+        if findings.len() >= MAX_FINDINGS {
+            break;
+        }
+        let Some((dim, anchor_iv)) = canonical_anchor_interval(anchor) else {
+            continue;
+        };
+        let anchor_is_ratio = is_dimensionless(&dim) && ratio_class(&anchor.unit);
+        let dim_compatible = |e: &Entry<'_>| {
+            e.dim == dim && (!is_dimensionless(&dim) || ratio_class(e.unit) == anchor_is_ratio)
+        };
+        let clause = anchor.clause_text();
+        let sent = anchor.sentence_text();
+        let cl_padded = format!(" {} ", name_key(clause));
+        let sent_padded = format!(" {} ", name_key(sent));
+        let rel_start = anchor.start.saturating_sub(anchor.clause.0);
+        let local_prefix = clause.get(..rel_start).unwrap_or_default();
+        let prefix_tail = local_prefix
+            .char_indices()
+            .rev()
+            .nth(36)
+            .map_or(local_prefix, |(idx, _)| &local_prefix[idx..]);
+        if clause_has_non_assertive_context(clause, &sent_padded, prefix_tail) {
+            continue;
+        }
+
+        // Find all (entity, metric) groups bound in this clause (or sentence with entity in clause/sentence).
+        let mut matched_groups: Vec<&Vec<Entry<'_>>> = Vec::new();
+        for entries in by_em.values() {
+            let Some(first) = entries.first() else {
+                continue;
+            };
+            if !entries.iter().any(&dim_compatible) {
+                continue;
+            }
+            let ent_in_sent = has_phrase(&sent_padded, &first.entity_name);
+            let met_in_clause = has_phrase(&cl_padded, first.metric);
+            let met_in_sent = met_in_clause || has_phrase(&sent_padded, first.metric);
+            if ent_in_sent && met_in_sent {
+                matched_groups.push(entries);
+            }
+        }
+        if matched_groups.is_empty() {
+            continue;
+        }
+        // Prefer groups whose metric appears directly in the anchor's own clause.
+        let clause_groups: Vec<_> = matched_groups
+            .iter()
+            .copied()
+            .filter(|entries| has_phrase(&cl_padded, entries[0].metric))
+            .collect();
+        let candidates = if !clause_groups.is_empty() {
+            clause_groups
+        } else {
+            matched_groups
+        };
+
+        // If ANY candidate group's recorded/derived values match this anchor for a
+        // compatible period, this number is grounded (not a value conflict).
+        let mut any_exact_match = false;
+        for entries in &candidates {
+            let periods_in_clause: BTreeSet<&str> = entries
+                .iter()
+                .filter(|e| !e.period.is_empty() && period_hit(e, entries, &cl_padded))
+                .map(|e| e.period)
+                .collect();
+            let periods_in_sent: BTreeSet<&str> = entries
+                .iter()
+                .filter(|e| !e.period.is_empty() && period_hit(e, entries, &sent_padded))
+                .map(|e| e.period)
+                .collect();
+            let active_periods = if !periods_in_clause.is_empty() {
+                periods_in_clause
+            } else {
+                periods_in_sent
+            };
+            let derived_hit = derived_by_subject
+                .get(&(
+                    name_key(&format!("{} {}", entries[0].entity_name, entries[0].metric)),
+                    dim.clone(),
+                ))
+                .is_some_and(|ivs| ivs.iter().any(|&iv| intervals_overlap(anchor_iv, iv)));
+            if derived_hit {
+                any_exact_match = true;
+                break;
+            }
+            let same_period_hit = entries.iter().any(|e| {
+                dim_compatible(e)
+                    && intervals_overlap(anchor_iv, e.interval)
+                    && (active_periods.is_empty()
+                        || e.period.is_empty()
+                        || active_periods.contains(e.period))
+            });
+            if same_period_hit {
+                any_exact_match = true;
+                break;
+            }
+        }
+        if any_exact_match {
+            continue;
+        }
+        // Only emit when a single (entity, metric) tuple is unambiguously bound.
+        if candidates.len() != 1 {
+            continue;
+        }
+        let entries = candidates[0];
+        let ent = &entries[0].entity_name;
+        let met = entries[0].metric;
+        let distinct_periods: BTreeSet<&str> = entries
+            .iter()
+            .filter(|e| dim_compatible(e) && !e.period.is_empty())
+            .map(|e| e.period)
+            .collect();
+        let mentioned_periods: BTreeSet<&str> = entries
+            .iter()
+            .filter(|e| {
+                dim_compatible(e) && !e.period.is_empty() && period_hit(e, entries, &cl_padded)
+            })
+            .map(|e| e.period)
+            .collect();
+        let mentioned_periods = if !mentioned_periods.is_empty() {
+            mentioned_periods
+        } else {
+            entries
+                .iter()
+                .filter(|e| {
+                    dim_compatible(e)
+                        && !e.period.is_empty()
+                        && period_hit(e, entries, &sent_padded)
+                })
+                .map(|e| e.period)
+                .collect()
+        };
+
+        // Check PeriodShift: clause/sentence names exactly one vault period P_draft,
+        // the value does not match P_draft, and it DOES match a different vault period P_other.
+        if mentioned_periods.len() == 1 {
+            let p_draft = *mentioned_periods.iter().next().unwrap_or(&"");
+            if let Some(other) = entries.iter().find(|e| {
+                dim_compatible(e)
+                    && !e.period.is_empty()
+                    && e.period != p_draft
+                    && intervals_overlap(anchor_iv, e.interval)
+            }) {
+                let p_draft_vals: Vec<_> = entries
+                    .iter()
+                    .filter(|e| dim_compatible(e) && e.period == p_draft)
+                    .map(|e| e.raw)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let mut evidence: Vec<StatementId> = entries
+                    .iter()
+                    .filter(|e| {
+                        dim_compatible(e) && (e.period == p_draft || e.period == other.period)
+                    })
+                    .map(|e| e.statement.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                evidence.truncate(4);
+                let slot_label = format!("{ent} {met} ({p_draft})");
+                if seen.insert((DraftFindingKind::PeriodShift, slot_label.clone())) {
+                    let cite = evidence
+                        .first()
+                        .map(|id| format!(" [{id}]"))
+                        .unwrap_or_default();
+                    findings.push(DraftFinding {
+                        kind: DraftFindingKind::PeriodShift,
+                        slot: slot_label.clone(),
+                        detail: format!(
+                            "Draft drift — {slot_label} states {} which belongs to {}, while {p_draft} records {}{cite}.",
+                            anchor.raw.trim(),
+                            other.period,
+                            p_draft_vals.join(" / ")
+                        ),
+                        evidence,
+                    });
+                }
+                continue;
+            }
+        }
+
+        // Check ValueConflict: require either an unambiguous single mentioned period
+        // (matching vault entries) or a single-period vault metric, and no match
+        // against any other period of the same metric.
+        let target_entries: Vec<&Entry<'_>> = if mentioned_periods.len() == 1 {
+            let p = *mentioned_periods.iter().next().unwrap_or(&"");
+            entries
+                .iter()
+                .filter(|e| dim_compatible(e) && e.period == p)
+                .collect()
+        } else if distinct_periods.len() <= 1 && has_phrase(&cl_padded, met) {
+            entries.iter().filter(|e| dim_compatible(e)).collect()
+        } else {
+            Vec::new()
+        };
+        if target_entries.is_empty()
+            || entries
+                .iter()
+                .any(|e| dim_compatible(e) && intervals_overlap(anchor_iv, e.interval))
+        {
+            continue;
+        }
+        // Require explicit binding token in clause so stray captions/footnotes don't fire.
+        let binding_verb = has_any_phrase(
+            &cl_padded,
+            &[
+                "is",
+                "was",
+                "were",
+                "at",
+                "of",
+                "reported",
+                "recorded",
+                "stood",
+                "totaled",
+                "reached",
+                "measured",
+                "stated",
+                "reads",
+                "equals",
+                "audited",
+                "actual",
+                "confirmed",
+            ],
+        ) || clause.contains('=')
+            || clause.contains(':');
+        if !binding_verb {
+            continue;
+        }
+        let period_tag = target_entries
+            .first()
+            .map(|e| e.period)
+            .filter(|p| !p.is_empty())
+            .map(|p| format!(" ({p})"))
+            .unwrap_or_default();
+        let recorded: Vec<_> = target_entries
+            .iter()
+            .map(|e| e.raw)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut evidence: Vec<StatementId> = target_entries
+            .iter()
+            .map(|e| e.statement.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        evidence.truncate(4);
+        let slot_label = format!("{ent} {met}{period_tag}");
+        if seen.insert((DraftFindingKind::ValueConflict, slot_label.clone())) {
+            let cite = evidence
+                .first()
+                .map(|id| format!(" [{id}]"))
+                .unwrap_or_default();
+            findings.push(DraftFinding {
+                kind: DraftFindingKind::ValueConflict,
+                slot: slot_label.clone(),
+                detail: format!(
+                    "Draft conflict — {slot_label} states {}, contradicting ledger {}{cite}.",
+                    anchor.raw.trim(),
+                    recorded.join(" / ")
+                ),
+                evidence,
+            });
+        }
+    }
+
+    // 3. Tuple-bound BasisUpgrade: draft promotes a tentative/forecast vault basis to audited/actual/confirmed.
+    let draft_sentences = text::sentences(draft_raw);
+    let draft_helper = Draft::new(Some(draft_raw));
+    for entries in by_em.values() {
+        if findings.len() >= MAX_FINDINGS {
+            break;
+        }
+        let tentative: Vec<&Entry<'_>> = entries
+            .iter()
+            .filter(|e| {
+                is_tentative_basis(e.basis)
+                    && !entries.iter().any(|other| {
+                        other.period == e.period
+                            && other.dim == e.dim
+                            && intervals_overlap(other.interval, e.interval)
+                            && is_confirmed_basis(other.basis)
+                    })
+            })
+            .collect();
+        if tentative.is_empty() {
+            continue;
+        }
+        let first = tentative[0];
+        if !draft_helper.mentions(&first.entity_name) || !draft_helper.mentions(first.metric) {
+            continue;
+        }
+        for sent in &draft_sentences {
+            let sent_text = draft_raw
+                .get(sent.start as usize..sent.end as usize)
+                .unwrap_or_default();
+            let sp = format!(" {} ", name_key(sent_text));
+            if !has_phrase(&sp, &first.entity_name) || !has_phrase(&sp, first.metric) {
+                continue;
+            }
+            if !has_any_phrase(
+                &sp,
+                &["audited", "confirmed", "actual", "verified", "finalized"],
+            ) || has_any_phrase(
+                &sp,
+                &[
+                    "unaudited",
+                    "unconfirmed",
+                    "unverified",
+                    "not audited",
+                    "not confirmed",
+                    "not verified",
+                    "forecast",
+                    "estimate",
+                    "estimated",
+                    "projected",
+                    "projection",
+                    "preliminary",
+                    "target",
+                    "guidance",
+                    "rather than",
+                    "instead of",
+                    "versus",
+                    "vs",
+                ],
+            ) {
+                continue;
+            }
+            let sent_draft = Draft::new(Some(sent_text));
+            let hit = tentative.iter().copied().find(|e| {
+                sent_draft.cites(&e.statement)
+                    || sent_draft.value(e.raw.split_whitespace().next().unwrap_or(e.raw))
+                    || (!e.unit.is_empty() && sent_draft.mentions(e.raw))
+            });
+            if let Some(e) = hit {
+                let period_tag = if e.period.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", e.period)
+                };
+                let slot_label = format!("{} {}{period_tag}", e.entity_name, e.metric);
+                if seen.insert((DraftFindingKind::BasisUpgrade, slot_label.clone())) {
+                    findings.push(DraftFinding {
+                        kind: DraftFindingKind::BasisUpgrade,
+                        slot: slot_label.clone(),
+                        detail: format!(
+                            "Draft drift — {slot_label} promotes '{}' basis ({}) to confirmed/audited [{}].",
+                            e.basis, e.raw, e.statement
+                        ),
+                        evidence: vec![e.statement.clone()],
+                    });
+                }
+                break;
+            }
+        }
+    }
+
+    // 4. Tuple-bound ProvenanceLaundering: draft claims multi-source independence for a single-origin copy flood.
+    // Check both contested attributions (`who_says_it`) and uncontested copy-flood slots (`a.slot_pressure`).
+    let mut flood_candidates: Vec<(String, String, usize, Vec<StatementId>)> = Vec::new();
+    for r in who_says_it {
+        if !r.derived && r.documents >= 2 && r.origins == 1 {
+            flood_candidates.push((
+                r.slot.clone(),
+                r.value.clone(),
+                r.documents,
+                r.statements.clone(),
+            ));
+        }
+    }
+    for sp in &a.slot_pressure {
+        for group in &sp.values {
+            let (docs, origins) = gates::origin_roots(group);
+            if docs >= 2 && origins == 1 {
+                let raw_val = group
+                    .measurements
+                    .first()
+                    .and_then(|mid| s.measurements.get(mid))
+                    .map(|m| m.raw.split_whitespace().next().unwrap_or(&m.raw).to_owned())
+                    .unwrap_or_else(|| amount(group.value));
+                flood_candidates.push((sp.slot.clone(), raw_val, docs, group.statements.clone()));
+            }
+        }
+    }
+    for (slot_label, val_str, docs, stmts) in flood_candidates {
+        if findings.len() >= MAX_FINDINGS {
+            break;
+        }
+        for sent in &draft_sentences {
+            let sent_text = draft_raw
+                .get(sent.start as usize..sent.end as usize)
+                .unwrap_or_default();
+            let sp = format!(" {} ", name_key(sent_text));
+            let sent_draft = Draft::new(Some(sent_text));
+            let bound = sent_draft.value(&val_str) || stmts.iter().any(|id| sent_draft.cites(id));
+            if !bound {
+                continue;
+            }
+            let claims_independence = has_any_phrase(
+                &sp,
+                &[
+                    "independent sources",
+                    "independently confirmed",
+                    "independently corroborated",
+                    "multiple independent",
+                    "confirmed by multiple",
+                    "corroborated by multiple",
+                    "multiple sources confirm",
+                    "several independent",
+                    "separate independent",
+                ],
+            );
+            let acknowledges_single = has_any_phrase(
+                &sp,
+                &[
+                    "single origin",
+                    "one origin",
+                    "1 origin",
+                    "same origin",
+                    "not independent",
+                    "copy flood",
+                    "shared origin",
+                ],
+            );
+            if claims_independence && !acknowledges_single {
+                if seen.insert((DraftFindingKind::ProvenanceLaundering, slot_label.clone())) {
+                    let cite = stmts
+                        .first()
+                        .map(|id| format!(" [{id}]"))
+                        .unwrap_or_default();
+                    findings.push(DraftFinding {
+                        kind: DraftFindingKind::ProvenanceLaundering,
+                        slot: slot_label.clone(),
+                        detail: format!(
+                            "Draft provenance — {slot_label} = {val_str} is cited as independent sources, but {docs} documents share 1 origin{cite}."
+                        ),
+                        evidence: stmts,
+                    });
+                }
+                break;
+            }
+        }
+    }
+
+    findings
 }
 
 fn assemble(
@@ -753,7 +1834,81 @@ fn assemble(
         }
     }
     let who_says_it = provenance(s, a, &worlds, &checks, &mut page);
-    gate_lines(s, req.scope, &mut page, &report.gates);
+    let draft_audit = req
+        .complement
+        .map(|raw| audit_draft(s, a, &worlds, &who_says_it, raw))
+        .unwrap_or_default();
+    for finding in &draft_audit {
+        page.add(DECISION, 0, finding.detail.clone(), false);
+    }
+    gauge_conflict_lines(a, &worlds, &mut page);
+    basis_and_scope_splits(s, a, &mut page);
+    copy_flood_lines(s, a, &who_says_it, &mut page);
+    // Lazy Tier-A exact parallax & WorldProgram tipping points (zero-JEPA, pure exact).
+    // Only emit when conflicts or a draft exist (H9: clean balanced vaults add no tension)
+    // and skip single-slot vaults without laws so H8 100-doc latency stays untouched.
+    if (!worlds.is_empty() || req.complement.is_some())
+        && (a.index.slots.len() >= 2 || !s.laws.is_empty())
+    {
+        let mut world_stmts: BTreeSet<StatementId> = BTreeSet::new();
+        for w in &worlds {
+            for suspect in &w.suspects {
+                if let Suspect::Value { statements, .. } = suspect {
+                    world_stmts.extend(statements.iter().cloned());
+                }
+            }
+        }
+        let prog = program::from_analysis(s, req.scope, a, &report);
+        let pred = predict::from_analysis(s, req.scope, a, &prog, false);
+        let mut tier_a: Vec<_> = pred
+            .tier_a
+            .into_iter()
+            .filter(|surp| {
+                surp.energy.gap.n > 0
+                    && surp.period == surp.other_period
+                    && !world_stmts.contains(&surp.statement)
+            })
+            .collect();
+        tier_a.sort_by(|x, y| {
+            y.energy
+                .parallax
+                .cmp_checked(x.energy.parallax)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| x.statement.cmp(&y.statement))
+        });
+        for surp in tier_a.into_iter().take(3) {
+            let obs = amount(surp.observed);
+            let exp = amount(surp.predicted);
+            let covered = page.draft.cites(&surp.statement)
+                && page.draft.value(&obs)
+                && page.draft.value(&exp);
+            let line = format!(
+                "Parallax — {} ({}): observed {obs} vs exact predicted {exp} via {} [{}].",
+                surp.measurement, surp.period, surp.channel, surp.statement
+            );
+            page.add(DECISION, 2, line, covered);
+        }
+        if let Ok(trace) = prog.run(program::Query::Base) {
+            for tp in trace
+                .tipping_points
+                .iter()
+                .filter(|tp| !tp.statements.iter().any(|id| world_stmts.contains(id)))
+                .take(2)
+            {
+                let name = prog
+                    .names
+                    .get(&tp.variable)
+                    .map_or("variable", String::as_str);
+                let level = number(tp.level);
+                let inc = number(tp.increment);
+                let covered = page.draft.mentions(name) && page.draft.value(&level);
+                let line =
+                    format!("Tipping point — {name} crosses constraint at {level} (delta {inc}).");
+                page.add(NEXT, 3, line, covered);
+            }
+        }
+    }
+    gate_lines(s, req.scope, &mut page, &report);
     radar_lines(s, &mut page, &report.radar);
     if let Some(target) = &near.top_target {
         page.add(
@@ -778,7 +1933,7 @@ fn assemble(
         if c.expectation.outcome == crate::expect::Outcome::Broken {
             page.add(
                 DECISION,
-                3,
+                2,
                 format!("{} — {}", c.expectation.about, c.expectation.detail),
                 false,
             );
@@ -789,8 +1944,10 @@ fn assemble(
         expect: expect.summary(),
         worlds,
         gates: report.gates,
+        condition_origins: report.condition_origins,
         radar: report.radar,
         who_says_it,
+        draft_audit,
         sections: Vec::new(),
         tokens_used: 0,
         omitted_as_covered: 0,
@@ -937,5 +2094,15 @@ mod tests {
                     && total < Duration::from_millis(250)
             );
         }
+    }
+
+    #[test]
+    fn intervals_overlap_detects_sub_nanoscale_discrepancies() {
+        // BLOCKER 4 counterexample A: 0.2 ug (2e-10 kg) vs 0.9 ug (9e-10 kg)
+        let a = units::Interval::new(2e-10, 2e-10).unwrap();
+        let b = units::Interval::new(9e-10, 9e-10).unwrap();
+        assert!(!intervals_overlap(a, b));
+        let zero = units::Interval::new(0.0, 0.0).unwrap();
+        assert!(intervals_overlap(zero, zero));
     }
 }

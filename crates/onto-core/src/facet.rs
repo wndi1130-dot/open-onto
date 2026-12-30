@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub fn basis(raw: &str, unit: &str) -> String {
     let code = unit.split('/').next().unwrap_or_default();
     let key = name_key(raw);
-    if !crate::units::iso_currency(code) {
+    if !crate::units::currency_shape(code) {
         return key;
     }
     key.split_whitespace()
@@ -67,13 +67,25 @@ pub fn reality(raw: &str) -> BTreeSet<String> {
 }
 
 pub fn printed<'a>(basis: &str, passages: impl IntoIterator<Item = &'a str>) -> bool {
+    printed_cached(basis, passages, &mut BTreeMap::new())
+}
+
+pub(crate) fn printed_cached<'a>(
+    basis: &str,
+    passages: impl IntoIterator<Item = &'a str>,
+    keys: &mut BTreeMap<&'a str, String>,
+) -> bool {
     let wanted = name_key(basis);
     let mut missing: BTreeSet<_> = wanted.split_whitespace().collect();
     for text in passages {
         if missing.is_empty() {
             return true;
         }
-        for token in name_key(text).split_whitespace() {
+        for token in keys
+            .entry(text)
+            .or_insert_with(|| name_key(text))
+            .split_whitespace()
+        {
             missing.remove(token);
         }
     }

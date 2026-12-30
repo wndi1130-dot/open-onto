@@ -95,6 +95,9 @@ pub struct RadarCounters {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct GatesReport {
     pub gates: Vec<Gate>,
+    /// Representative -> all original condition statements and their extractor families.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub condition_origins: ConditionOrigins,
     pub radar: RadarCounters,
 }
 
@@ -108,29 +111,8 @@ pub fn origin_roots(value: &ValueGroup) -> (usize, usize) {
     (value.documents.len(), value.origins.len())
 }
 
-// Plain ASCII prose needs just one allocation. Preserve the shared name
-// grammar for signs, grades, comparisons and non-ASCII word boundaries.
 fn quote_key(quote: &str) -> String {
-    if !quote.is_ascii() || quote.contains(['+', '#', '%', '<', '>', '-']) {
-        return name_key(quote);
-    }
-    let mut key = String::with_capacity(quote.len());
-    let mut space = false;
-    for byte in quote.bytes() {
-        if byte.is_ascii_alphanumeric() {
-            if space {
-                key.push(' ');
-                space = false;
-            }
-            key.push(char::from(byte.to_ascii_lowercase()));
-        } else {
-            space = !key.is_empty();
-        }
-    }
-    if key.starts_with("the ") {
-        key.drain(..4);
-    }
-    key
+    name_key(quote)
 }
 
 struct Roots(Vec<usize>);
@@ -240,12 +222,28 @@ fn merge_similar(quotes: &BTreeMap<String, usize>, roots: &mut Roots) {
 }
 
 /// Called once by the shared slot partition, never across disagreeing values.
-pub(crate) fn cluster_origins(
-    s: &State,
+pub(crate) fn cluster_origins<'a>(
+    s: &'a State,
     group: &ValueGroup,
     canonical: &BTreeMap<SourceId, SourceId>,
+    quote_keys: &mut BTreeMap<&'a str, String>,
 ) -> Vec<Vec<StatementId>> {
-    if group.statements.len() < 2 {
+    // Every supported statement from one canonical document is already
+    // connected by the document rule. Keep all IDs, and skip shingling.
+    if group.statements.len() < 2
+        || group.documents.first().is_some_and(|first| {
+            let root = canonical.get(first).unwrap_or(first);
+            group
+                .documents
+                .iter()
+                .all(|d| canonical.get(d).unwrap_or(d) == root)
+                && group.statements.iter().all(|id| {
+                    s.statements
+                        .get(id)
+                        .is_some_and(|st| st.evidence.iter().any(|e| e.stance == Stance::Supports))
+                })
+        })
+    {
         return vec![group.statements.clone()];
     }
     let mut roots = Roots((0..group.statements.len()).collect());
@@ -267,9 +265,11 @@ pub(crate) fn cluster_origins(
         for ev in st.evidence.iter().filter(|e| e.stance == Stance::Supports) {
             let root = canonical.get(&ev.source).unwrap_or(&ev.source);
             roots.join(i, *docs.entry(root).or_insert(i));
-            let quote = quote_key(&ev.quote);
+            let quote = quote_keys
+                .entry(ev.quote.as_str())
+                .or_insert_with(|| quote_key(&ev.quote));
             if !quote.is_empty() {
-                roots.join(i, *quotes.entry(quote).or_insert(i));
+                roots.join(i, *quotes.entry(quote.clone()).or_insert(i));
             }
         }
     }
@@ -279,6 +279,47 @@ pub(crate) fn cluster_origins(
         groups.entry(roots.find(i)).or_default().push(id.clone());
     }
     groups.into_values().collect()
+}
+
+// Apply the same eligibility rule before either coverage counter is advanced.
+fn prose(body: &str, span: Span, anchored: bool) -> bool {
+    let (start, end) = (span.start as usize, span.end as usize);
+    let quote = &body[start..end];
+    let line_start = body[..start].rfind('\n').map_or(0, |i| i + 1);
+    let rest = &body[line_start..];
+    let (line, next) = rest.split_once('\n').unwrap_or((rest, ""));
+    if crate::grounding::drawn(line)
+        || line.split_once(':').is_some_and(|(key, uri)| {
+            let uri = uri.trim();
+            !key.trim().is_empty()
+                && !uri.contains(char::is_whitespace)
+                && uri.split_once("://").is_some_and(|(scheme, host)| {
+                    !scheme.is_empty()
+                        && scheme
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+                        && !host.is_empty()
+                })
+        })
+    {
+        return false;
+    }
+    let numeric = quote.chars().any(char::is_numeric);
+    let tabular = line.contains(['|', '\t']) || line.trim().contains("  ");
+    if tabular
+        && !line.chars().any(char::is_numeric)
+        && next.lines().next().is_some_and(crate::grounding::drawn)
+    {
+        return false;
+    }
+    let letters = quote.chars().filter(|c| c.is_alphabetic()).take(12).count();
+    letters > 0
+        && (anchored
+            || numeric && (tabular || quote.contains(['<', '>', '≤', '≥']) || letters >= 4)
+            || letters >= 12
+            || letters >= 4 && quote.chars().any(|c| !c.is_ascii() && c.is_alphabetic())
+            || letters >= 6 && quote.starts_with('#')
+            || letters >= 8 && quote.ends_with(['.', '!', '?']))
 }
 
 fn sentence_census(
@@ -317,6 +358,7 @@ fn sentence_census(
     }
 
     let mut result = SentenceCensus::default();
+    let mut prose_samples = Vec::new();
     // The span index already includes every source cited by an active
     // statement. An inquiry may also explicitly attach a text with no spans.
     let attached = scope.and_then(|q| s.inquiry_sources.get(q));
@@ -336,6 +378,13 @@ fn sentence_census(
         covered.sort_unstable();
         let mut at = 0;
         for sentence in text::sentences(body) {
+            // Match the census scan boundary. A unit in the next sentence
+            // cannot license an anchor for an otherwise bare number here.
+            let quote = &body[sentence.start as usize..sentence.end as usize];
+            let anchored = !crate::units::extract_measures_spanned(quote).is_empty();
+            if !prose(body, sentence, anchored) {
+                continue;
+            }
             result.total += 1;
             while at < covered.len() && covered[at].end <= sentence.start {
                 at += 1;
@@ -344,16 +393,22 @@ fn sentence_census(
                 result.covered += 1;
             } else {
                 result.uncovered += 1;
-                if result.uncovered_samples.len() < 5
-                    && let Some(quote) = body.get(sentence.start as usize..sentence.end as usize)
-                {
-                    result
-                        .uncovered_samples
-                        .push((id.clone(), quote.chars().take(240).collect()));
+                let samples = if anchored {
+                    &mut result.uncovered_samples
+                } else {
+                    &mut prose_samples
+                };
+                if samples.len() < 5 {
+                    samples.push((id.clone(), quote.chars().take(240).collect()));
                 }
             }
         }
     }
+    result.uncovered_samples.extend(
+        prose_samples
+            .into_iter()
+            .take(5 - result.uncovered_samples.len()),
+    );
     result
 }
 
@@ -398,7 +453,62 @@ fn terms(label: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-fn conditions(s: &State, scope: Option<&InquiryId>) -> Vec<Gate> {
+pub type ConditionOrigins = BTreeMap<StatementId, BTreeMap<StatementId, BTreeSet<String>>>;
+
+#[derive(Default)]
+struct Support<'a> {
+    spans: Vec<(&'a SourceId, Span)>,
+    quotes: BTreeSet<usize>,
+}
+
+impl Support<'_> {
+    fn shares(&self, other: &Self) -> bool {
+        !self.quotes.is_disjoint(&other.quotes)
+            || self.spans.iter().any(|(a, x)| {
+                other
+                    .spans
+                    .iter()
+                    .any(|(b, y)| a == b && x.start < y.end && y.start < x.end)
+            })
+    }
+}
+
+// Cluster spellings independently from spans. An unrelated statement citing two
+// passages must not bridge two independent conditions in those passages.
+fn supports<'a>(
+    s: &'a State,
+    scope: Option<&InquiryId>,
+    canonical: &'a BTreeMap<SourceId, SourceId>,
+) -> BTreeMap<&'a StatementId, Support<'a>> {
+    let mut out = BTreeMap::new();
+    let mut keys = BTreeMap::new();
+    let mut interned = BTreeMap::new();
+    for st in s.statements.values().filter(|st| within(s, &st.id, scope)) {
+        let mut support = Support::default();
+        for ev in st.evidence.iter().filter(|e| e.stance == Stance::Supports) {
+            support
+                .spans
+                .push((canonical.get(&ev.source).unwrap_or(&ev.source), ev.span));
+            let key = interned.entry(ev.quote.as_str()).or_insert_with(|| {
+                let q = quote_key(&ev.quote);
+                let index = keys.len();
+                (!q.is_empty()).then(|| *keys.entry(q).or_insert(index))
+            });
+            if let Some(i) = key {
+                support.quotes.insert(*i);
+            }
+        }
+        out.insert(&st.id, support);
+    }
+    let mut roots = Roots((0..keys.len()).collect());
+    merge_similar(&keys, &mut roots);
+    for support in out.values_mut() {
+        support.quotes = support.quotes.iter().map(|&i| roots.find(i)).collect();
+    }
+    out
+}
+
+fn conditions(s: &State, scope: Option<&InquiryId>, origins: &mut ConditionOrigins) -> Vec<Gate> {
     let targets = condition_targets(s, scope);
     if targets.is_empty() {
         return Vec::new();
@@ -456,8 +566,65 @@ fn conditions(s: &State, scope: Option<&InquiryId>) -> Vec<Gate> {
         }
     }
 
+    let canonical = causal::canonical_sources(s);
+    let support = supports(s, scope, &canonical);
+    let ids: Vec<_> = targets
+        .keys()
+        .copied()
+        .filter(|id| support.contains_key(id))
+        .collect();
+    let mut roots = Roots((0..ids.len()).collect());
+    let mut spelling = BTreeMap::new();
+    let mut spans = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        for &q in &support[id].quotes {
+            roots.join(i, *spelling.entry(q).or_insert(i));
+        }
+        for &(src, span) in &support[id].spans {
+            if span.start < span.end {
+                spans.push((src, span.start, span.end, i));
+            }
+        }
+    }
+    spans.sort_unstable();
+    let mut last = None;
+    for (src, start, end, i) in spans {
+        if let Some((prev, until, j)) = last
+            && src == prev
+            && start < until
+        {
+            roots.join(i, j);
+            if end <= until {
+                continue;
+            }
+        }
+        last = Some((src, end, i));
+    }
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for (i, id) in ids.into_iter().enumerate() {
+        groups.entry(roots.find(i)).or_default().push(id);
+    }
     let mut gates = Vec::new();
-    for (id, entities) in targets {
+    for group in groups.into_values() {
+        let id = group[0];
+        if group.len() > 1 {
+            let provenance = origins.entry(id.clone()).or_default();
+            for &member in &group {
+                provenance
+                    .entry(member.clone())
+                    .or_default()
+                    .extend(s.observations.get(member).map(|b| b.model_family.clone()));
+            }
+            for m in s.measurements.values() {
+                if let Some(families) = provenance.get_mut(&m.statement) {
+                    families.extend(m.lineage.clone());
+                }
+            }
+        }
+        let entities = group
+            .iter()
+            .flat_map(|member| targets[member].iter().copied())
+            .collect::<BTreeSet<_>>();
         let Some(st) = s.statements.get(id) else {
             continue;
         };
@@ -466,7 +633,9 @@ fn conditions(s: &State, scope: Option<&InquiryId>) -> Vec<Gate> {
         for entity in entities {
             let mut hits = BTreeSet::new();
             hits.extend(references.get(entity).into_iter().flatten().copied());
-            hits.extend(cites.get(id).into_iter().flatten().copied());
+            for member in &group {
+                hits.extend(cites.get(member).into_iter().flatten().copied());
+            }
             let names = &labels[entity];
             for label in names {
                 if let Some(candidates) =
@@ -481,7 +650,11 @@ fn conditions(s: &State, scope: Option<&InquiryId>) -> Vec<Gate> {
                 }
             }
             hits.retain(|other| {
-                *other != id && s.statements.contains_key(*other) && within(s, other, scope)
+                support.get(other).is_some_and(|candidate| {
+                    group
+                        .iter()
+                        .all(|member| member != other && !support[member].shares(candidate))
+                })
             });
             unmentioned |= hits.is_empty();
             for other in hits {
@@ -893,7 +1066,8 @@ pub(crate) fn with_precedents(
     a: &Analysis<'_>,
     texts: &BTreeMap<SourceId, String>,
 ) -> (GatesReport, Vec<crate::expect::Expectation>) {
-    let mut gates = conditions(s, scope);
+    let mut condition_origins = ConditionOrigins::new();
+    let mut gates = conditions(s, scope, &mut condition_origins);
     gates.extend(scope_gates(s, scope, a));
     let unpriced_transfers = a
         .balances
@@ -920,7 +1094,14 @@ pub(crate) fn with_precedents(
         ..Default::default()
     };
     let precedents = series_audit(s, a, texts, &mut radar);
-    (GatesReport { gates, radar }, precedents)
+    (
+        GatesReport {
+            gates,
+            radar,
+            condition_origins,
+        },
+        precedents,
+    )
 }
 
 /// The caller may omit unavailable texts. Never count a corrupted text as

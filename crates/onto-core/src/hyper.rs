@@ -310,7 +310,7 @@ pub fn ho_ppr(
         if r < p.gate_rounds {
             let max_s = sv.iter().copied().fold(0.0f64, f64::max);
             let thresh = p.active * max_s;
-            for e in 0..ne {
+            for (e, gate) in gates.iter_mut().enumerate() {
                 if let Some(req) = g.gate[e]
                     && req > 0
                 {
@@ -321,9 +321,9 @@ pub fn ho_ppr(
                         }
                     }
                     let ratio = (f64::from(active_in) / f64::from(req)).min(1.0);
-                    gates[e] = p.floor + (1.0 - p.floor) * ratio * ratio;
+                    *gate = p.floor + (1.0 - p.floor) * ratio * ratio;
                 } else {
-                    gates[e] = 1.0;
+                    *gate = 1.0;
                 }
             }
         }

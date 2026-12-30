@@ -602,7 +602,27 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Value, String> {
         }
         return Ok(out);
     }
-    let store = Store::open_existing(dir).map_err(|e| e.to_string())?;
+    let store = if matches!(
+        cmd,
+        Cmd::Motif { .. }
+            | Cmd::Horizon { .. }
+            | Cmd::Discover { .. }
+            | Cmd::Calibration
+            | Cmd::Crux { .. }
+            | Cmd::Sim { .. }
+            | Cmd::Zoom { .. }
+            | Cmd::Audit { .. }
+            | Cmd::Export { .. }
+            | Cmd::Causal
+            | Cmd::Brief { .. }
+            | Cmd::Scenario { .. }
+            | Cmd::Episodes
+    ) {
+        Store::open_existing_readonly(dir)
+    } else {
+        Store::open_existing(dir)
+    }
+    .map_err(|e| e.to_string())?;
     if let Cmd::Zoom {
         query,
         inquiry,

@@ -615,7 +615,298 @@ struct Component<'a> {
 /// Interpret the entire, already verified spelling. Return a slice of it so the
 /// rounding quantum can be replayed from the selected component, including zeros.
 pub(crate) fn literal_component(raw: &str, intensive: bool) -> Option<(&str, Option<&str>)> {
-    component(raw, intensive, 0).map(|c| (c.literal, c.per))
+    component(raw, intensive, 0)
+        .or_else(|| extended(raw, intensive, None))
+        .or_else(|| scanner_component(raw, raw))
+        .map(|c| (c.literal, c.per))
+}
+
+/// Only cardinal numbers. Ordinals, compounds and approximate words are not counts.
+pub(crate) fn small_integer(s: &str) -> Option<i128> {
+    const WORDS: [&str; 21] = [
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+        "twenty",
+    ];
+    WORDS
+        .iter()
+        .position(|w| s.eq_ignore_ascii_case(w))
+        .map(|i| i as i128)
+}
+
+// A plural word in an arbitrary metric cannot turn an adjective into a count.
+// Require either a count label or a counted noun in the immediately following prose.
+fn count_context(raw: &str, tail: &str, metric: &str, quote: &str) -> bool {
+    let positions = bounded_positions(quote, raw);
+    let [at] = positions.as_slice() else {
+        return false;
+    };
+    let before = &quote[..*at];
+    let after = &quote[*at + raw.len()..];
+    if before.ends_with(['-', '–', '−', '+', '~'])
+        || after.starts_with(['-', '–', '/', '%'])
+        || before.split_whitespace().next_back().is_some_and(|w| {
+            matches!(
+                w.to_ascii_lowercase().as_str(),
+                "minus" | "negative" | "about" | "over" | "under"
+            )
+        })
+    {
+        return false;
+    }
+    let words = after
+        .trim_start()
+        .split([',', '.', ';', ':', '\n'])
+        .next()
+        .unwrap_or_default();
+    if tail.is_empty()
+        && words.split_whitespace().next().is_some_and(|w| {
+            measure_word(w) || small_integer(w).is_some() || w.eq_ignore_ascii_case("to")
+        })
+    {
+        return false;
+    }
+    let noun = |w: &str| {
+        let word = w.to_ascii_lowercase();
+        word.ends_with('s') && !word.ends_with("ss") && crate::balance::count_noun(&word)
+    };
+    tail.split_whitespace().next_back().is_some_and(noun)
+        || metric.eq_ignore_ascii_case("n")
+        || metric.split(|c: char| !c.is_alphabetic()).any(|w| {
+            matches!(
+                w.to_ascii_lowercase().as_str(),
+                "count" | "number" | "qty" | "quantity"
+            ) || noun(w)
+                && words
+                    .split_whitespace()
+                    .take(6)
+                    .any(|n| n.eq_ignore_ascii_case(w))
+        })
+}
+
+fn qualifier(note: &str) -> bool {
+    !note.is_empty()
+        && note.split_whitespace().count() <= 3
+        && note.split_whitespace().all(|w| {
+            (2..=16).contains(&w.len())
+                && w.chars().all(char::is_alphabetic)
+                && !operator_word(w)
+                && !measure_word(w)
+                && small_integer(w).is_none()
+                && !matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "point"
+                        | "points"
+                        | "pts"
+                        | "pt"
+                        | "pp"
+                        | "less"
+                        | "more"
+                        | "under"
+                        | "over"
+                        | "from"
+                        | "than"
+                )
+        })
+}
+
+/// One fully contained scanner reading, agreeing byte-for-byte with the prefix.
+/// Only a short printed qualifier can remain. In particular no leading label,
+/// scale, sign, arithmetic, parenthesis, percentage point or second value is discarded.
+fn scanner_component<'a>(raw: &'a str, quote: &str) -> Option<Component<'a>> {
+    use crate::units;
+    if raw.len() > 1024 || raw.is_empty() {
+        return None;
+    }
+    let mut positions = quote.match_indices(raw);
+    let (at, _) = positions.next()?;
+    if positions.next().is_some() || !contains_bounded_literal(quote, raw) {
+        return None;
+    }
+    let end = at + raw.len();
+    let spans = units::extract_measures_spanned(quote);
+    let mut matches = spans.iter().filter(|x| x.start < end && at < x.end);
+    let hit = matches.next()?;
+    if matches.next().is_some() || hit.start != at || hit.end > end {
+        return None;
+    }
+    let (literal, rest) = raw.split_at(hit.end - at);
+    if hit.raw != literal || !hit.value.is_finite() {
+        return None;
+    }
+    let measure = finite_measure(literal)?;
+    if measure.0 != hit.value || measure.1 != hit.value || measure.2 != hit.unit {
+        return None;
+    }
+    let mut scope = Vec::new();
+    if !rest.is_empty() {
+        let tail = rest.trim();
+        if !rest.starts_with(char::is_whitespace)
+            || !qualifier(tail)
+            || !units::names_unit(&hit.unit)
+            || !tail
+                .split_whitespace()
+                .any(|w| w.chars().all(|c| c.is_ascii_uppercase()))
+        {
+            return None;
+        }
+        scope.push(spaced(tail));
+    }
+    Some(Component {
+        literal,
+        per: None,
+        measure,
+        scope,
+    })
+}
+
+/// A printed product is checked in canonical units. The displayed RHS retains
+/// its own precision, never the inferred precision of the two factors.
+fn product(raw: &str) -> Option<Component<'_>> {
+    use crate::{
+        rat::{BoxQ, Rat},
+        units,
+    };
+    let (left, right) = raw.split_once('=')?;
+    let (a, b) = left.split_once(" x ").or_else(|| left.split_once('×'))?;
+    let operand = |literal: &str| {
+        let literal = literal.trim();
+        let (lo, hi, unit) = finite_measure(literal)?;
+        if lo != hi {
+            return None;
+        }
+        // An apparent-power unit is a product of volts and amperes. This
+        // dimension check does not equate apparent and real power in the ledger.
+        let expanded = if let Some(volts) = unit
+            .strip_suffix('A')
+            .filter(|s| s.ends_with('V') && units::names_unit(s))
+        {
+            format!("{volts}*A")
+        } else {
+            if unit != "1" && !units::names_unit(&unit) && unit != "%" {
+                return None;
+            }
+            unit
+        };
+        let dim = units::parse_unit(&expanded).ok()?.dim;
+        Some((
+            BoxQ::literal(literal, &expanded, false).ok()?.mid().ok()?,
+            dim,
+        ))
+    };
+    let (x, dx) = operand(a)?;
+    let (y, dy) = operand(b)?;
+    let rhs = right.trim();
+    let c = scanner_component(rhs, rhs).or_else(|| {
+        Some(Component {
+            literal: rhs,
+            per: None,
+            measure: finite_measure(rhs)?,
+            scope: Vec::new(),
+        })
+    })?;
+    let unit = &c.measure.2;
+    if c.measure.0 != c.measure.1
+        || !units::names_unit(unit)
+        || units::dim_product(&dx, &dy)? != units::parse_unit(unit).ok()?.dim
+    {
+        return None;
+    }
+    let value: Rat = x.mul(y).ok()?;
+    BoxQ::literal(c.literal, unit, false)
+        .ok()?
+        .contains(value)
+        .ok()?
+        .then_some(c)
+}
+
+/// Additional full-consumption productions. None of these can license an
+/// arbitrary substring of a refused literal.
+fn extended<'a>(
+    raw: &'a str,
+    intensive: bool,
+    context: Option<(&str, &str)>,
+) -> Option<Component<'a>> {
+    if raw.len() > 1024 || raw.split_whitespace().take(129).count() > 128 {
+        return None;
+    }
+    if raw.contains('=') {
+        return product(raw);
+    }
+    if let Some(head) = raw.strip_suffix("-fold").or_else(|| raw.strip_suffix('x'))
+        && crate::units::number_prefix(head).is_some_and(|(n, end)| n >= 0. && end == head.len())
+    {
+        return Some(Component {
+            literal: head,
+            per: None,
+            measure: finite_measure(head)?,
+            scope: vec!["fold".into()],
+        });
+    }
+    if let Some((head, tail)) = raw.strip_suffix(']').and_then(|s| s.split_once('['))
+        && let Some((literal, per)) = share_parts(head, tail, intensive)
+    {
+        return Some(Component {
+            literal,
+            per,
+            measure: finite_measure(literal)?,
+            scope: Vec::new(),
+        });
+    }
+    if let Some((left, den)) = raw.split_once(" per ") {
+        let (amount, word) = left.rsplit_once(char::is_whitespace)?;
+        let measure = finite_measure(amount)?;
+        if crate::units::currency_shape(&measure.2)
+            && qualifier(word)
+            && den.split_whitespace().count() <= 3
+            && qualifier(den)
+        {
+            return Some(Component {
+                literal: amount,
+                per: Some(den),
+                measure,
+                scope: vec![word.to_owned()],
+            });
+        }
+        return None;
+    }
+    if intensive {
+        return None;
+    }
+    let (head, tail) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
+    let n = small_integer(head)?;
+    if (!tail.is_empty() && !qualifier(tail))
+        || context.is_some_and(|(metric, quote)| !count_context(raw, tail, metric, quote))
+    {
+        return None;
+    }
+    Some(Component {
+        literal: head,
+        per: None,
+        measure: (n as f64, n as f64, "1".into()),
+        scope: (!tail.is_empty())
+            .then(|| spaced(tail))
+            .into_iter()
+            .collect(),
+    })
 }
 
 /// Notes that one literal may carry behind each other.
@@ -659,11 +950,17 @@ fn component(raw: &str, intensive: bool, notes: usize) -> Option<Component<'_>> 
     if let Some((literal, per)) = quantity(raw)
         && let Some(measure) = finite_measure(literal)
     {
+        let mut scope = Vec::new();
+        if let Some((_, tail)) = literal.split_once(char::is_whitespace)
+            && let Some((modifier, _)) = crate::units::qualified_duration(tail)
+        {
+            scope.push(modifier.to_owned());
+        }
         return Some(Component {
             literal,
             per,
             measure,
-            scope: Vec::new(),
+            scope,
         });
     }
     with_trailing_words(raw, intensive, notes)
@@ -786,6 +1083,14 @@ fn measure_word(word: &str) -> bool {
 /// `512 (80%)` and `80% (512/640)`: one share printed both ways.
 fn count_and_share(raw: &str, intensive: bool) -> Option<(&str, Option<&str>)> {
     let (left, right) = raw.strip_suffix(')')?.split_once('(')?;
+    share_parts(left, right, intensive)
+}
+
+fn share_parts<'a>(
+    left: &'a str,
+    right: &'a str,
+    intensive: bool,
+) -> Option<(&'a str, Option<&'a str>)> {
     if left.trim().is_empty() {
         return None;
     }
@@ -846,7 +1151,7 @@ fn with_note<'a>(
             return None;
         }
     }
-    let money = crate::units::iso_currency(c.measure.2.split('/').next().unwrap_or_default());
+    let money = crate::units::currency_shape(c.measure.2.split('/').next().unwrap_or_default());
     let zeros_group = |tok: &str| {
         let stripped = tok
             .trim_start_matches(['\'', ','])
@@ -1000,7 +1305,7 @@ fn with_trailing_words(raw: &str, intensive: bool, notes: usize) -> Option<Compo
             let pct_unit = unit == "%" || matches!(unit, "percent" | "퍼센트" | "프로");
             let symbolic = unit.contains(['%', '/', '*', '^', '·'])
                 || matches!(unit, "percent" | "퍼센트" | "프로")
-                || crate::units::iso_currency(unit);
+                || crate::units::currency_shape(unit);
             if !symbolic {
                 return None;
             }
@@ -1674,7 +1979,26 @@ impl<'a> Parser<'a> {
             per: inferred_per,
             measure: (lo, hi, mut unit),
             scope,
-        }) = component(trimmed_lit, shape == Shape::Intensive, 0)
+        }) = component(trimmed_lit, shape == Shape::Intensive, 0).or_else(|| {
+            let Event::Statement(st) = self.events.get(stmt_idx)? else {
+                return None;
+            };
+            let mut quotes = st.evidence.iter().filter(|e| {
+                e.stance == Stance::Supports
+                    && e.quote.contains(trimmed_lit)
+                    && contains_bounded_literal(&e.quote, trimmed_lit)
+            });
+            let e = quotes.next()?;
+            if quotes.next().is_some() {
+                return None;
+            }
+            extended(
+                trimmed_lit,
+                shape == Shape::Intensive,
+                Some((metric, &e.quote)),
+            )
+            .or_else(|| scanner_component(trimmed_lit, &e.quote))
+        })
         else {
             self.ingest.rejected_raw_unparseable += 1;
             self.bad_line(
@@ -1713,6 +2037,8 @@ impl<'a> Parser<'a> {
             ),
         };
         if unit == "1"
+            && small_integer(literal).is_none()
+            && !trimmed_lit.ends_with("-fold")
             && let Some(e) = cited
             && let Some(currency) = grounding::currency(self.text, e, literal, metric)
         {
@@ -1816,7 +2142,22 @@ impl<'a> Parser<'a> {
         }
         let ids = self.entity_ids.get(&key)?;
         if ids.len() > 1 {
-            return None;
+            // Preserve H4: refuse ambiguity across distinct entity kinds, but allow
+            // repeated declarations of the exact same (name, kind) with differing context wording.
+            let distinct_kinds: BTreeSet<String> = self
+                .events
+                .iter()
+                .filter_map(|ev| match ev {
+                    Event::Entity(e) if ids.contains(&e.id) => {
+                        let k = e.kind.trim().to_ascii_lowercase();
+                        (k != "unknown").then_some(k)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if distinct_kinds.len() > 1 {
+                return None;
+            }
         }
         ids.first().cloned()
     }
@@ -1840,6 +2181,41 @@ impl<'a> Parser<'a> {
                     e.kind = kind.to_string();
                     self.entity_keys
                         .remove(&(key.clone(), "unknown".into(), context.clone()));
+                    self.entity_keys.insert((key, norm_kind, context));
+                    return;
+                }
+            }
+        }
+        // If an existing entity with the exact same (name, kind) already exists uniquely and
+        // one side omits context (`None`), refine/reuse it instead of spawning a duplicate homonym.
+        if context.is_none() {
+            let same_kind_count = self
+                .entity_keys
+                .iter()
+                .filter(|(k, nk, _)| k == &key && nk == &norm_kind)
+                .count();
+            if same_kind_count == 1 {
+                return;
+            }
+        } else if self
+            .entity_keys
+            .contains(&(key.clone(), norm_kind.clone(), None))
+            && self
+                .entity_keys
+                .iter()
+                .filter(|(k, nk, _)| k == &key && nk == &norm_kind)
+                .count()
+                == 1
+        {
+            for ev in &mut self.events {
+                if let Event::Entity(e) = ev
+                    && e.name.to_lowercase() == key
+                    && e.kind.eq_ignore_ascii_case(&norm_kind)
+                    && e.context.is_none()
+                {
+                    e.context = context.clone();
+                    self.entity_keys
+                        .remove(&(key.clone(), norm_kind.clone(), None));
                     self.entity_keys.insert((key, norm_kind, context));
                     return;
                 }

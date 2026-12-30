@@ -319,7 +319,7 @@ impl Quantity {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MoneyTail<'a> {
     pub multiplier: f64,
-    pub currency: &'static str,
+    pub currency: &'a str,
     pub per: Option<&'a str>,
     pub used: usize,
 }
@@ -335,13 +335,25 @@ fn prefix_currency_code(ch: char) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn iso_currency(word: &str) -> bool {
+pub(crate) fn currency_shape(word: &str) -> bool {
     word.len() == 3
         && word.bytes().all(|b| b.is_ascii_uppercase())
-        && currency_word_code(word).is_some()
+        && atom(word).dim.custom.contains_key(word)
 }
 
-fn currency_word_code(word: &str) -> Option<&'static str> {
+pub(crate) fn iso_currency(word: &str) -> bool {
+    currency_shape(word) && known_currency(word).is_some()
+}
+
+fn currency_word_code(word: &str) -> Option<&str> {
+    if currency_shape(word) {
+        Some(word)
+    } else {
+        known_currency(word)
+    }
+}
+
+fn known_currency(word: &str) -> Option<&'static str> {
     match word {
         "원" | "KRW" | "₩" => Some("KRW"),
         "달러" | "USD" | "$" => Some("USD"),
@@ -362,16 +374,13 @@ fn currency_word_code(word: &str) -> Option<&'static str> {
 
 /// `JPY 5.7T` -> `("JPY", "5.7T")`; a sign may follow the code. `before` is the text left of `s`.
 /// Only upper-case ISO codes count, and never the quote currency of a pair (`USD/JPY 157.0`).
-fn strip_code_prefix<'a>(before: &str, s: &'a str) -> Option<(&'static str, &'a str)> {
+fn strip_code_prefix<'a>(before: &str, s: &'a str) -> Option<(&'a str, &'a str)> {
     if before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '/' | '_')) {
         return None;
     }
-    let iso = |w: &str| {
-        w.bytes()
-            .all(|b| b.is_ascii_uppercase())
-            .then(|| currency_word_code(w))
-            .flatten()
-    };
+    fn iso(w: &str) -> Option<&str> {
+        currency_shape(w).then_some(w)
+    }
     let code = iso(s.get(..3)?)?;
     // `USD JPY 157.0`, `USD-JPY 157.0`: a rate. `100 USD JPY 5B` lists two amounts.
     if let Some(head) = before.strip_suffix([' ', '\u{a0}', '-'])
@@ -385,6 +394,11 @@ fn strip_code_prefix<'a>(before: &str, s: &'a str) -> Option<(&'static str, &'a 
         return None;
     }
     let rest = &s[3..];
+    // A new code needs a token boundary. In particular an identifier
+    // with a hyphen is not a prefixed negative amount.
+    if !iso_currency(code) && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
     let rest = rest.strip_prefix([' ', '\u{a0}']).unwrap_or(rest);
     let digits = rest.strip_prefix(['+', '-']).unwrap_or(rest);
     digits
@@ -393,7 +407,7 @@ fn strip_code_prefix<'a>(before: &str, s: &'a str) -> Option<(&'static str, &'a 
 }
 
 /// The ISO code written directly before the number at `number`, with the byte where it starts.
-pub(crate) fn code_before(text: &str, number: usize) -> Option<(usize, &'static str)> {
+pub(crate) fn code_before(text: &str, number: usize) -> Option<(usize, &str)> {
     let head = text.get(..number)?;
     let head = head.strip_suffix([' ', '\u{a0}']).unwrap_or(head);
     let start = head.len().checked_sub(3)?;
@@ -528,7 +542,7 @@ pub fn money_tail<'a>(
 
 /// [`money_tail`] for a currency already resolved from a symbol or an ISO code.
 fn money_tail_in<'a>(
-    pref: Option<&'static str>,
+    pref: Option<&'a str>,
     rest: &'a str,
 ) -> Result<Option<MoneyTail<'a>>, UnitError> {
     let trimmed_len = rest.len() - rest.trim_start().len();
@@ -866,7 +880,108 @@ fn parse_point(raw: &str) -> Result<Point, UnitError> {
     // like `500glorp` or `2024-05-01` are rejected instead of inventing custom units.
     let glued = !after.is_empty() && !after.starts_with(char::is_whitespace);
     let bad = || UnitError::Parse(raw.into());
-    let (unit, divisor) = canonical_unit(after).ok_or_else(bad)?;
+    // A hyphen may join a quantity to a duration word. Never eat the start
+    // of a range, a negative sign, or an arbitrary identifier after a number.
+    let duration = after.strip_prefix('-').filter(|t| {
+        t.len() >= 2
+            && t.chars().all(char::is_alphabetic)
+            && atom(&t.to_ascii_lowercase()).dim == atom("s").dim
+    });
+    let modified_count = if !glued {
+        let words: Vec<_> = after.split_whitespace().collect();
+        (words.len() == 2
+            && words
+                .iter()
+                .all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphabetic()))
+            && words[0].bytes().all(|b| b.is_ascii_lowercase())
+            && !matches!(
+                words[0],
+                "per"
+                    | "of"
+                    | "to"
+                    | "vs"
+                    | "from"
+                    | "in"
+                    | "at"
+                    | "by"
+                    | "for"
+                    | "over"
+                    | "under"
+                    | "times"
+                    | "million"
+                    | "billion"
+                    | "thousand"
+            )
+            && !matches!(
+                words[1],
+                "per"
+                    | "of"
+                    | "to"
+                    | "vs"
+                    | "from"
+                    | "in"
+                    | "at"
+                    | "by"
+                    | "for"
+                    | "over"
+                    | "under"
+                    | "times"
+                    | "million"
+                    | "billion"
+                    | "thousand"
+            )
+            && !prose_unit(words[0])
+            && !scale_word(words[0])
+            && words.iter().all(|w| {
+                crate::extract::small_integer(w).is_none()
+                    && !matches!(
+                        *w,
+                        "and"
+                            | "or"
+                            | "not"
+                            | "is"
+                            | "are"
+                            | "was"
+                            | "were"
+                            | "as"
+                            | "with"
+                            | "on"
+                            | "out"
+                            | "than"
+                            | "less"
+                            | "more"
+                            | "about"
+                            | "up"
+                            | "down"
+                            | "total"
+                            | "percent"
+                            | "percentage"
+                            | "only"
+                            | "each"
+                    )
+            })
+            && !words[0].eq_ignore_ascii_case("metric")
+            && !matches!(words[1].to_ascii_lowercase().as_str(), "unit" | "units")
+            && crate::balance::count_noun(words[1]))
+        .then(|| words[1].to_ascii_lowercase())
+    } else {
+        None
+    };
+    let (unit, divisor) = if let Some(t) = duration {
+        (t.to_ascii_lowercase(), 1.)
+    } else if !glued && let Some((_, time)) = qualified_duration(after) {
+        (time.to_owned(), 1.)
+    } else if !glued
+        && let Some(den) = after.trim().strip_prefix("per ")
+        && den.bytes().all(|b| b.is_ascii_alphabetic())
+        && prose_unit(den)
+    {
+        (format!("1/{den}"), 1.)
+    } else if let Some(unit) = modified_count {
+        (unit, 1.)
+    } else {
+        canonical_unit(after).ok_or_else(bad)?
+    };
     if glued && !prose_unit(&unit) {
         return Err(bad());
     }
@@ -878,6 +993,26 @@ fn parse_point(raw: &str) -> Result<Point, UnitError> {
         unit: (!unit.is_empty()).then_some(unit),
         compound: false,
     })
+}
+
+/// An explicit duration with a modifier that does not alter the time scale.
+/// Keep the modifier in the measurement's basis. Working days and calendar
+/// months do not have a fixed length and cannot use this production.
+pub(crate) fn qualified_duration(after: &str) -> Option<(&str, &str)> {
+    let (modifier, tail) = after.trim().split_once(char::is_whitespace)?;
+    let unit = tail.trim_start();
+    match unit {
+        "day" | "days" | "week" | "weeks" if modifier.eq_ignore_ascii_case("calendar") => {
+            Some((modifier, unit))
+        }
+        "second" | "seconds" | "minute" | "minutes" | "hour" | "hours" | "day" | "days"
+        | "week" | "weeks"
+            if modifier.eq_ignore_ascii_case("consecutive") =>
+        {
+            Some((modifier, unit))
+        }
+        _ => None,
+    }
 }
 
 /// The signed number that opens a text, with the currency written before it.
@@ -1234,6 +1369,17 @@ pub(crate) fn scale_word(word: &str) -> bool {
 /// This runs only on literals. [`parse_unit`] keeps reading stored units letter by letter, because
 /// the exact multipliers in `rat` are built from the same spelling.
 fn canonical_unit(raw: &str) -> Option<(String, f64)> {
+    // A bare "ton" has several meanings. Only the explicit metric spelling
+    // licenses a tonne, with the same exact scale as t.
+    if let Some((first, last)) = raw.trim().split_once(char::is_whitespace)
+        && first.eq_ignore_ascii_case("metric")
+        && matches!(
+            last.trim_start().to_ascii_lowercase().as_str(),
+            "ton" | "tons" | "tonne" | "tonnes"
+        )
+    {
+        return Some(("t".into(), 1.));
+    }
     let mut text = String::with_capacity(raw.len());
     for c in raw.trim().chars() {
         match c {
@@ -1356,7 +1502,31 @@ pub(crate) fn number_prefix(text: &str) -> Option<(f64, usize)> {
             i = j;
         }
     }
-    let value = text[..i].replace(',', "").parse::<f64>().ok()?;
+    let mut value = text[..i].replace(',', "").parse::<f64>().ok()?;
+    if let Some(exponent) = text[i..]
+        .trim_start()
+        .strip_prefix('×')
+        .and_then(|tail| tail.trim_start().strip_prefix("10^"))
+    {
+        if text[..i].contains(['e', 'E']) {
+            return None;
+        }
+        let digits = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+        let rest = digits.trim_start_matches(|c: char| c.is_ascii_digit());
+        if rest.len() == digits.len()
+            || rest.starts_with(['.', '^']) && rest[1..].starts_with(|c: char| c.is_ascii_digit())
+        {
+            return None;
+        }
+        let power = &exponent[..exponent.len() - rest.len()];
+        if power.parse::<i32>().ok()?.unsigned_abs() > 36 {
+            return None;
+        }
+        value = format!("{}e{power}", text[..i].replace(',', ""))
+            .parse()
+            .ok()?;
+        i = text.len() - rest.len();
+    }
     value.is_finite().then_some((value, i))
 }
 
@@ -1374,6 +1544,7 @@ pub(crate) fn prose_unit(raw: &str) -> bool {
             let name = word.split('^').next().unwrap_or_default();
             !name.is_empty()
                 && (atom(name).dim.custom.is_empty()
+                    || currency_shape(name)
                     || matches!(
                         name,
                         "$" | "€"
@@ -1645,7 +1816,14 @@ pub fn extract_measures(text: &str) -> Vec<Measure> {
 
 /// Structured observations win over a repeated rendering in the sentence.
 pub fn observations(st: &crate::model::Statement) -> Vec<Measure> {
-    let parsed = extract_measures(&st.text);
+    observations_from(st, extract_measures(&st.text))
+}
+
+// Reuse the text scan across observers. The qualifiers still belong to this statement.
+pub(crate) fn observations_from(
+    st: &crate::model::Statement,
+    parsed: Vec<Measure>,
+) -> Vec<Measure> {
     let Some(unit) = st.qualifiers.get("unit").filter(|u| !u.trim().is_empty()) else {
         return parsed;
     };
@@ -1707,6 +1885,31 @@ pub fn observations(st: &crate::model::Statement) -> Vec<Measure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn modified_counts_keep_only_the_head() {
+        for (value, head) in [
+            ("31 filtered items", "items"),
+            ("18 active members", "members"),
+        ] {
+            let crate::model::CellValue::Measure { unit, .. } = parse_measure(value).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(unit.as_deref(), Some(head));
+        }
+        for text in [
+            "18 active units",
+            "30.0 metric units",
+            "12 in total",
+            "3 of 5",
+            "5 percent points",
+            "500glorp",
+            "3 active kg",
+        ] {
+            assert!(parse_measure(text).is_err(), "{text}");
+        }
+    }
+
     #[test]
     fn dimensions_and_intervals() {
         let i = Interval::new(-2., 3.).unwrap();

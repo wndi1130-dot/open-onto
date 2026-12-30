@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Slot {
     pub entity: EntityId,
+    pub record: Option<String>,
     pub metric: String,
     /// Exact period key, or empty for an atemporal reading.
     pub period: String,
@@ -29,22 +30,38 @@ pub(crate) struct Slot {
     pub dim: Dim,
 }
 
+impl Slot {
+    /// Coordinates other than entity and dimension, for cross-entity rollups.
+    pub(crate) fn same_definition(&self, other: &Self) -> bool {
+        self.period == other.period
+            && self.metric == other.metric
+            && self.basis == other.basis
+            && self.net_of == other.net_of
+            && self.kind == other.kind
+            && self.per == other.per
+            && self.arm == other.arm
+            && self.cohort == other.cohort
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Reading<'a> {
     pub m: &'a Measurement,
+    pub role: crate::role::Role,
     pub exact: Option<crate::rat::BoxQ>,
     pub coarse: Option<crate::rat::BoxQ>,
     /// Rounding interval in canonical units.
     pub value: Interval,
     /// Denominator as the source writes it; [`Slot::per`] may use an acronym.
     pub shown_per: String,
-    pub topic: BTreeSet<String>,
+    pub numerator: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Index<'a> {
     pub placed: BTreeMap<&'a MeasurementId, Placed>,
     pub slots: BTreeMap<Slot, Vec<Reading<'a>>>,
+    pub limits: BTreeMap<Slot, Vec<Reading<'a>>>,
     /// Undated specifications of a metric that also has dated readings, each with a stated basis.
     /// They are compared with nothing and only show that two bases exist (nameplate, audited).
     pub nameplates: BTreeMap<Slot, Vec<Reading<'a>>>,
@@ -96,18 +113,31 @@ pub(crate) enum Place {
 pub(crate) struct Placed {
     pub home: Home,
     pub place: Place,
+    pub binding: crate::role::Binding,
 }
 
 /// Canonical rounding interval and dimension of a record.
 fn canonical_value(m: &Measurement, q: &Quotient) -> Result<(Interval, Dim), units::UnitError> {
-    let u = units::parse_unit(q.effective_unit(m))?;
+    canonical_component(
+        m,
+        q.effective_unit(m),
+        if m.lo == m.hi { component(m) } else { None },
+    )
+}
+
+fn component(m: &Measurement) -> Option<&str> {
+    crate::extract::literal_component(&m.raw, matches!(m.kind, QuantityKind::Intensive { .. }))
+        .map(|p| p.0)
+}
+
+fn canonical_component(
+    m: &Measurement,
+    unit: &str,
+    literal: Option<&str>,
+) -> Result<(Interval, Dim), units::UnitError> {
+    let u = units::parse_unit(unit)?;
     let iv = if m.lo == m.hi {
-        let literal = crate::extract::literal_component(
-            &m.raw,
-            matches!(m.kind, QuantityKind::Intensive { .. }),
-        )
-        .map_or(m.raw.as_str(), |p| p.0);
-        units::literal_interval(literal, m.lo)?
+        units::literal_interval(literal.unwrap_or(&m.raw), m.lo)?
     } else {
         Interval::new(m.lo, m.hi)?
     };
@@ -116,36 +146,59 @@ fn canonical_value(m: &Measurement, q: &Quotient) -> Result<(Interval, Dim), uni
 
 /// The document a statement comes from, if there is exactly one.
 pub(crate) fn only_source(st: &Statement) -> Option<&SourceId> {
-    let mut ids: BTreeSet<&SourceId> = st
+    let mut ids = st
         .evidence
         .iter()
         .filter(|e| e.stance == Stance::Supports)
-        .map(|e| &e.source)
-        .collect();
-    ids.pop_first().filter(|_| ids.is_empty())
+        .map(|e| &e.source);
+    let first = ids.next()?;
+    ids.all(|id| id == first).then_some(first)
 }
 
 /// Does the clause of the number say that something moved ("up 8% year over year")? Then it has a
 /// period even if none is written. `up to 700 W` is a limit, not a move.
-fn moves(m: &Measurement, st: &Statement) -> bool {
-    let says = |t: &str| {
-        let low = t.split_whitespace().collect::<Vec<_>>().join(" ");
-        states_change(&format!(" {low} ").to_lowercase().replace(" up to ", " "))
-    };
-    let quotes = st.evidence.iter().filter(|e| e.stance == Stance::Supports);
-    let texts: Vec<&str> = quotes.map(|e| e.quote.as_str()).collect();
-    let own: Vec<&str> = texts
-        .iter()
-        .flat_map(|q| own_clauses(q, &m.raw).into_iter().map(|c| &q[c]))
-        .collect();
-    if own.is_empty() {
-        texts.into_iter().chain([st.text.as_str()]).any(says)
-    } else {
-        own.into_iter().any(says)
+#[derive(Default)]
+struct Motion<'a> {
+    // None means the literal was absent from this quote. Only when all
+    // quotes miss it may the whole statement be used as a fallback.
+    own: BTreeMap<(&'a str, &'a str), Option<bool>>,
+}
+
+impl<'a> Motion<'a> {
+    fn moves(&mut self, m: &'a Measurement, st: &'a Statement) -> bool {
+        let says = |t: &str| {
+            let low = t.split_whitespace().collect::<Vec<_>>().join(" ");
+            states_change(&format!(" {low} ").to_lowercase().replace(" up to ", " "))
+        };
+        let quotes = || {
+            st.evidence
+                .iter()
+                .filter(|e| e.stance == Stance::Supports)
+                .map(|e| e.quote.as_str())
+        };
+        let mut found = false;
+        for q in quotes() {
+            if let Some(moving) = *self.own.entry((q, &m.raw)).or_insert_with(|| {
+                let own = own_clauses(q, &m.raw);
+                (!own.is_empty()).then(|| own.into_iter().any(|c| says(&q[c])))
+            }) {
+                if moving {
+                    return true;
+                }
+                found = true;
+            }
+        }
+        !found && quotes().chain([st.text.as_str()]).any(says)
     }
 }
 
-fn place_of(m: &Measurement, st: &Statement, home: &Home, info: PeriodInfo) -> Place {
+fn place_of<'a>(
+    m: &'a Measurement,
+    st: &'a Statement,
+    home: &Home,
+    info: PeriodInfo,
+    motion: &mut Motion<'a>,
+) -> Place {
     if !m.period_grounded {
         return Place::Skipped;
     }
@@ -155,7 +208,7 @@ fn place_of(m: &Measurement, st: &Statement, home: &Home, info: PeriodInfo) -> P
         (Some(PeriodVia::Atemporal), _) => {
             if home.definition.kind == "flow"
                 || base_period(&home.definition.per).is_some()
-                || moves(m, st)
+                || motion.moves(m, st)
             {
                 Place::Skipped
             } else {
@@ -172,14 +225,24 @@ fn place_of(m: &Measurement, st: &Statement, home: &Home, info: PeriodInfo) -> P
 /// a single dated reading anywhere proves that a metric changes over time.
 pub(crate) fn place<'a>(s: &'a State, q: &Quotient) -> BTreeMap<&'a MeasurementId, Placed> {
     let mut out = BTreeMap::new();
+    let mut phrases = crate::quotient::PhraseCache::default();
+    let mut motion = Motion::default();
+    let digit_parents = crate::role::digit_parent_entities(s);
     for m in s.measurements.values() {
         if within(s, &m.statement, None)
             && let Some(st) = s.statements.get(&m.statement)
         {
             let info = m.period_info();
-            let home = q.home(s, m, &info);
-            let place = place_of(m, st, &home, info);
-            out.insert(&m.id, Placed { home, place });
+            let home = q.home(s, m, &info, &mut phrases);
+            let place = place_of(m, st, &home, info, &mut motion);
+            out.insert(
+                &m.id,
+                Placed {
+                    home,
+                    place,
+                    binding: crate::role::bind_with_parents(s, st, m, &digit_parents),
+                },
+            );
         }
     }
 
@@ -198,7 +261,7 @@ pub(crate) fn place<'a>(s: &'a State, q: &Quotient) -> BTreeMap<&'a MeasurementI
         &'k str,
     );
     let mut undated = BTreeMap::<Key<'_>, Vec<(&Measurement, Interval)>>::new();
-    for m in s.measurements.values() {
+    for m in s.measurements.values().filter(|m| m.period_grounded) {
         let Some(p) = out.get(&m.id) else { continue };
         let Some(st) = s.statements.get(&m.statement) else {
             continue;
@@ -213,11 +276,12 @@ pub(crate) fn place<'a>(s: &'a State, q: &Quotient) -> BTreeMap<&'a MeasurementI
             Place::Dated(key) => (headed, key.as_str()),
             Place::Unstated => (!crate::horizon::dates_itself(st), ""),
             // "Up 8%" next to a level is no second row.
-            Place::Skipped => (!moves(m, st), ""),
+            Place::Skipped => (!motion.moves(m, st), ""),
             _ => (true, ""),
         };
-        if m.period_grounded
-            && shared
+        if shared
+            && p.binding.equality()
+            && p.binding.role.record().is_none()
             && let Some(source) = only_source(st)
             && let Ok((value, dim)) = canonical_value(m, q)
         {
@@ -303,11 +367,16 @@ impl<'a> Index<'a> {
             if !within(s, &m.statement, scope) {
                 continue;
             }
-            let Some(Placed { home, place }) = out.placed.get(&m.id).cloned() else {
+            let Some(Placed {
+                home,
+                place,
+                binding,
+            }) = out.placed.get(&m.id)
+            else {
                 continue;
             };
             let (period, nameplate) = match place {
-                Place::Dated(key) => (key, false),
+                Place::Dated(key) => (key.clone(), false),
                 Place::Atemporal => (String::new(), false),
                 Place::Nameplate => {
                     out.skipped_period += 1;
@@ -331,7 +400,7 @@ impl<'a> Index<'a> {
                 per,
                 arm,
                 cohort,
-            } = home.definition;
+            } = home.definition.clone();
             let unit = out.quotient.effective_unit(m);
             let key = (
                 m.raw.as_str(),
@@ -341,30 +410,33 @@ impl<'a> Index<'a> {
                 matches!(m.kind, QuantityKind::Intensive { .. }),
             );
             let cached = boxes.entry(key).or_insert_with(|| {
-                let (value, dim) = canonical_value(m, &out.quotient).ok()?;
-                Some((
-                    value,
-                    dim,
-                    crate::rat::BoxQ::measurement(m, unit, false).ok(),
-                    crate::rat::BoxQ::measurement(m, unit, true).ok(),
-                ))
+                let (raw, exact, coarse) = crate::rat::BoxQ::rounding_models(m, unit);
+                let (value, dim) = canonical_component(m, unit, raw).ok()?;
+                Some((value, dim, exact, coarse))
             });
             let Some((value, dim, exact, coarse)) = cached.clone() else {
                 out.skipped_unit += usize::from(!nameplate);
                 continue;
             };
             let value = exact.map_or(value, crate::rat::BoxQ::display_interval);
-            let slots = if nameplate {
+            if binding.role == crate::role::Role::Unresolved {
+                out.skipped_ambiguous += 1;
+                continue;
+            }
+            let slots = if !binding.equality() {
+                &mut out.limits
+            } else if nameplate {
                 &mut out.nameplates
             } else {
                 &mut out.slots
             };
             slots
                 .entry(Slot {
-                    entity: home.entity,
-                    metric: home.metric,
+                    record: binding.role.record(),
+                    entity: home.entity.clone(),
+                    metric: home.metric.clone(),
                     period,
-                    basis: home.basis,
+                    basis: home.basis.clone(),
                     net_of,
                     kind,
                     per,
@@ -374,12 +446,13 @@ impl<'a> Index<'a> {
                 })
                 .or_default()
                 .push(Reading {
+                    role: binding.role.clone(),
                     m,
                     exact,
                     coarse,
                     value,
-                    shown_per: home.shown_per,
-                    topic: home.topic,
+                    shown_per: home.shown_per.clone(),
+                    numerator: home.numerator.clone(),
                 });
         }
         for readings in out.slots.values_mut() {
@@ -408,6 +481,7 @@ impl<'a> Index<'a> {
         entity: &'s EntityId,
     ) -> impl Iterator<Item = (&'s Slot, &'s Vec<Reading<'a>>)> {
         let first = Slot {
+            record: None,
             entity: entity.clone(),
             metric: String::new(),
             period: String::new(),
@@ -451,6 +525,9 @@ pub(crate) fn agreed(readings: &[Reading<'_>]) -> Option<(Interval, Vec<Statemen
 /// `label (period, basis)` for messages.
 pub(crate) fn label(s: &State, slot: &Slot) -> String {
     let mut out = format!("{} {}", causal::name(s, &slot.entity), slot.metric);
+    if let Some(record) = &slot.record {
+        out.push_str(&format!(" [{record}]"));
+    }
     if !slot.net_of.is_empty() {
         let items: Vec<&str> = slot.net_of.iter().map(String::as_str).collect();
         out.push_str(&format!(" net of {}", items.join(" and ")));

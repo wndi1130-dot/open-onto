@@ -547,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn index_mixed_ai_semiconductor() {
+    fn index_mixed_latin_and_hangul() {
         let idx = index_text("AI반도체");
         assert_eq!(idx, "ai 반도 도체 체");
     }

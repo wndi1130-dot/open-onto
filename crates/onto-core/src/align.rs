@@ -726,13 +726,11 @@ fn disjoint(a: &Entry<'_>, b: &Entry<'_>) -> bool {
 }
 
 /// Entity pairs that this vault itself shows to be different: recorded as distinct, linked as
-/// parent and part, listed as parts of one whole, or given different values for one quantity
-/// by one document.
+/// parent and part, or listed as parts of one whole.
 fn distinct_entities(
     s: &State,
     scope: Option<&InquiryId>,
     a: &Analysis<'_>,
-    entries: &[Entry<'_>],
 ) -> BTreeSet<(EntityId, EntityId)> {
     let q = &a.index.quotient;
     let mut out = BTreeSet::new();
@@ -763,27 +761,42 @@ fn distinct_entities(
             }
         }
     }
-    let mut rows = BTreeMap::<_, Vec<&Entry<'_>>>::new();
-    for e in entries {
-        let k = e.slot;
-        if k.period.is_empty() {
+    // Compare distinct labels printed together only within a full definition.
+    // Cross-document disagreement is never a negative label.
+    let mut by_origin = BTreeMap::<_, Vec<_>>::new();
+    for (slot, readings) in &a.index.slots {
+        if slot.period.is_empty() || slot.record.is_some() {
             continue;
         }
-        rows.entry((
-            e.source, &k.metric, &k.period, k.kind, &k.dim, &k.basis, &k.net_of, &k.per,
-        ))
-        .or_default()
-        .push(e);
+        let mut shape = slot.clone();
+        shape.entity = EntityId(String::new());
+        for reading in readings {
+            let Some(doc) = s
+                .statements
+                .get(&reading.m.statement)
+                .and_then(quantity::only_source)
+            else {
+                continue;
+            };
+            let (Some(fine), Some(stressed)) = (reading.exact, reading.coarse) else {
+                continue;
+            };
+            by_origin
+                .entry((doc, shape.clone()))
+                .or_default()
+                .push((&slot.entity, fine, stressed));
+        }
     }
-    for group in rows.values() {
-        for (i, x) in group.iter().enumerate() {
-            for y in &group[i + 1..] {
-                if disjoint(x, y) {
-                    add(&x.slot.entity, &y.slot.entity);
+    for rows in by_origin.values() {
+        for (i, &(x, p, r)) in rows.iter().enumerate() {
+            for &(y, q, t) in &rows[..i] {
+                if p.meet(q) == Ok(None) && r.meet(t) == Ok(None) {
+                    add(x, y);
                 }
             }
         }
     }
+    out.retain(|(x, y)| positive_screen(s, x, y));
     let same: BTreeSet<_> = entity_anchors(s, scope, &a.index)
         .iter()
         .map(|e| ordered(&e.left, &e.right))
@@ -807,7 +820,11 @@ fn entity_decoys<'a>(
             let (target, other) = left
                 .iter()
                 .flat_map(|x| right.iter().map(move |y| (*x, *y)))
-                .filter(|(x, y)| x.slot.dim == y.slot.dim && x.statement != y.statement)
+                .filter(|(x, y)| {
+                    x.slot.dim == y.slot.dim
+                        && x.slot.period == y.slot.period
+                        && x.statement != y.statement
+                })
                 .min_by_key(|(x, y)| {
                     (
                         x.slot.metric != y.slot.metric,
@@ -891,7 +908,7 @@ fn provenance_decoys<'a>(
                 e.slot.dim == leg.slot.dim
                     && e.slot.kind == leg.slot.kind
                     && e.slot.entity != p.target.slot.entity
-                    && !identity_candidate(s, &e.slot.entity, &p.target.slot.entity)
+                    && !is_identity_candidate(s, &e.slot.entity, &p.target.slot.entity)
             }) {
                 let mut others = p.others.clone();
                 others[at] = e;
@@ -964,16 +981,14 @@ struct Entry<'a> {
     quote: String,
 }
 
-fn identity_candidate(s: &State, a: &EntityId, b: &EntityId) -> bool {
-    let (Some(x), Some(y)) = (s.entities.get(a), s.entities.get(b)) else {
+pub(crate) fn is_identity_candidate(s: &State, a: &EntityId, b: &EntityId) -> bool {
+    if !positive_screen(s, a, b) {
         return false;
-    };
-    let known = |v: &str| !matches!(v.trim(), "" | "unknown");
+    }
     let pair = |l: &EntityId, r: &EntityId| l == a && r == b || l == b && r == a;
-    if known(&x.kind) && known(&y.kind) && !x.kind.eq_ignore_ascii_case(&y.kind)
-        || s.identities
-            .values()
-            .any(|i| pair(&i.a, &i.b) && i.relation == IdentityRelation::DistinctFrom)
+    if s.identities
+        .values()
+        .any(|i| pair(&i.a, &i.b) && i.relation == IdentityRelation::DistinctFrom)
         || s.links.values().any(|l| {
             pair(&l.src, &l.dst)
                 && matches!(
@@ -982,6 +997,18 @@ fn identity_candidate(s: &State, a: &EntityId, b: &EntityId) -> bool {
                 )
         })
     {
+        return false;
+    }
+    true
+}
+
+// Freeze lexical eligibility independently of the negative label.
+fn positive_screen(s: &State, a: &EntityId, b: &EntityId) -> bool {
+    let (Some(x), Some(y)) = (s.entities.get(a), s.entities.get(b)) else {
+        return false;
+    };
+    let known = |v: &str| !matches!(v.trim(), "" | "unknown");
+    if known(&x.kind) && known(&y.kind) && !x.kind.eq_ignore_ascii_case(&y.kind) {
         return false;
     }
     let mut common = false;
@@ -1180,7 +1207,7 @@ fn tasks(s: &State, scope: Option<&InquiryId>, a: &Analysis<'_>) -> Result<Vec<T
         }
     }
     let mut out = BTreeMap::new();
-    let distinct = distinct_entities(s, scope, a, &entries);
+    let distinct = distinct_entities(s, scope, a);
     let mut composite = Vec::new();
     let bridges = quantity::bridge_candidates(index, true);
     for item in report.items {
@@ -1308,7 +1335,7 @@ fn tasks(s: &State, scope: Option<&InquiryId>, a: &Analysis<'_>) -> Result<Vec<T
                     right: entity_b.0.clone(),
                     target,
                     others: vec![other],
-                    negative_control: !identity_candidate(s, &entity_a, &entity_b)
+                    negative_control: !is_identity_candidate(s, &entity_a, &entity_b)
                         || distinct.contains(&ordered(&entity_a, &entity_b)),
                 }
             }
@@ -1318,6 +1345,42 @@ fn tasks(s: &State, scope: Option<&InquiryId>, a: &Analysis<'_>) -> Result<Vec<T
             out.insert(task.prompt.task_id.clone(), task);
             if pair.relation == BasisIsProvenance {
                 composite.push(pair);
+            }
+        }
+    }
+    // Near misses only contain plausible identities. A vault with no such
+    // prompt can still exercise the blind abstention check. Try one reference
+    // per comparable metric, without constructing a grid of unrelated pairs.
+    // Both choices are controls, never licenses for a SameEntity claim.
+    if !out.values().any(|t| t.prompt.relation == SameEntity) {
+        let mut first = BTreeMap::new();
+        for other in &entries {
+            let slot = other.slot;
+            if slot.period.is_empty() {
+                continue;
+            }
+            let target = *first
+                .entry((&slot.period, &slot.dim, &slot.metric))
+                .or_insert(other);
+            let (left, right) = (&target.slot.entity, &slot.entity);
+            if left == right
+                || target.statement == other.statement
+                || target.quote == other.quote
+                || is_identity_candidate(s, left, right)
+            {
+                continue;
+            }
+            let control = Pair {
+                relation: SameEntity,
+                left: left.0.clone(),
+                right: right.0.clone(),
+                target,
+                others: vec![other],
+                negative_control: true,
+            };
+            if let Some(task) = control.task(&seed, &entries)? {
+                out.insert(task.prompt.task_id.clone(), task);
+                break;
             }
         }
     }
@@ -1577,6 +1640,97 @@ pub(crate) struct EntityAnchor {
     pub evidence: Vec<StatementId>,
 }
 
+/// Inventory full heads before the letter/digit identifier screen. Keep
+/// all endings as alternatives, even ones that cannot license an anchor.
+fn suffix_pairs<'a>(s: &'a State, index: &'a Index<'_>) -> Vec<Vec<&'a EntityId>> {
+    let mut heads = BTreeMap::<String, Vec<&Entity>>::new();
+    let mut endings = BTreeMap::<String, Vec<(&Entity, &str)>>::new();
+    for e in s.entities.values() {
+        let name = e.name.trim();
+        if let Some((head, tail)) = name.strip_suffix(')').and_then(|v| v.rsplit_once('(')) {
+            endings
+                .entry(head.trim().to_owned())
+                .or_default()
+                .push((e, tail.trim()));
+        } else if !name.contains(['(', ')']) && !name.is_empty() {
+            heads.entry(name.to_owned()).or_default().push(e);
+        }
+    }
+    let mut pairs = Vec::new();
+    for (name, forms) in endings {
+        let Some(bare_list) = heads.get(&name) else {
+            continue;
+        };
+        let codes: BTreeSet<&str> = forms.iter().map(|(_, c)| *c).collect();
+        if codes.len() != 1 {
+            continue;
+        }
+        let Some(&code) = codes.iter().next() else {
+            continue;
+        };
+        let letters = code.bytes().all(|b| b.is_ascii_uppercase());
+        if !(3..=8).contains(&code.len())
+            || !code.bytes().any(|b| b.is_ascii_uppercase())
+            || !code
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            || qualifier_word(&code.to_lowercase())
+            || code.bytes().all(|b| matches!(b, b'I' | b'V' | b'X'))
+        {
+            continue;
+        }
+        if !letters {
+            let direct_witness = bare_list.iter().any(|bare| {
+                bare.external_ids.values().any(|v| v.trim() == code)
+                    || bare.aliases.iter().any(|a| a.trim() == code)
+            });
+            let co_printed = !direct_witness && {
+                let full_printed = format!("{name} ({code})");
+                s.statements.values().any(|st| {
+                    let has_full = st.text.contains(&full_printed)
+                        || st
+                            .evidence
+                            .iter()
+                            .any(|ev| ev.quote.contains(&full_printed));
+                    has_full
+                        && s.statements.values().any(|other| {
+                            let same_src = other
+                                .evidence
+                                .iter()
+                                .any(|o_ev| st.evidence.iter().any(|ev| ev.source == o_ev.source));
+                            same_src
+                                && ((other.text.contains(&name)
+                                    && !other.text.contains(&full_printed))
+                                    || other.evidence.iter().any(|o_ev| {
+                                        o_ev.quote.contains(&name)
+                                            && !o_ev.quote.contains(&full_printed)
+                                    }))
+                        })
+                })
+            };
+            if !direct_witness && !co_printed {
+                continue;
+            }
+        }
+        let bare_roots: BTreeSet<&EntityId> = bare_list
+            .iter()
+            .map(|e| index.quotient.entity(&e.id))
+            .collect();
+        let coded_roots: BTreeSet<&EntityId> = forms
+            .iter()
+            .map(|(e, _)| index.quotient.entity(&e.id))
+            .collect();
+        if bare_roots.len() == 1
+            && coded_roots.len() == 1
+            && let (Some(&a), Some(&b)) = (bare_roots.iter().next(), coded_roots.iter().next())
+            && a != b
+        {
+            pairs.push(vec![a, b]);
+        }
+    }
+    pairs
+}
+
 /// Link names only when the vault offers no competing reading. Any objection inside a family of
 /// names withdraws the whole family, because links are followed transitively.
 pub(crate) fn entity_anchors(
@@ -1633,6 +1787,11 @@ pub(crate) fn entity_anchors(
             groups.push(roots);
         }
     }
+    for pair in suffix_pairs(s, index) {
+        if groups.iter().all(|g| g.iter().all(|id| !pair.contains(id))) {
+            groups.push(pair);
+        }
+    }
     if groups.is_empty() {
         return Vec::new();
     }
@@ -1644,7 +1803,7 @@ pub(crate) fn entity_anchors(
         let clash = roots.iter().enumerate().any(|(i, a)| {
             roots[i + 1..]
                 .iter()
-                .any(|b| apart.contains(&ordered(a, b)) || !identity_candidate(s, a, b))
+                .any(|b| apart.contains(&ordered(a, b)) || !is_identity_candidate(s, a, b))
         });
         if clash {
             continue;
@@ -1690,6 +1849,14 @@ fn recorded_apart(
         out.insert(ordered(q.entity(a), q.entity(b)));
     }
     let parts = quantity::partitions(s, None, q);
+    for family in parts.values() {
+        let present: Vec<_> = family.iter().filter(|id| wanted.contains(*id)).collect();
+        for (i, a) in present.iter().enumerate() {
+            for b in &present[..i] {
+                out.insert(ordered(a, b));
+            }
+        }
+    }
     for &whole in wanted {
         let mut seen = BTreeSet::new();
         let mut stack = vec![whole];
@@ -2031,6 +2198,9 @@ pub struct OverlayReport {
     pub provenance_shifts: Vec<ProvenanceShift>,
     /// Admitted model choices. Layer-0 anchors are listed separately.
     pub applied: Vec<String>,
+    /// Selection evidence is never included in the independent check count.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub spent_closures: Vec<SpentTicket>,
     pub layer0_anchors_count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub layer0_anchors: Vec<BridgeClaim>,
@@ -2066,7 +2236,7 @@ fn conflicting_choices(s: &State, (a, left): Accepted<'_>, (b, right): Accepted<
         return false;
     }
     if a.relation == SameEntity && a.left == b.left && a.right != b.right {
-        return !identity_candidate(s, &EntityId(a.right.clone()), &EntityId(b.right.clone()));
+        return !is_identity_candidate(s, &EntityId(a.right.clone()), &EntityId(b.right.clone()));
     }
     a.right == b.left || b.right == a.left || a.right == b.right && a.left != b.left
 }
@@ -2104,6 +2274,23 @@ fn project<'a>(base: &Index<'a>, claims: &[Accepted<'_>]) -> (Index<'a>, Premise
             }
             index.slots.entry(dest).or_default().push(row);
         }
+    }
+    // Bounds never become scalar observations, including on a projection.
+    // Move their lookup keys with their subject so a newly applicable
+    // inequality can veto the proposed bridge.
+    for (mut key, rows) in std::mem::take(&mut index.limits) {
+        for &(claim, _) in claims {
+            if claim.relation == SameEntity && key.entity.0 == claim.right {
+                key.entity = EntityId(claim.left.clone());
+                for row in &rows {
+                    premises
+                        .entry(row.m.id.clone())
+                        .or_default()
+                        .insert(claim.id.clone());
+                }
+            }
+        }
+        index.limits.entry(key).or_default().extend(rows);
     }
     (index, premises)
 }
@@ -2171,6 +2358,7 @@ fn conditional(
     texts: &BTreeMap<SourceId, String>,
     base: &Analysis<'_>,
     claims: &[Accepted<'_>],
+    spent: &[SpentTicket],
 ) -> (usize, Vec<Finding>) {
     if claims.is_empty() {
         return (0, Vec::new());
@@ -2233,7 +2421,18 @@ fn conditional(
         f.assumption_cost = u8::try_from(f.assumptions.len()).unwrap_or(u8::MAX);
         true
     });
-    (r.checked, r.findings)
+    // A selected law may have acquired a different label or leg order.
+    // Spend its support, including equivalent replays, before reporting coverage.
+    let consumed = r
+        .rollups
+        .iter()
+        .filter(|law| {
+            spent.iter().any(|ticket| {
+                ticket.measurements == law.measurements || ticket.law.statements == law.statements
+            })
+        })
+        .count();
+    (r.checked.saturating_sub(consumed), r.findings)
 }
 
 /// Apply only anchored choices from the current snapshot. The caller owns
@@ -2317,6 +2516,7 @@ fn overlay(
     let mut seen = BTreeSet::new();
     let mut inputs = BTreeSet::new();
     let mut pooled = BTreeSet::new();
+    let mut nominations = Vec::new();
     for c in claims {
         if c.id.trim().is_empty() || !seen.insert(&c.id) {
             return Err("invalid or duplicate bridge id".into());
@@ -2346,6 +2546,9 @@ fn overlay(
             );
             continue;
         };
+        if c.relation == SameEntity && c.id == task.claim.id && task.is_real() {
+            nominations.push((c, &task.witnesses));
+        }
         // With at least one proven negative per candidate, the multiple-decoy
         // bound decides alone. Fewer decoys fall back to the exact binomial tail.
         if let Some(gate) = gates
@@ -2408,14 +2611,45 @@ fn overlay(
             blocked.insert(c.id.clone(), "joint risk exceeds alpha".into());
         }
     }
-    let applied = active.iter().map(|(c, _)| c.id.clone()).collect();
+    let mut applied: Vec<_> = active.iter().map(|(c, _)| c.id.clone()).collect();
+    let mut spent_closures = Vec::new();
+    if active.is_empty() && !nominations.is_empty() {
+        let trial = Trial {
+            s,
+            scope,
+            texts,
+            base,
+        };
+        // Allocate the rank budget before looking at any candidate's value.
+        let budget = crate::rat::Rat::decimal(&alpha.to_string())
+            .and_then(|a| a.div(crate::rat::Rat::integer(nominations.len() as i128)));
+        if let Ok(level) = budget {
+            let prior: Vec<_> = anchors.iter().map(|a| (&a.claim, &a.witnesses)).collect();
+            let selected: Vec<_> = nominations
+                .into_iter()
+                .filter(|&choice| prior.iter().all(|&a| !conflicting_choices(s, choice, a)))
+                .filter_map(|choice| trial.select(choice, level).map(|ticket| (choice, ticket)))
+                .collect();
+            if !selected.is_empty() && trial.independent(&selected, &prior) {
+                for (choice, ticket) in selected {
+                    blocked.remove(&choice.0.id);
+                    risk_bounds.remove(&choice.0.id);
+                    applied.push(choice.0.id.clone());
+                    active.push(choice);
+                    spent_closures.push(ticket);
+                }
+            }
+        }
+    }
     active.extend(anchors.iter().map(|a| (&a.claim, &a.witnesses)));
-    let (checked, findings) = conditional(s, scope, texts, base, &active);
+    let (checked, findings) = conditional(s, scope, texts, base, &active, &spent_closures);
     let forks = findings
         .iter()
         .map(|f| pack::balance_bundle(s, &base.index, f))
         .collect::<Result<Vec<_>, _>>()?;
-    let after = cost_zero(baseline.iter().chain(&forks))?;
+    let replay = crate::gates::analysis(s, scope, texts)?;
+    let current = pack::bundles_from(s, scope, &replay);
+    let after = cost_zero(current.iter().chain(&forks))?;
     if before != after
         || forks
             .iter()
@@ -2457,6 +2691,7 @@ fn overlay(
         worlds,
         provenance_shifts: shifts(&base.index, Some(&evidence)),
         applied,
+        spent_closures,
         layer0_anchors_count: anchors.len(),
         layer0_anchors: anchors.into_iter().map(|a| a.claim).collect(),
         gates: gates.cloned().unwrap_or_default(),
@@ -2466,4 +2701,496 @@ fn overlay(
         cost0_identical: before == after,
         cost0_sha256: sha256_hex(&before),
     })
+}
+
+/// One selection consumes the whole binding, regardless of leg order or label.
+#[derive(Clone, Debug, Serialize)]
+pub struct SpentTicket {
+    pub bridge_id: String,
+    pub premise_cost: usize,
+    pub law: balance::RollupAccount,
+    pub measurements: BTreeSet<MeasurementId>,
+    pub total_measurements: BTreeSet<MeasurementId>,
+    pub statements: BTreeSet<StatementId>,
+    pub trusted_assumptions: BTreeSet<String>,
+    pub partners: usize,
+    pub knockoff_closures: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ClosureReview {
+    pub ticket: Option<SpentTicket>,
+    pub cost0_sha256: String,
+    pub cost0_identical: bool,
+}
+
+fn exact_closure(law: &balance::RollupAccount) -> bool {
+    law.closed
+        && law.expected_legs > 0
+        && law.checked_legs == law.expected_legs
+        && law.state == balance::RollupState::Balanced
+        && law.residual == crate::rat::BoxQ::ZERO
+        && law.stressed_residual == Some(crate::rat::BoxQ::ZERO)
+        && !law.measurements.is_empty()
+        && !law.total_measurements.is_empty()
+        && !law.statements.is_empty()
+        && !law.closed_under_self_selected_merge
+}
+
+fn rank_passes(k: usize, wins: usize, alpha: crate::rat::Rat) -> bool {
+    use crate::rat::Rat;
+    k > 0
+        && wins <= k
+        && alpha.n > 0
+        && alpha.n < alpha.d
+        && Rat::new(wins as i128 + 1, k as i128 + 1)
+            .and_then(|p| p.cmp_checked(alpha))
+            .is_ok_and(|o| !o.is_gt())
+}
+
+// Equality of the projected columns (even if dual-certified) alone is
+// evidence of consistency. The independent license must precede the test.
+fn structural_identity(s: &State, a: &EntityId, b: &EntityId) -> bool {
+    let (Some(x), Some(y)) = (s.entities.get(a), s.entities.get(b)) else {
+        return false;
+    };
+    is_identity_candidate(s, a, b)
+        && (x.external_ids.iter().any(|(k, v)| {
+            !v.trim().is_empty()
+                && y.external_ids
+                    .get(k)
+                    .is_some_and(|u| u.trim().eq_ignore_ascii_case(v.trim()))
+        }) || x.aliases.iter().any(|v| name_key(v) == name_key(&y.name))
+            || y.aliases.iter().any(|v| name_key(v) == name_key(&x.name)))
+}
+
+struct Trial<'a, 's> {
+    s: &'a State,
+    scope: Option<&'a InquiryId>,
+    texts: &'a BTreeMap<SourceId, String>,
+    base: &'a Analysis<'s>,
+}
+
+impl Trial<'_, '_> {
+    // Match the entire counterpart's shape before inspecting any residual.
+    fn partners(&self, left: &EntityId, right: &EntityId) -> Vec<EntityId> {
+        let mut shapes = BTreeMap::<_, Vec<_>>::new();
+        for (slot, rows) in &self.base.index.slots {
+            let mut key = slot.clone();
+            key.entity = left.clone();
+            let keyed = key.record.take().is_some();
+            shapes
+                .entry(&slot.entity)
+                .or_default()
+                .push((key, keyed, rows.len()));
+        }
+        for shape in shapes.values_mut() {
+            shape.sort();
+        }
+        let Some(target) = shapes.get(right) else {
+            return Vec::new();
+        };
+        let mut partners = Vec::new();
+        for (&id, shape) in &shapes {
+            if id != right && id != left && shape == target {
+                partners.push(id.clone());
+            }
+        }
+        partners
+    }
+
+    fn closed(&self, choice: Accepted<'_>) -> Result<Option<balance::RollupAccount>, ()> {
+        let (projected, premises) = project(&self.base.index, &[choice]);
+        let left = EntityId(choice.0.left.clone());
+        let unchanged: BTreeSet<_> = self
+            .base
+            .index
+            .slots
+            .iter()
+            .filter(|(key, _)| key.entity == left)
+            .flat_map(|(_, rows)| rows.iter().map(|r| r.m.id.clone()))
+            .collect();
+        let moved: BTreeSet<_> = premises.into_keys().collect();
+        if unchanged.is_empty() || moved.is_empty() {
+            return Err(());
+        }
+        for rows in projected.slots.values() {
+            for a in rows.iter().filter(|r| unchanged.contains(&r.m.id)) {
+                for b in rows.iter().filter(|r| moved.contains(&r.m.id)) {
+                    for (x, y) in [(a.exact, b.exact), (a.coarse, b.coarse)] {
+                        let (Some(x), Some(y)) = (x, y) else {
+                            return Err(());
+                        };
+                        match x.meet(y) {
+                            Ok(Some(_)) => {}
+                            Ok(None) => return Ok(None),
+                            Err(_) => return Err(()),
+                        }
+                    }
+                }
+            }
+        }
+
+        let (gauge, holes) =
+            crate::conservation::reports(self.s, self.scope, &projected).map_err(|_| ())?;
+        if gauge.skipped_exact > self.base.gauge.skipped_exact
+            || gauge.multi_assumption_suppressed > self.base.gauge.multi_assumption_suppressed
+        {
+            return Err(());
+        }
+        if !gauge.conflicts.is_empty()
+            || holes
+                .findings
+                .iter()
+                .any(|f| !self.base.holes.findings.contains(f))
+            || gauge.bounds.iter().any(|check| {
+                check.status == crate::conservation::BoundStatus::Violated
+                    && !self.base.gauge.bounds.contains(check)
+            })
+        {
+            return Ok(None);
+        }
+        let mut stats = facet::AssumptionStats::default();
+        let report =
+            balance::analyze_subset(self.s, self.scope, &projected, self.texts, &mut stats, None);
+        if report.unknown > 0
+            || stats.multi_assumption_suppressed > 0
+            || report.slots_lost_to_agreement > self.base.balances.slots_lost_to_agreement
+        {
+            return Err(());
+        }
+        if !report.findings.is_empty()
+            || report.rollups.iter().any(|law| {
+                matches!(
+                    law.state,
+                    balance::RollupState::ViolationExact | balance::RollupState::ViolationOverflow
+                )
+            })
+        {
+            return Ok(None);
+        }
+        Ok(report.rollups.into_iter().find(|law| {
+            exact_closure(law)
+                && !unchanged.is_disjoint(&law.measurements)
+                && !moved.is_disjoint(&law.measurements)
+                && !self.base.balances.rollups.iter().any(|prior| {
+                    prior.measurements == law.measurements || prior.statements == law.statements
+                })
+        }))
+    }
+
+    // The entire set must survive joint projection. Removing any bridge
+    // must remove its witness even when all the other bridges remain.
+    fn replay_selection(
+        &self,
+        selected: &[(Accepted<'_>, SpentTicket)],
+        anchors: &[Accepted<'_>],
+    ) -> bool {
+        for omit in 0..=selected.len() {
+            let choices: Vec<_> = selected
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != omit)
+                .map(|(_, (choice, _))| *choice)
+                .chain(anchors.iter().copied())
+                .collect();
+            let (projected, _) = project(&self.base.index, &choices);
+            let mut stats = facet::AssumptionStats::default();
+            let report = balance::analyze_subset(
+                self.s, self.scope, &projected, self.texts, &mut stats, None,
+            );
+            let Ok((gauge, holes)) = crate::conservation::reports(self.s, self.scope, &projected)
+            else {
+                return false;
+            };
+            if report.unknown != 0
+                || !report.findings.is_empty()
+                || stats.multi_assumption_suppressed != 0
+                || report.slots_lost_to_agreement > self.base.balances.slots_lost_to_agreement
+                || !gauge.conflicts.is_empty()
+                || gauge.skipped_exact > self.base.gauge.skipped_exact
+                || holes
+                    .findings
+                    .iter()
+                    .any(|f| !self.base.holes.findings.contains(f))
+                || gauge.bounds.iter().any(|b| {
+                    b.status == crate::conservation::BoundStatus::Violated
+                        && !self.base.gauge.bounds.contains(b)
+                })
+            {
+                return false;
+            }
+            for (i, (_, ticket)) in selected.iter().enumerate() {
+                let closes = report.rollups.iter().any(|law| {
+                    exact_closure(law)
+                        && law.measurements == ticket.measurements
+                        && law.total_measurements == ticket.total_measurements
+                });
+                if closes == (i == omit) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn independent(
+        &self,
+        selected: &[(Accepted<'_>, SpentTicket)],
+        anchors: &[Accepted<'_>],
+    ) -> bool {
+        let mut used = BTreeSet::new();
+        let mut entities = BTreeSet::new();
+        for ((claim, _), ticket) in selected {
+            if !entities.insert(&claim.left) || !entities.insert(&claim.right) {
+                return false;
+            }
+            let roots: BTreeSet<_> = ticket
+                .statements
+                .iter()
+                .filter_map(|id| self.s.statements.get(id))
+                .flat_map(|st| &st.evidence)
+                .filter(|e| e.stance == Stance::Supports)
+                .filter_map(|e| self.s.sources.get(&e.source))
+                .map(|s| &s.text_sha256)
+                .collect();
+            if roots.is_empty() || !used.is_disjoint(&roots) {
+                return false;
+            }
+            used.extend(roots);
+        }
+        if selected.len() == 1 && anchors.is_empty() {
+            return true;
+        }
+        self.replay_selection(selected, anchors)
+    }
+
+    fn select(&self, choice: Accepted<'_>, alpha: crate::rat::Rat) -> Option<SpentTicket> {
+        let (c, witnesses) = choice;
+        let (left, right) = (EntityId(c.left.clone()), EntityId(c.right.clone()));
+        if c.relation != SameEntity
+            || left == right
+            || !structural_identity(self.s, &left, &right)
+            || recorded_apart(self.s, &self.base.index, &BTreeSet::from([&left, &right]))
+                .contains(&ordered(&left, &right))
+            || self.base.balances.unknown > 0
+            || !self.base.balances.findings.is_empty()
+            || !self.base.gauge.conflicts.is_empty()
+            || pack::bundles_from(self.s, self.scope, self.base)
+                .iter()
+                .any(|bundle| {
+                    bundle.kind == pack::BundleKind::Tension && bundle.assumption_cost == 0
+                })
+            || self.base.assumptions.multi_assumption_suppressed > 0
+            || self.base.balances.rollups.iter().any(|law| {
+                matches!(
+                    law.state,
+                    balance::RollupState::ViolationExact | balance::RollupState::ViolationOverflow
+                )
+            })
+        {
+            return None;
+        }
+        let partners = self.partners(&left, &right);
+        if !rank_passes(partners.len(), 0, alpha) {
+            return None;
+        }
+        let mut law = self.closed(choice).ok()??;
+        let mut wins = 0;
+        for id in &partners {
+            let mut test = c.clone();
+            test.right.clone_from(&id.0);
+            if self.closed((&test, witnesses)).ok()?.is_some() {
+                wins += 1;
+            }
+        }
+
+        if !rank_passes(partners.len(), wins, alpha) {
+            return None;
+        }
+        law.closed_under_self_selected_merge = true;
+        let mut trusted_assumptions: BTreeSet<_> = law.premises.iter().cloned().collect();
+        trusted_assumptions.insert(c.id.clone());
+        law.premises = trusted_assumptions.iter().cloned().collect();
+        let mut statements = law.statements.clone();
+        statements.extend(c.evidence_for.iter().cloned());
+        Some(SpentTicket {
+            bridge_id: c.id.clone(),
+            premise_cost: trusted_assumptions.len(),
+            measurements: law.measurements.clone(),
+            total_measurements: law.total_measurements.clone(),
+            statements,
+            trusted_assumptions,
+            law,
+            partners: partners.len(),
+            knockoff_closures: wins,
+        })
+    }
+}
+
+/// Verify one frozen masked nomination on a private projection. A selected
+/// law is evidence for this bridge only and cannot increment CHECKED.
+pub fn verify_by_closure(
+    s: &State,
+    scope: Option<&InquiryId>,
+    texts: &BTreeMap<SourceId, String>,
+    claim: &BridgeClaim,
+    alpha: crate::rat::Rat,
+) -> Result<ClosureReview, String> {
+    if alpha.n <= 0 || alpha.n >= alpha.d {
+        return Err("invalid closure rank level".into());
+    }
+    let base = crate::gates::analysis(s, scope, texts)?;
+    let before = cost_zero(pack::bundles_from(s, scope, &base).iter())?;
+    let available = tasks(s, scope, &base)?;
+    let ticket = available
+        .iter()
+        .find(|t| {
+            t.is_real()
+                && !claim.retracted
+                && claim.evidence_against.is_empty()
+                && claim.id == t.claim.id
+                && t.claim.masked_input_sha256 == claim.masked_input_sha256
+                && t.claim.relation == claim.relation
+                && t.claim.entity == claim.entity
+                && t.claim.left == claim.left
+                && t.claim.right == claim.right
+                && t.claim.evidence_for == claim.evidence_for
+        })
+        .and_then(|t| {
+            Trial {
+                s,
+                scope,
+                texts,
+                base: &base,
+            }
+            .select((claim, &t.witnesses), alpha)
+        });
+    let replay = crate::gates::analysis(s, scope, texts)?;
+    let after = cost_zero(pack::bundles_from(s, scope, &replay).iter())?;
+    if before != after {
+        return Err("closure changed hard witnesses".into());
+    }
+    Ok(ClosureReview {
+        ticket,
+        cost0_sha256: sha256_hex(&before),
+        cost0_identical: true,
+    })
+}
+
+/// Check a numerical equality certificate on an explicitly feasible system
+/// of equalities. This cannot authorize a bridge or produce a SpentTicket.
+pub fn verify_column_consistency(
+    equalities: &[crate::certify::Row],
+    point: &[crate::rat::Rat],
+    weights: &[crate::rat::Rat],
+    left: usize,
+    right: usize,
+) -> crate::rat::Checked<bool> {
+    use crate::{
+        certify,
+        rat::{Rat, Stop},
+    };
+    if left == right
+        || left >= point.len()
+        || right >= point.len()
+        || point.len() > certify::MAX_VARS
+        || equalities.len() > certify::MAX_ROWS
+        || equalities.len() != weights.len()
+        || !weights.iter().all(|w| w.valid())
+    {
+        return Err(Stop::Invalid);
+    }
+    let mut coefficients = vec![Rat::ZERO; point.len()];
+    let mut rhs = Rat::ZERO;
+    for (row, &weight) in equalities.iter().zip(weights) {
+        if !certify::verify_point(point.len(), &row.clone().equality()?, point) {
+            return Ok(false);
+        }
+        for &(column, value) in &row.a {
+            coefficients[column] = coefficients[column].add(value.mul(weight)?)?;
+        }
+        rhs = rhs.add(row.b.mul(weight)?)?;
+    }
+    coefficients[left] = coefficients[left].sub(Rat::ONE)?;
+    coefficients[right] = coefficients[right].add(Rat::ONE)?;
+    Ok(rhs == Rat::ZERO && coefficients.iter().all(|&v| v == Rat::ZERO))
+}
+
+#[cfg(test)]
+mod closure_tests {
+    use super::*;
+    use crate::rat::{BoxQ, Rat};
+
+    #[test]
+    fn b06_infeasible_equalities_and_coincident_samples_are_not_proofs() {
+        use crate::certify::Row;
+        let point = [Rat::ONE, Rat::ONE];
+        let rows = [
+            Row::new(vec![(0, Rat::ONE)], Rat::ONE, 0),
+            Row::new(vec![(1, Rat::ONE)], Rat::ONE, 1),
+        ];
+        let weights = [Rat::ONE, Rat::NEG_ONE];
+        assert_eq!(
+            verify_column_consistency(&rows, &point, &weights, 0, 1),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_column_consistency(&rows, &point, &point, 0, 1),
+            Ok(false)
+        );
+        assert_eq!(
+            verify_column_consistency(&rows, &[Rat::ZERO; 2], &weights, 0, 1),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn b06_rank_is_exact_and_zero_controls_never_pass() {
+        let level = Rat::new(1, 20).unwrap();
+        assert!(rank_passes(19, 0, level));
+        assert!(!rank_passes(18, 0, level));
+        assert!(!rank_passes(19, 1, level));
+        assert!(!rank_passes(0, 0, level));
+        assert!(!rank_passes(19, 0, Rat::ONE));
+    }
+
+    #[test]
+    fn x03_interval_overlap_and_spent_evidence_cannot_certify_equality() {
+        let total = MeasurementId("total".into());
+        let mut law = balance::RollupAccount {
+            title: String::new(),
+            licence: balance::RollupLicence::RecordKeys,
+            state: balance::RollupState::Balanced,
+            checked_legs: 2,
+            expected_legs: 2,
+            closed: true,
+            unit: String::new(),
+            sum: BoxQ::point(Rat::integer(11)),
+            total: BoxQ::point(Rat::integer(11)),
+            residual: BoxQ::ZERO,
+            premises: Vec::new(),
+            record_keys: Vec::new(),
+            closed_under_self_selected_merge: false,
+            measurements: BTreeSet::from([
+                total.clone(),
+                MeasurementId("a".into()),
+                MeasurementId("b".into()),
+            ]),
+            total_measurements: BTreeSet::from([total]),
+            statements: BTreeSet::from([StatementId("source".into())]),
+            stressed_residual: Some(BoxQ::ZERO),
+        };
+        assert!(exact_closure(&law));
+        law.stressed_residual = Some(BoxQ::new(Rat::NEG_ONE, Rat::ONE).unwrap());
+        assert!(!exact_closure(&law));
+        law.stressed_residual = None;
+        assert!(!exact_closure(&law));
+        law.stressed_residual = Some(BoxQ::ZERO);
+        law.closed_under_self_selected_merge = true;
+        assert!(!exact_closure(&law));
+        law.closed_under_self_selected_merge = false;
+        law.closed = false;
+        assert!(!exact_closure(&law));
+    }
 }

@@ -48,6 +48,10 @@ fn store_or_die(dir: &Path) -> Store {
     }
 }
 
+fn reader_or_die(dir: &Path) -> Store {
+    Store::open_existing_readonly(dir).unwrap_or_else(|e| die(EXIT_IO, &e.to_string()))
+}
+
 fn state_or_die(store: &Store) -> State {
     match store.load_state() {
         Ok(s) => s,
@@ -186,8 +190,65 @@ enum TwinsAction {
     },
 }
 
+#[derive(clap::Args, Default)]
+struct Intervention {
+    #[arg(long="do",value_name="VAR=VALUE",conflicts_with_all=["shift","regime"])]
+    set: Option<String>,
+    #[arg(long, value_name = "VAR=DELTA", conflicts_with = "regime")]
+    shift: Option<String>,
+    #[arg(long, value_name = "GUARD=on|off")]
+    regime: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum WorldCmd {
+    /// Check the base, influential sources, structural surprise and witnessed topology.
+    Check {
+        #[arg(long)]
+        inquiry: Option<String>,
+        #[arg(long)]
+        no_jepa: bool,
+    },
+    /// Apply one intervention after the base evaluation.
+    Run {
+        #[arg(long)]
+        inquiry: Option<String>,
+        #[command(flatten)]
+        intervention: Intervention,
+    },
+    /// Print a portable certificate to stdout. No files are written or executed.
+    Export {
+        #[arg(long)]
+        inquiry: Option<String>,
+        #[arg(long,default_value="json",value_parser=["json","rust"])]
+        format: String,
+        #[command(flatten)]
+        intervention: Intervention,
+    },
+    /// Replay a JSON certificate against this committed ledger. Optional intervention pins the query.
+    Verify {
+        #[arg(long)]
+        inquiry: Option<String>,
+        #[arg(long, required = true)]
+        stdin: bool,
+        #[command(flatten)]
+        intervention: Intervention,
+    },
+}
 #[derive(Subcommand)]
 enum Cmd {
+    /// Compile, execute and independently replay a read-only world.
+    World {
+        #[command(subcommand)]
+        command: WorldCmd,
+    },
+    /// Inspect exact structural surprise and optional exploratory ranking hints.
+    Predict {
+        #[arg(long)]
+        inquiry: Option<String>,
+        #[arg(long)]
+        no_jepa: bool,
+    },
     /// Propose number-blind choices or audit and replay a response file in memory.
     Align {
         #[arg(long)]
@@ -252,7 +313,7 @@ enum Cmd {
         /// Decision threshold, e.g. --threshold "closing_inventory >= 300 MWh". Repeat for more.
         #[arg(long = "threshold", allow_hyphen_values = true)]
         thresholds: Vec<String>,
-        /// Omit items already covered by this draft. Prints nothing if nothing is new.
+        /// Audit numeric claims and omit evidence already covered by this draft.
         #[arg(long, value_name = "DRAFT.md")]
         complement: Option<PathBuf>,
         /// Maximum estimated tokens (capped at 600).
@@ -278,6 +339,11 @@ enum Cmd {
         /// Preserve raw quote markdown/table formatting instead of flattening to plain prose.
         #[arg(long)]
         no_equalize: bool,
+        /// Append at most one counterfactual supported by this hand.
+        #[arg(long)]
+        include_derived: bool,
+        #[arg(long)]
+        no_jepa: bool,
     },
     /// Check the mandatory tensions in a pack (exit 5 if unresolved).
     Discharge {
@@ -664,6 +730,18 @@ enum InboxAction {
 }
 
 fn main() {
+    let code = std::thread::Builder::new()
+        .name("onto-main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(real_main)
+        .map_or_else(
+            |_| real_main(),
+            |h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+        );
+    std::process::exit(code);
+}
+
+fn real_main() -> i32 {
     let started = std::time::Instant::now();
     let cli = Cli::parse();
     let dir = cli
@@ -674,14 +752,14 @@ fn main() {
         .lenses
         .or_else(|| std::env::var_os("ONTO_LENSES").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("lenses"));
-    let code = run(&dir, &lenses, cli.json, cli.cmd);
+    let code = run(&dir, &lenses, cli.json, cli.cmd, cli.timing);
     if cli.timing {
         eprintln!("total_ms={:.3}", started.elapsed().as_secs_f64() * 1000.);
     }
-    std::process::exit(code);
+    code
 }
 
-fn run(dir: &Path, lenses: &Path, json: bool, cmd: Cmd) -> i32 {
+fn run(dir: &Path, lenses: &Path, json: bool, cmd: Cmd, timing: bool) -> i32 {
     match cmd {
         Cmd::Init { path } => cmd_init(path.as_deref().unwrap_or(dir), json),
         Cmd::Ask {
@@ -793,8 +871,7 @@ fn run(dir: &Path, lenses: &Path, json: bool, cmd: Cmd) -> i32 {
         } => cmd_support(dir, json, &statement_id, &premises),
         Cmd::Doctor { fill } => cmd_doctor(dir, json, fill),
         Cmd::Mcp { allow_dir, toolset } => {
-            let store = store_or_die(dir);
-            match mcp::run_stdio(&store, allow_dir.as_deref(), &toolset) {
+            match mcp::run_stdio(dir, allow_dir.as_deref(), &toolset) {
                 Ok(()) => EXIT_OK,
                 Err(e) => {
                     eprintln!("error: mcp: {e}");
@@ -807,7 +884,9 @@ fn run(dir: &Path, lenses: &Path, json: bool, cmd: Cmd) -> i32 {
         | Cmd::AuditDraft { .. }
         | Cmd::Drill { .. }
         | Cmd::Branches { .. }) => g3::run(dir, json, reading),
-        accounting @ (Cmd::Conserve { .. }
+        accounting @ (Cmd::World { .. }
+        | Cmd::Predict { .. }
+        | Cmd::Conserve { .. }
         | Cmd::Align { .. }
         | Cmd::Expect { spec: None, .. }
         | Cmd::Twins { .. }
@@ -815,7 +894,7 @@ fn run(dir: &Path, lenses: &Path, json: bool, cmd: Cmd) -> i32 {
         | Cmd::Frontier { .. }
         | Cmd::Vantage { .. }
         | Cmd::Deal { .. }
-        | Cmd::Discharge { .. }) => conserve::run(dir, json, accounting),
+        | Cmd::Discharge { .. }) => conserve::run(dir, json, accounting, timing),
         other => commands::run(dir, other),
     }
 }
@@ -1526,7 +1605,7 @@ fn cmd_search(
     ppr: bool,
     ho: bool,
 ) -> i32 {
-    let store = Store::open_existing(dir).unwrap_or_else(|e| die(EXIT_IO, &e.to_string()));
+    let store = reader_or_die(dir);
     let items = if ho {
         match store.search_ho(query, limit) {
             Ok(v) => v,
@@ -1552,7 +1631,7 @@ fn cmd_search(
 }
 
 fn cmd_show(dir: &Path, json: bool, id: &str) -> i32 {
-    let store = store_or_die(dir);
+    let store = reader_or_die(dir);
     let st = state_or_die(&store);
     let iid = InquiryId(id.to_string());
     if let Some(inq) = st.inquiries.get(&iid) {
@@ -1654,7 +1733,11 @@ fn cmd_show(dir: &Path, json: bool, id: &str) -> i32 {
 // ───────────────────────── inbox ─────────────────────────
 
 fn cmd_inbox(dir: &Path, json: bool, action: Option<InboxAction>) -> i32 {
-    let store = store_or_die(dir);
+    let store = if action.is_some() {
+        store_or_die(dir)
+    } else {
+        reader_or_die(dir)
+    };
     let st = state_or_die(&store);
     match action {
         None => {
@@ -1830,7 +1913,7 @@ fn cmd_whatif(
     sets: &[String],
     weights: &[String],
 ) -> i32 {
-    let store = store_or_die(dir);
+    let store = reader_or_die(dir);
     let st = state_or_die(&store);
     let iid = match require_inquiry(&st, inquiry_id) {
         Ok(v) => v,
@@ -1904,7 +1987,7 @@ fn cmd_verify(
     strict: bool,
     reverify: bool,
 ) -> i32 {
-    let store = store_or_die(dir);
+    let store = reader_or_die(dir);
     let st = state_or_die(&store);
     let scope = match inquiry {
         Some(id) => match require_inquiry(&st, &id) {

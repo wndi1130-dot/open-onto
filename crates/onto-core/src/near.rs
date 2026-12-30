@@ -335,15 +335,43 @@ fn splits(s: &State, a: &Analysis<'_>, items: &mut BTreeSet<NearMissKind>) {
             }
         }
     }
+    // Block on every positive identity signal before running the (more
+    // expensive) vetoes. No cross product between unrelated names.
     let mut seen = BTreeSet::new();
     for ((period, dim), entities) in groups {
         if entities.len() == 1 && entities.values().all(|m| m.len() < 2) {
             continue;
         }
         let key = dimension_key(dim);
-        let entities: Vec<_> = entities.into_iter().collect();
-        for (i, (id, metrics)) in entities.iter().enumerate() {
-            let id = *id;
+        let mut blocks = BTreeMap::<_, Vec<_>>::new();
+        for &id in entities.keys() {
+            let Some(e) = s.entities.get(id) else {
+                continue;
+            };
+            let name = crate::quotient::name_key(&e.name);
+            for token in name.split_whitespace().filter(|w| w.chars().count() >= 3) {
+                blocks
+                    .entry((0, "", token.to_owned()))
+                    .or_default()
+                    .push(id);
+            }
+            blocks.entry((1, "", name)).or_default().push(id);
+            for alias in &e.aliases {
+                blocks
+                    .entry((1, "", crate::quotient::name_key(alias)))
+                    .or_default()
+                    .push(id);
+            }
+            for (field, value) in &e.external_ids {
+                if !value.trim().is_empty() {
+                    blocks
+                        .entry((2, field.as_str(), value.trim().to_ascii_lowercase()))
+                        .or_default()
+                        .push(id);
+                }
+            }
+        }
+        for (id, metrics) in entities {
             let metrics: Vec<(&str, &BTreeSet<&SourceId>)> =
                 metrics.iter().map(|(&m, ds)| (m, ds)).collect();
             for (j, &(metric_a, docs_a)) in metrics.iter().enumerate() {
@@ -363,17 +391,24 @@ fn splits(s: &State, a: &Analysis<'_>, items: &mut BTreeSet<NearMissKind>) {
                     }
                 }
             }
-            for &(other, _) in &entities[i + 1..] {
-                if !seen.insert((dim, id, other)) {
-                    continue;
+        }
+        for mut ids in blocks.into_values() {
+            ids.dedup();
+            for (i, &id) in ids.iter().enumerate() {
+                for &other in &ids[i + 1..] {
+                    if !seen.insert((dim, id, other))
+                        || !crate::align::is_identity_candidate(s, id, other)
+                    {
+                        continue;
+                    }
+                    items.insert(EntitySplit {
+                        name_a: crate::causal::name(s, id).to_owned(),
+                        name_b: crate::causal::name(s, other).to_owned(),
+                        entity_a: id.clone(),
+                        entity_b: other.clone(),
+                        shared_dim: key.clone(),
+                    });
                 }
-                items.insert(EntitySplit {
-                    name_a: crate::causal::name(s, id).to_owned(),
-                    name_b: crate::causal::name(s, other).to_owned(),
-                    entity_a: id.clone(),
-                    entity_b: other.clone(),
-                    shared_dim: key.clone(),
-                });
             }
         }
     }
@@ -419,8 +454,7 @@ pub(crate) fn from_analysis(
             unplaced
                 .entry((&p.home.entity, p.home.metric.as_str()))
                 .or_default()
-                .push((kind.clone(), m));
-            items.insert(kind);
+                .push((kind, m));
         }
     }
     let mut rejected = 0usize;
@@ -481,6 +515,7 @@ pub(crate) fn from_analysis(
             }
         }
     }
+    items.extend(unplaced.into_values().flatten().map(|(kind, _)| kind));
     let mut ranked_targets: Vec<_> = ranks
         .into_iter()
         .map(|(id, (kind, r))| CheckabilityTarget {

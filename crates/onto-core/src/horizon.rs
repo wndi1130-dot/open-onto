@@ -84,6 +84,8 @@ pub fn blast_radius(s: &State, loss: &StatementId) -> BTreeSet<StatementId> {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct NumericConflict {
+    #[serde(skip)]
+    pub(crate) sources: [Option<MeasurementId>; 2],
     pub entity: EntityId,
     pub entity_name: String,
     pub metric: String,
@@ -96,6 +98,22 @@ pub struct NumericConflict {
 }
 
 pub(crate) fn normalized(s: &str) -> String {
+    if s.is_ascii() {
+        let mut key = String::with_capacity(s.len());
+        let mut space = false;
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() {
+                if space {
+                    key.push(' ');
+                    space = false;
+                }
+                key.push(char::from(b.to_ascii_lowercase()));
+            } else {
+                space = !key.is_empty();
+            }
+        }
+        return key;
+    }
     s.trim()
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
@@ -162,7 +180,9 @@ fn civil(d: Option<PartialDate>, classes: &mut BTreeSet<String>) -> Option<Parti
     }
 }
 
-fn period(st: &Statement) -> When {
+type DateCache<'a> = BTreeMap<&'a str, Vec<period::DateToken>>;
+
+fn period<'a>(st: &'a Statement, dates: &mut DateCache<'a>) -> When {
     let (start, end) = stated_dates(st);
     let mut classes = BTreeSet::new();
     let mut start = civil(start, &mut classes);
@@ -180,7 +200,9 @@ fn period(st: &Statement) -> When {
     if start.is_none() && end.is_none() {
         // An unambiguous year in prose is useful when no date qualifier survived. `FY2025` names
         // a fiscal year, which starts in another month at every company.
-        let dates = period::date_tokens(&st.text);
+        let dates = dates
+            .entry(st.text.as_str())
+            .or_insert_with(|| period::date_tokens(&st.text));
         let fiscal: BTreeSet<String> = dates
             .iter()
             .filter(|t| t.period.cal() == Cal::Fiscal)
@@ -275,6 +297,7 @@ impl Definition {
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct MeasureKey {
+    record: Option<String>,
     entity: EntityId,
     metric: String,
     dim: crate::units::Dim,
@@ -284,6 +307,7 @@ struct MeasureKey {
     period_class: String,
 }
 struct Observation<'a> {
+    measurement: Option<&'a MeasurementId>,
     st: &'a Statement,
     period: (i64, i64),
     lo: f64,
@@ -320,13 +344,17 @@ fn obs_bounds(raw: Option<&str>, value: f64, scale: f64) -> (f64, f64) {
     (v, v)
 }
 
-fn measurement_period(kind: &QuantityKind, st: &Statement) -> When {
+fn measurement_period<'a>(
+    kind: &QuantityKind,
+    st: &'a Statement,
+    dates: &mut DateCache<'a>,
+) -> When {
     let (from, to) = match kind {
         QuantityKind::Stock { at } | QuantityKind::Intensive { at, .. } => (at, at),
         QuantityKind::Flow { from, to } => (from, to),
     };
     if from.is_none() && to.is_none() {
-        return period(st);
+        return period(st, dates);
     }
     When {
         range: (
@@ -343,7 +371,12 @@ fn measurement_period(kind: &QuantityKind, st: &Statement) -> When {
 }
 
 /// When a typed record holds, or `None` when it may not be compared at all.
-fn record_when(m: &Measurement, st: &Statement, place: &Place) -> Option<When> {
+fn record_when<'a>(
+    m: &Measurement,
+    st: &'a Statement,
+    place: &Place,
+    dates: &mut DateCache<'a>,
+) -> Option<When> {
     match place {
         Place::Dated(key) => Some(match period::parse_key(key) {
             Some(p) if p.period.cal() != Cal::Civil || !p.period.is_calendar() => {
@@ -360,19 +393,19 @@ fn record_when(m: &Measurement, st: &Statement, place: &Place) -> Option<When> {
                     class: String::new(),
                 }
             }
-            _ => measurement_period(&m.kind, st),
+            _ => measurement_period(&m.kind, st, dates),
         }),
         Place::Atemporal => Some(When::class("atemporal".into())),
         // A v3.0 record without any date, read as v3.0 read it.
-        Place::Unstated => Some(measurement_period(&m.kind, st)),
+        Place::Unstated => Some(measurement_period(&m.kind, st, dates)),
         Place::Nameplate | Place::Skipped | Place::Underkeyed => None,
     }
 }
 
 /// If the same product is written twice with different inputs, its explicit
 /// remaining factors identify a common calculation even without an L record.
-/// This is a comparison of inputs, never an inferred SameAs assertion.
-fn product_input(st: &Statement, m: &crate::units::Measure) -> Option<(EntityId, String)> {
+/// Return the end of the first factor to distinguish it from a repeat in prose.
+fn product_input(st: &Statement, m: &crate::units::Measure) -> Option<(EntityId, String, usize)> {
     let (lhs, _) = st.text.split_once('=')?;
     let (prefix, factors) = lhs.split_once(['*', '×'])?;
     if factors.trim().is_empty() {
@@ -392,6 +425,7 @@ fn product_input(st: &Statement, m: &crate::units::Measure) -> Option<(EntityId,
             "× {}",
             factors.split_whitespace().collect::<Vec<_>>().join(" ")
         ),
+        prefix.trim_end().len(),
     ))
 }
 
@@ -427,6 +461,8 @@ pub(crate) fn numeric_conflicts_in(
     let roots = causal::canonical_sources(s);
     let q = &index.quotient;
     let placed = &index.placed;
+    let mut dates = DateCache::new();
+    let mut scans = BTreeMap::new();
     let mut grouped = BTreeMap::<MeasureKey, Vec<Observation<'_>>>::new();
     // Typed records carry the definition of a number. A sentence that repeats the same number
     // must land in the same bucket, so index them by statement and by comparable quantity.
@@ -486,11 +522,23 @@ pub(crate) fn numeric_conflicts_in(
         {
             continue;
         }
-        let obs = units::observations(st);
+        let spanned = scans
+            .entry(st.text.as_str())
+            .or_insert_with(|| units::extract_measures_spanned(&st.text));
+        let obs = units::observations_from(
+            st,
+            spanned
+                .iter()
+                .map(|m| units::Measure {
+                    value: m.value,
+                    unit: m.unit.clone(),
+                })
+                .collect(),
+        );
         if obs.is_empty() {
             continue;
         }
-        let when = period(st);
+        let when = period(st, &mut dates);
         let attr = st
             .qualifiers
             .get("metric")
@@ -501,12 +549,10 @@ pub(crate) fn numeric_conflicts_in(
             .get("basis")
             .map(|b| name_key(b))
             .unwrap_or_default();
-        let product = (obs.len() == 1)
+        let product = (subjects.is_empty() && obs.len() == 1)
             .then(|| product_input(st, &obs[0]))
             .flatten();
-        if subjects.is_empty()
-            && let Some((id, label)) = &product
-        {
+        if let Some((id, label, _)) = &product {
             subjects.insert((id, label));
         }
         if subjects.is_empty() && attr.is_some() {
@@ -532,7 +578,6 @@ pub(crate) fn numeric_conflicts_in(
             if !seen.insert((entity, metric.clone())) {
                 continue;
             }
-            let spanned = units::extract_measures_spanned(&st.text);
             for m in &obs {
                 let Ok(u) = units::parse_unit(&m.unit) else {
                     continue;
@@ -541,13 +586,29 @@ pub(crate) fn numeric_conflicts_in(
                 if !value.is_finite() {
                     continue;
                 }
-                let raw_match = spanned
-                    .iter()
-                    .find(|sp| {
-                        sp.unit == m.unit
-                            && (sp.value - m.value).abs() <= 1e-9 * m.value.abs().max(1.0)
-                    })
-                    .map(|sp| sp.raw.as_str());
+                let mut candidates = spanned.iter().filter(|sp| {
+                    sp.unit == m.unit && (sp.value - m.value).abs() <= 1e-9 * m.value.abs().max(1.0)
+                });
+                let classify = |sp: &units::SpannedMeasure| {
+                    crate::role::classify(
+                        &st.text,
+                        sp.start,
+                        &sp.raw,
+                        &[causal::name(s, entity), &metric],
+                        entity,
+                    )
+                };
+                let occurrence = candidates.next();
+                let raw_match = occurrence.map(|sp| sp.raw.as_str());
+                let repeat = candidates.next();
+                // The only permitted repeat is the same literal as the first factor.
+                if let Some(sp) = repeat
+                    && (product.as_ref().is_none_or(|(_, _, end)| sp.end != *end)
+                        || raw_match != Some(sp.raw.as_str())
+                        || candidates.next().is_some())
+                {
+                    continue;
+                }
                 let (lo, hi) = obs_bounds(raw_match, m.value, u.scale);
                 let names_it =
                     |t: &Measurement| q.entity(&t.entity) == entity && q.key(&t.metric) == metric;
@@ -563,7 +624,33 @@ pub(crate) fn numeric_conflicts_in(
                         })
                         .min_by_key(|(t, _)| !names_it(t))
                 });
+                let binding = if let Some((_, p)) = own {
+                    p.binding.clone()
+                } else if let Some(sp) = occurrence {
+                    classify(sp)
+                } else {
+                    crate::role::Binding {
+                        role: crate::role::Role::Scalar,
+                        op: crate::role::Comparison::Eq,
+                        span: None,
+                    }
+                };
+                if !binding.equality() {
+                    continue;
+                }
+                if let Some(sp) = repeat {
+                    // Both spans must independently assert the same scalar equality.
+                    let factor = classify(sp);
+                    if own.is_some()
+                        || binding.role != crate::role::Role::Scalar
+                        || !factor.equality()
+                        || factor.role != binding.role
+                    {
+                        continue;
+                    }
+                }
                 let mut key = MeasureKey {
+                    record: binding.role.record(),
                     entity: entity.clone(),
                     metric: metric.clone(),
                     dim: u.dim,
@@ -584,7 +671,7 @@ pub(crate) fn numeric_conflicts_in(
                     }
                     if t.period_note.is_some() {
                         // What the record may not be compared with, its sentence may not either.
-                        let Some(own) = record_when(t, st, &p.place) else {
+                        let Some(own) = record_when(t, st, &p.place, &mut dates) else {
                             continue;
                         };
                         (range, key.period_class) = (own.range, own.class);
@@ -621,6 +708,7 @@ pub(crate) fn numeric_conflicts_in(
                     m.unit
                 );
                 grouped.entry(key).or_default().push(Observation {
+                    measurement: own.filter(|(t, _)| names_it(t)).map(|(t, _)| &t.id),
                     st,
                     period: range,
                     lo,
@@ -639,7 +727,7 @@ pub(crate) fn numeric_conflicts_in(
         let (Some(st), Some(p)) = (s.statements.get(&m.statement), placed.get(&m.id)) else {
             continue;
         };
-        let Some(when) = record_when(m, st, &p.place) else {
+        let Some(when) = record_when(m, st, &p.place, &mut dates) else {
             continue;
         };
         let Ok(u) = units::parse_unit(q.effective_unit(m)) else {
@@ -649,7 +737,11 @@ pub(crate) fn numeric_conflicts_in(
         if !mid.is_finite() {
             continue;
         }
+        if !p.binding.equality() {
+            continue;
+        }
         let key = MeasureKey {
+            record: p.binding.role.record(),
             entity: p.home.entity.clone(),
             metric: p.home.metric.clone(),
             dim: u.dim,
@@ -675,6 +767,7 @@ pub(crate) fn numeric_conflicts_in(
             (a.min(b), a.max(b))
         };
         grouped.entry(key).or_default().push(Observation {
+            measurement: Some(&m.id),
             st,
             period: when.range,
             lo,
@@ -758,6 +851,7 @@ pub(crate) fn numeric_conflicts_in(
             if let Some((_, a0, b0)) = best_cross {
                 emitted_pairs.insert((a0.st.id.clone(), b0.st.id.clone()));
                 out.push(NumericConflict {
+                    sources: [a0.measurement.cloned(), b0.measurement.cloned()],
                     entity: key.entity.clone(),
                     entity_name: causal::name(s, &key.entity).into(),
                     metric: key.metric.clone(),
@@ -773,6 +867,7 @@ pub(crate) fn numeric_conflicts_in(
                 && !emitted_pairs.contains(&(a0.st.id.clone(), b0.st.id.clone()))
             {
                 out.push(NumericConflict {
+                    sources: [a0.measurement.cloned(), b0.measurement.cloned()],
                     entity: key.entity.clone(),
                     entity_name: causal::name(s, &key.entity).into(),
                     metric: key.metric.clone(),
@@ -803,6 +898,7 @@ pub(crate) fn numeric_conflicts_in(
                 let left = causal::clusters(a0.st, &roots);
                 let right = causal::clusters(b0.st, &roots);
                 out.push(NumericConflict {
+                    sources: [a0.measurement.cloned(), b0.measurement.cloned()],
                     entity: key.entity.clone(),
                     entity_name: causal::name(s, &key.entity).into(),
                     metric: key.metric.clone(),
@@ -850,6 +946,7 @@ pub(crate) fn numeric_conflicts_in(
 fn scope_contrasts(s: &State, scope: Option<&InquiryId>) -> Vec<Finding> {
     let mut groups = BTreeMap::new();
     let mut out = Vec::new();
+    let mut dates = DateCache::new();
     let mut phrases = BTreeMap::<String, Vec<&Entity>>::new();
     for e in s.entities.values() {
         let key = normalized(&e.name);
@@ -880,7 +977,7 @@ fn scope_contrasts(s: &State, scope: Option<&InquiryId>) -> Vec<Finding> {
             continue;
         };
         let ent = entities[0];
-        let present = period(st);
+        let present = period(st, &mut dates);
         let metric = st
             .qualifiers
             .get("metric")
@@ -1161,6 +1258,7 @@ pub struct SlotValues {
 
 pub(crate) fn group_values(s: &State, index: &quantity::Index<'_>) -> Vec<SlotValues> {
     let roots = causal::canonical_sources(s);
+    let mut quote_keys = BTreeMap::new();
     let mut out = Vec::new();
     for (slot, rows) in &index.slots {
         if rows.len() < 2 {
@@ -1216,7 +1314,7 @@ pub(crate) fn group_values(s: &State, index: &quantity::Index<'_>) -> Vec<SlotVa
             g.statements.dedup();
             g.measurements
                 .sort_by_key(|id| s.measurements.get(id).is_some_and(crate::facet::header));
-            g.origins = crate::gates::cluster_origins(s, g, &roots);
+            g.origins = crate::gates::cluster_origins(s, g, &roots, &mut quote_keys);
         }
         let mandatory = values.iter().enumerate().any(|(i, a)| {
             values[i + 1..]
@@ -1240,4 +1338,42 @@ pub(crate) fn group_values(s: &State, index: &quantity::Index<'_>) -> Vec<SlotVa
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_product_input_requires_two_scalar_equalities() {
+        for (prose, factor, expected) in [
+            ("", "", 1),
+            ("at least ", "", 0),
+            ("", "at most ", 0),
+            ("total ", "", 0),
+            ("", "U-03 ", 0),
+        ] {
+            let mut s = State::default();
+            for n in ["40", "70"] {
+                let st = Statement {
+                    id: StatementId(n.into()),
+                    basis: Basis::Reported,
+                    modality: Modality::Asserted,
+                    text: format!("ABCD of {prose}{n} kg, {factor}{n} kg * 2 = 100 kg"),
+                    speaker: None,
+                    qualifiers: BTreeMap::from([
+                        ("value".into(), n.into()),
+                        ("unit".into(), "kg".into()),
+                    ]),
+                    valid_from: None,
+                    valid_to: None,
+                    evidence: vec![],
+                    support_sets: vec![],
+                };
+                s.statements.insert(st.id.clone(), st);
+            }
+            let pairs = numeric_conflicts(&s, None);
+            assert_eq!(pairs.len(), expected, "{prose:?} {factor:?}");
+        }
+    }
 }

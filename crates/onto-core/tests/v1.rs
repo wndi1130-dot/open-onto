@@ -530,26 +530,39 @@ fn scenario_interval_and_no_ledger_writes() {
 #[test]
 fn b1_through_b13_core_lens_boundaries() {
     let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for f in fs::read_dir(src_dir).unwrap() {
-        let raw = fs::read_to_string(f.unwrap().path()).unwrap();
-        let code = raw
-            .split("#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap()
-            .to_lowercase();
-        for w in [
-            "startup",
-            "revenue",
-            "customer",
-            "moat",
-            "competitor",
-            "wedge",
-            "창업",
-            "매출",
-            "고객",
-            "해자",
-        ] {
-            assert!(!code.contains(w), "{w} in core")
+    let mut stack = vec![src_dir];
+    while let Some(dir) = stack.pop() {
+        for f in fs::read_dir(dir).unwrap() {
+            let path = f.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs")
+                || path.file_name().and_then(|n| n.to_str()) == Some("tests.rs")
+            {
+                continue;
+            }
+            let raw = fs::read_to_string(&path).unwrap();
+            let code = raw
+                .split("#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap()
+                .to_lowercase();
+            for w in [
+                "startup",
+                "revenue",
+                "customer",
+                "moat",
+                "competitor",
+                "wedge",
+                "창업",
+                "매출",
+                "고객",
+                "해자",
+            ] {
+                assert!(!code.contains(w), "{w} in core ({})", path.display())
+            }
         }
     }
     let raw = include_str!("../../../lenses/explore.toml");

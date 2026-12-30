@@ -406,8 +406,208 @@ fn pretty(v: &impl serde::Serialize) -> Result<String, String> {
     serde_json::to_string_pretty(v).map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
 fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
+    execute_profiled(dir, cmd, &mut |_| {})
+}
+
+fn world_inputs(dir: &Path, inquiry: Option<&str>) -> Result<WorldInputs, String> {
+    let (state, snapshot) = onto_core::program::pinned(dir)?;
+    let scope = known_scope(&state, inquiry)?;
+    let mut texts = BTreeMap::new();
+    for id in conservation::census_sources(&state, scope.as_ref()).keys() {
+        let Some(src) = state.sources.get(id) else {
+            continue;
+        };
+        let sha = &src.text_sha256;
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid source hash {id}"));
+        }
+        let path = dir
+            .join("raw")
+            .join(format!("{}.txt", sha.to_ascii_lowercase()));
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                if meta.len() > 64 * 1024 * 1024 {
+                    return Err(format!("source file too large {id}"));
+                }
+                match std::fs::read_to_string(&path) {
+                    Ok(body) if sha256_hex(body.as_bytes()).eq_ignore_ascii_case(sha) => {
+                        texts.insert(id.clone(), body);
+                    }
+                    Ok(_) => return Err(format!("source hash mismatch {id}")),
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            Ok(_) => return Err(format!("non-regular source file {id}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(WorldInputs {
+        state,
+        scope,
+        texts,
+        snapshot,
+    })
+}
+struct WorldInputs {
+    state: State,
+    scope: Option<InquiryId>,
+    texts: BTreeMap<SourceId, String>,
+    snapshot: String,
+}
+impl Intervention {
+    fn parts(&self) -> Result<Option<(&str, &str)>, String> {
+        let mut parts = [
+            ("do", self.set.as_deref()),
+            ("shift", self.shift.as_deref()),
+            ("regime", self.regime.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|v| (k, v)));
+        let first = parts.next();
+        if parts.next().is_some() {
+            return Err("only one intervention is allowed".into());
+        }
+        Ok(first)
+    }
+}
+pub(super) fn world_value(
+    dir: &Path,
+    mode: &str,
+    inquiry: Option<&str>,
+    intervention: &Intervention,
+    certificate: Option<&str>,
+    no_jepa: bool,
+) -> Result<Value, String> {
+    use onto_core::{complex, predict, program};
+    let parts = intervention.parts()?;
+    match mode {
+        "run" if parts.is_none() => return Err("world run needs --do, --shift or --regime".into()),
+        "check" | "predict" if parts.is_some() => return Err("unexpected intervention".into()),
+        "check" | "predict" | "run" | "verify" | "export" => {}
+        _ => return Err("invalid world mode".into()),
+    }
+    if (mode == "verify") != certificate.is_some() {
+        return Err("verify requires one JSON certificate".into());
+    }
+    let WorldInputs {
+        state,
+        scope,
+        texts,
+        snapshot,
+    } = world_inputs(dir, inquiry)?;
+    let scope = scope.as_ref();
+    let pin = parts
+        .map(|(k, raw)| program::compile(&state, scope, &texts)?.parse_query(k, raw))
+        .transpose()?;
+    if let Some(raw) = certificate {
+        let verified = program::verify(&state, scope, &texts, &snapshot, raw, pin.as_ref())?;
+        return Ok(
+            json!({"verified":true,"digest":verified.digest,"snapshot":verified.snapshot,"query":verified.query,
+            "query_status":if pin.is_some(){"externally pinned"}else{"replayed as supplied"}}),
+        );
+    }
+    if mode == "predict" {
+        return Ok(json!(predict::predict(&state, scope, &texts, !no_jepa)?));
+    }
+    let cert = program::certificate(&state, scope, &texts, &snapshot, pin.unwrap_or_default())?;
+    let mut value = serde_json::to_value(&cert).map_err(|e| e.to_string())?;
+    if mode == "check" {
+        value["prediction"] = json!(predict::predict(&state, scope, &texts, !no_jepa)?);
+        value["complex"] = match complex::analyze(&state, scope) {
+            Ok(h) => json!(h),
+            Err(reason) => json!({"unavailable":reason}),
+        };
+    }
+    Ok(value)
+}
+
+fn world_output(dir: &Path, command: WorldCmd) -> Result<Output, String> {
+    use onto_core::program;
+    let empty = Intervention::default();
+    let value = match command {
+        WorldCmd::Check { inquiry, no_jepa } => {
+            world_value(dir, "check", inquiry.as_deref(), &empty, None, no_jepa)?
+        }
+        WorldCmd::Run {
+            inquiry,
+            intervention,
+        } => world_value(dir, "run", inquiry.as_deref(), &intervention, None, false)?,
+        WorldCmd::Verify {
+            inquiry,
+            stdin,
+            intervention,
+        } => {
+            use std::io::Read;
+            if !stdin {
+                return Err("world verify requires --stdin".into());
+            }
+            let mut input = String::new();
+            std::io::stdin()
+                .lock()
+                .take(program::MAX_CERTIFICATE_BYTES as u64 + 1)
+                .read_to_string(&mut input)
+                .map_err(|e| e.to_string())?;
+            world_value(
+                dir,
+                "verify",
+                inquiry.as_deref(),
+                &intervention,
+                Some(&input),
+                false,
+            )?
+        }
+        WorldCmd::Export {
+            inquiry,
+            format,
+            intervention,
+        } => {
+            let WorldInputs {
+                state,
+                scope,
+                texts,
+                snapshot,
+            } = world_inputs(dir, inquiry.as_deref())?;
+            let scope = scope.as_ref();
+            let query = if let Some((kind, arg)) = intervention.parts()? {
+                program::compile(&state, scope, &texts)?.parse_query(kind, arg)?
+            } else {
+                program::Query::Base
+            };
+            let cert = program::certificate(&state, scope, &texts, &snapshot, query)?;
+            return if format == "rust" {
+                let code = cert.rust()?;
+                output(&code, code.clone())
+            } else {
+                output(&cert, cert.json()?)
+            };
+        }
+    };
+    let human = pretty(&value)?;
+    output(value, human)
+}
+
+fn execute_profiled(
+    dir: &Path,
+    cmd: Cmd,
+    phase: &mut impl FnMut(&'static str),
+) -> Result<Output, String> {
     match cmd {
+        Cmd::World { command } => world_output(dir, command),
+        Cmd::Predict { inquiry, no_jepa } => {
+            let value = world_value(
+                dir,
+                "predict",
+                inquiry.as_deref(),
+                &Intervention::default(),
+                None,
+                no_jepa,
+            )?;
+            let human = pretty(&value)?;
+            output(value, human)
+        }
         Cmd::Align {
             inquiry,
             audit_keys,
@@ -583,8 +783,11 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
             let store = Store::open_existing_readonly(dir).map_err(|e| e.to_string())?;
             let s = store.load_state_readonly().map_err(|e| e.to_string())?;
             let scope = known_scope(&s, inquiry.as_deref())?;
-            let r = report(&store, &s, scope.as_ref())?;
-            commands::timings(&store);
+            phase("open");
+            let texts = source_texts(&store, &s, scope.as_ref())?;
+            phase("source");
+            let r = conservation::conserve_profiled(&s, scope.as_ref(), &texts, &mut *phase)?;
+            phase("near");
             if short {
                 let balances: Vec<_> = r
                     .balances
@@ -653,6 +856,8 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
             seed,
             key_file,
             no_equalize,
+            include_derived,
+            no_jepa,
         } => {
             if let Some(ref kp) = key_file {
                 ensure_outside_vault(dir, kp)?;
@@ -661,7 +866,7 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
             let s = store.load_state_readonly().map_err(|e| e.to_string())?;
             let scope = known_scope(&s, inquiry.as_deref())?;
             let texts = source_texts(&store, &s, scope.as_ref())?;
-            let outcome = deal::deal(
+            let outcome = deal::deal_with_options(
                 &s,
                 &texts,
                 DealRequest {
@@ -670,6 +875,10 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
                     per_hand,
                     seed: &seed,
                     equalize_format: !no_equalize,
+                },
+                deal::DealOptions {
+                    include_derived,
+                    no_jepa,
                 },
             )?;
             if let Some(ref kp) = key_file {
@@ -714,7 +923,7 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
             inquiry,
             complement,
         } => {
-            let store = Store::open_existing(dir).map_err(|e| e.to_string())?;
+            let store = Store::open_existing_readonly(dir).map_err(|e| e.to_string())?;
             let p = packet(
                 &store,
                 &query,
@@ -738,7 +947,7 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
             expand,
             complement,
         } => {
-            let store = Store::open_existing(dir).map_err(|e| e.to_string())?;
+            let store = Store::open_existing_readonly(dir).map_err(|e| e.to_string())?;
             let p = packet(
                 &store,
                 &query,
@@ -755,15 +964,38 @@ fn execute(dir: &Path, cmd: Cmd) -> Result<Output, String> {
     }
 }
 
-pub fn run(dir: &Path, json: bool, cmd: Cmd) -> i32 {
+pub fn run(dir: &Path, json: bool, cmd: Cmd, timing: bool) -> i32 {
+    let json = json
+        && !matches!(
+            &cmd,
+            Cmd::World {
+                command: WorldCmd::Export { .. }
+            }
+        );
     let vantage = matches!(cmd, Cmd::Vantage { .. });
-    match execute(dir, cmd) {
+    let timing = timing && matches!(cmd, Cmd::Conserve { .. });
+    let mut last = std::time::Instant::now();
+    let mut spans = Vec::new();
+    let mut phase = |name| {
+        if timing {
+            let now = std::time::Instant::now();
+            spans.push((name, now.duration_since(last)));
+            last = now;
+        }
+    };
+    match execute_profiled(dir, cmd, &mut phase) {
         Ok(o) => {
             if !print_json(&o.value, json) {
                 if vantage {
                     print!("{}", o.human);
                 } else {
                     println!("{}", o.human.trim_end());
+                }
+            }
+            if timing {
+                phase("format");
+                for (name, duration) in spans {
+                    eprintln!("{name}_ms={:.3}", duration.as_secs_f64() * 1000.);
                 }
             }
             o.code
@@ -898,6 +1130,8 @@ mod tests {
                 seed: "s1".into(),
                 key_file: Some(inside.clone()),
                 no_equalize: false,
+                include_derived: false,
+                no_jepa: false,
             },
         )
         .err()
@@ -918,6 +1152,8 @@ mod tests {
                 seed: "s1".into(),
                 key_file: Some(key_out.clone()),
                 no_equalize: false,
+                include_derived: false,
+                no_jepa: false,
             },
         )
         .unwrap();

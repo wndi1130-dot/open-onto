@@ -162,8 +162,8 @@ fn tools_list(toolset: &str) -> Value {
             ),
             (
                 "onto_sim",
-                "Check arithmetic with units, propagate a sign, run audit/tornado/signposts, account for every number (conserve), find contradictory ratios (gauge), or list values the records force (holes).",
-                json!({"action":{"enum":["check","propagate","audit","tornado","signposts","conserve","gauge","holes"]},"expr":{"type":"string"},"against":{"type":"string"},"entity":{"type":"string"},"dir":{"enum":["up","down"]},"inquiry":{"type":"string"}}),
+                "Check arithmetic with units, propagate a sign, run audit/tornado/signposts, account for every number (conserve), find contradictory ratios (gauge), list values the records force (holes), or check, run and verify a read-only world.",
+                json!({"action":{"enum":["check","propagate","audit","tornado","signposts","conserve","gauge","holes","world"]},"mode":{"enum":["check","run","verify"]},"do":{"type":"string"},"shift":{"type":"string"},"regime":{"type":"string"},"certificate":{"type":"string"},"no_jepa":{"type":"boolean"},"expr":{"type":"string"},"against":{"type":"string"},"entity":{"type":"string"},"dir":{"enum":["up","down"]},"inquiry":{"type":"string"}}),
                 vec!["action"],
             ),
         ] {
@@ -233,7 +233,7 @@ fn server_card(protocol: &str, toolset: &str) -> Value {
 
 fn dispatch(
     toolset: &str,
-    store: &Store,
+    dir: &Path,
     allowed_local_root: Option<&Path>,
     method: &str,
     params: &Value,
@@ -262,8 +262,7 @@ fn dispatch(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let (text, is_error) = match call_tool(store, allowed_local_root, name, &args, toolset)
-            {
+            let (text, is_error) = match call_tool(dir, allowed_local_root, name, &args, toolset) {
                 Ok(data) => (
                     serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_string()),
                     false,
@@ -296,10 +295,10 @@ pub fn handle_request_with_policy(
     allowed_local_root: Option<&Path>,
     req: &Value,
 ) -> Option<Value> {
-    handle(store, allowed_local_root, req, "core")
+    handle(&store.root, allowed_local_root, req, "core")
 }
 fn handle(
-    store: &Store,
+    dir: &Path,
     allowed_local_root: Option<&Path>,
     req: &Value,
     toolset: &str,
@@ -329,7 +328,7 @@ fn handle(
         }));
     };
     let params = obj.get("params").cloned().unwrap_or(Value::Null);
-    let outcome = dispatch(toolset, store, allowed_local_root, method, &params);
+    let outcome = dispatch(toolset, dir, allowed_local_root, method, &params);
     let id = id?;
     match outcome {
         Ok(result) => Some(json!({"jsonrpc": "2.0", "id": id, "result": result})),
@@ -346,12 +345,29 @@ fn arg_str(args: &Value, key: &str) -> Option<String> {
 }
 
 fn call_tool(
-    store: &Store,
+    dir: &Path,
     allowed_local_root: Option<&Path>,
     name: &str,
     args: &Value,
     toolset: &str,
 ) -> Result<Value, String> {
+    if toolset == "g3"
+        && name == "onto_sim"
+        && args.get("action").and_then(Value::as_str) == Some("world")
+    {
+        return super::g3::world(dir, args);
+    }
+    // Handshakes and discovery need no ledger. On a new vault the first
+    // mutating tool initializes it; all inspection calls stay read-only.
+    let store = if name == "onto_propose"
+        || toolset != "g3" && matches!(name, "onto_add_source" | "onto_add_text")
+    {
+        Store::open(dir)
+    } else {
+        Store::open_existing_readonly(dir)
+    }
+    .map_err(|e| e.to_string())?;
+    let store = &store;
     if toolset == "g3" {
         return match name {
             "onto_propose" => tool_propose(store, args),
@@ -735,7 +751,7 @@ fn tool_propose(store: &Store, args: &Value) -> Result<Value, String> {
 
 /// Read newline-delimited JSON-RPC from stdin, writing compact one-line responses to stdout.
 pub fn run_stdio(
-    store: &Store,
+    dir: &Path,
     allowed_local_root: Option<&Path>,
     toolset: &str,
 ) -> std::io::Result<()> {
@@ -768,7 +784,7 @@ pub fn run_stdio(
                 continue;
             }
         };
-        if let Some(resp) = handle(store, allowed_local_root, &req, toolset) {
+        if let Some(resp) = handle(dir, allowed_local_root, &req, toolset) {
             writeln!(out, "{resp}")?;
             out.flush()?;
         }

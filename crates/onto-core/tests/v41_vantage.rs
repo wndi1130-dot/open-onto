@@ -597,7 +597,11 @@ fn c8_wide_proof_is_visible_as_unchecked_and_never_as_a_world() {
     let view = vantage::compute(&vault.state, &vault.texts, VantageRequest::default()).unwrap();
     assert_eq!(view.radar.unknown_width, 1, "{view:?}");
     assert!(view.worlds.is_empty());
-    assert!(view.markdown().contains("width or check limit"));
+    assert_eq!(
+        serde_json::to_value(&view).unwrap()["radar"]["unknown_width"],
+        1
+    );
+    assert!(!view.markdown().contains("width or check limit"));
 }
 
 #[test]
@@ -937,9 +941,11 @@ fn h6_mentions_are_scoped_and_refusals_remain_visible() {
     .unwrap();
     assert!(matches!(view.gates.as_slice(),[Gate::Addressed{by,..}] if by.len()==1));
     let rendered = view.markdown();
-    assert!(
-        rendered.contains(clause) && rendered.contains(reply) && rendered.contains("Addressed")
-    );
+    let json = serde_json::to_value(&view.gates).unwrap();
+    assert_eq!(json[0]["kind"], "addressed");
+    assert_eq!(json[0]["quote"], clause);
+    assert_eq!(json[0]["by"][0][1], reply);
+    assert!(!rendered.contains(reply) && !rendered.contains("Addressed"));
     let q = InquiryId("only-term".into());
     ledger
         .state
@@ -981,7 +987,11 @@ fn h6_one_mentioned_member_does_not_hide_an_unmentioned_inhibitor() {
             if quote == term && by == &[(StatementId("reply_s1".into()), reply.into())]
     ));
     let page = view.markdown();
-    assert!(page.contains("At least one condition") && page.contains(reply));
+    let json = serde_json::to_value(&view.gates).unwrap();
+    assert_eq!(json[0]["kind"], "open");
+    assert_eq!(json[1]["kind"], "addressed");
+    assert_eq!(json[1]["by"][0][1], reply);
+    assert!(page.contains("At least one condition") && !page.contains(reply));
 }
 
 #[test]
@@ -1046,3 +1056,6 @@ fn h5_independent_seed_final_two_periods_and_errors_at_every_position() {
     eprintln!("H5 independent seed: {hits}/20 final steps, {false_breaks}/20 false breaks");
     assert!(hits >= 16 && false_breaks <= 1);
 }
+
+#[path = "wave_b/stage.rs"]
+mod stage;

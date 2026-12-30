@@ -252,9 +252,17 @@ impl Rat {
 
 /// Decimal significand, quantum, and number of visibly trailing zero digits.
 fn mantissa(s: &str) -> Checked<(i128, Rat, u32)> {
-    let (number, exponent) = match s.split_once(['e', 'E']) {
-        Some((n, e)) => (n, e.parse::<i32>().map_err(|_| Stop::Invalid)?),
-        None => (s, 0),
+    let (number, exponent) = if let Some((num, tail)) = s.split_once('×') {
+        let power = tail.trim_start().strip_prefix("10^").ok_or(Stop::Invalid)?;
+        (
+            num.trim_end(),
+            power.parse::<i32>().map_err(|_| Stop::Invalid)?,
+        )
+    } else {
+        match s.split_once(['e', 'E']) {
+            Some((n, e)) => (n, e.parse::<i32>().map_err(|_| Stop::Invalid)?),
+            None => (s, 0),
+        }
     };
     let digits = number.strip_prefix(['-', '+']).unwrap_or(number);
     let (whole, frac) = digits.split_once('.').unwrap_or((digits, ""));
@@ -294,7 +302,7 @@ fn mantissa(s: &str) -> Checked<(i128, Rat, u32)> {
     Ok((
         m,
         Rat::integer(10).pow(exponent)?,
-        if m == 0 { 0 } else { zeros },
+        if m == 0 || !frac.is_empty() { 0 } else { zeros },
     ))
 }
 
@@ -499,7 +507,7 @@ impl BoxQ {
         // $30M is reported in millions, $5.0B in tenths of a billion.
         // Do not infer another, unprinted multiplier from these mantissas.
         // Unabbreviated amounts still get the trailing-zero stress test.
-        let explicit_precision = power != 0 && units::iso_currency(unit);
+        let explicit_precision = power != 0 && units::currency_shape(unit);
         let unscaled = Self::printed(decimal, pow_scale, coarse && !explicit_precision)?;
         let unscaled = if negative { unscaled.neg()? } else { unscaled };
         if let crate::model::CellValue::Measure { lo, hi, .. } = parsed {
@@ -510,14 +518,59 @@ impl BoxQ {
                 return Err(Stop::Unlicensed);
             }
         }
+        if scale == pow_scale {
+            return Ok(unscaled);
+        }
         let v = Self::printed(decimal, scale, coarse && !explicit_precision)?;
         if negative { v.neg() } else { Ok(v) }
     }
 
     pub fn measurement(m: &crate::model::Measurement, unit: &str, coarse: bool) -> Checked<Self> {
-        use crate::model::{CellValue, QuantityKind};
-        let intensive = matches!(m.kind, QuantityKind::Intensive { .. });
+        let intensive = matches!(m.kind, crate::model::QuantityKind::Intensive { .. });
         let (raw, _) = crate::extract::literal_component(&m.raw, intensive).ok_or(Stop::Invalid)?;
+        Self::validate_component(m, unit, raw)?;
+        Self::from_component(raw, unit, coarse)
+    }
+
+    // The selected component, bounds and unit evidence are the same in
+    // both rounding models. A stress-test overflow still remains local.
+    pub(crate) fn rounding_models<'a>(
+        m: &'a crate::model::Measurement,
+        unit: &str,
+    ) -> (Option<&'a str>, Option<Self>, Option<Self>) {
+        let intensive = matches!(m.kind, crate::model::QuantityKind::Intensive { .. });
+        let Some((raw, _)) = crate::extract::literal_component(&m.raw, intensive) else {
+            return (None, None, None);
+        };
+        if Self::validate_component(m, unit, raw).is_err() {
+            return (Some(raw), None, None);
+        }
+        (
+            Some(raw),
+            Self::from_component(raw, unit, false).ok(),
+            Self::from_component(raw, unit, true).ok(),
+        )
+    }
+
+    fn from_component(raw: &str, unit: &str, coarse: bool) -> Checked<Self> {
+        if let Some(n) = crate::extract::small_integer(raw) {
+            return Ok(Self::point(Rat::integer(n)));
+        }
+        Self::literal(raw, unit, coarse)
+    }
+
+    fn validate_component(m: &crate::model::Measurement, unit: &str, raw: &str) -> Checked<()> {
+        use crate::model::{CellValue, QuantityKind};
+        if let Some(n) = crate::extract::small_integer(raw) {
+            if matches!(m.kind, QuantityKind::Intensive { .. })
+                || unit != "1"
+                || m.lo != n as f64
+                || m.hi != m.lo
+            {
+                return Err(Stop::Invalid);
+            }
+            return Ok(());
+        }
         // The stored bounds are a consistency guard, never an input to the proof.
         let Ok(CellValue::Measure {
             lo,
@@ -545,7 +598,7 @@ impl BoxQ {
                 return Err(Stop::Unlicensed);
             }
         }
-        Self::literal(raw, unit, coarse)
+        Ok(())
     }
 
     /// Presentation only. No decision in the proof checker consumes this conversion.

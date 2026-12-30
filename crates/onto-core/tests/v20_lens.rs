@@ -192,11 +192,20 @@ fn v2_lens_checks_emit_info_when_optional_data_absent_and_fail_when_violated() {
 #[test]
 fn onto_core_contains_zero_hardcoded_domain_literals() {
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for entry in fs::read_dir(&src_dir).unwrap() {
-        let p = entry.unwrap().path();
-        if p.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
+    let mut stack = vec![src_dir];
+    let mut files = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                files.push(p);
+            }
         }
+    }
+    files.sort();
+    for p in files {
         let raw = fs::read_to_string(&p).unwrap();
         let prod = raw.split("#[cfg(test)]").next().unwrap().to_lowercase();
         for forbidden in [

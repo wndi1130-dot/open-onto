@@ -97,7 +97,8 @@ pub fn hitting_sets(conflicts: &[u32], cap: usize) -> (Vec<u32>, bool) {
         next.dedup();
         acc = Vec::new();
         for h in next {
-            if acc.iter().any(|&m| m & h == m) {
+            // An accepted subset already meets all the edges.
+            if acc.iter().any(|&m| m & !h == 0) {
                 continue;
             }
             if acc.len() == cap {

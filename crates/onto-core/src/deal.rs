@@ -10,6 +10,7 @@ use crate::{
     horizon::within,
     model::*,
     motif,
+    rat::Rat,
     state::inactive,
     store::sha256_hex,
     worlds,
@@ -25,6 +26,7 @@ pub enum Stratum {
     Friction,
     RemoteCluster,
     RareMotif,
+    DerivedCounterfactual,
 }
 
 impl Stratum {
@@ -33,6 +35,7 @@ impl Stratum {
             Self::Friction => "friction",
             Self::RemoteCluster => "remote_cluster",
             Self::RareMotif => "rare_motif",
+            Self::DerivedCounterfactual => "derived_counterfactual",
         }
     }
 }
@@ -75,16 +78,20 @@ impl StratumCounts {
     }
 }
 
-/// One generator-facing blind card: opaque label + plain text ONLY.
+/// Only prose is serialized. The opaque lookup label stays in memory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct BlindCard {
+    #[serde(skip)]
     pub card_id: String,
     pub text: String,
 }
 
 /// One generator-facing hand of blind cards.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct BlindHand {
+    #[serde(skip)]
     pub hand: usize,
     pub cards: Vec<BlindCard>,
 }
@@ -92,13 +99,19 @@ pub struct BlindHand {
 /// Generator-facing blind output. Contains ZERO stratum labels, source titles, entity IDs,
 /// statement IDs, or numerical scores.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct BlindDeck {
-    pub seed: String,
+    #[serde(skip)]
     pub hands_requested: usize,
+    #[serde(skip)]
     pub per_hand_requested: usize,
+    #[serde(skip)]
     pub dealt_total: usize,
+    #[serde(skip)]
     pub shortfall: usize,
+    #[serde(skip)]
     pub disjoint: bool,
+    #[serde(skip)]
     pub equalized: bool,
     pub hands: Vec<BlindHand>,
 }
@@ -108,9 +121,8 @@ impl BlindDeck {
     pub fn render_plain(&self) -> String {
         let mut out = String::new();
         for hand in &self.hands {
-            let _ = writeln!(out, "=== HAND {} ===", hand.hand);
             for card in &hand.cards {
-                let _ = writeln!(out, "[{}] {}", card.card_id, card.text);
+                let _ = writeln!(out, "{}", card.text);
             }
             out.push('\n');
         }
@@ -129,6 +141,20 @@ pub struct KeyEntry {
     pub source_title: Option<String>,
     pub verbatim_quote: String,
     pub content_sha256: String,
+    pub packet: Option<usize>,
+    pub kind: String,
+    pub evidence: Vec<StatementId>,
+    pub score: Option<Rat>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandDose {
+    pub hand: usize,
+    pub raw: usize,
+    pub delivered: usize,
+    pub hinge_cards: usize,
+    pub hinge_dose: Option<Rat>,
+    pub shortfall: usize,
 }
 
 /// Full audit trail mapping opaque card IDs back to ledger statements and strata.
@@ -138,6 +164,13 @@ pub struct DealKey {
     pub equalized: bool,
     pub pool_sizes: StratumCounts,
     pub entries: Vec<KeyEntry>,
+    pub raw: usize,
+    pub delivered: usize,
+    pub shortfall: usize,
+    pub hinge_cards: usize,
+    pub hinge_dose: Option<Rat>,
+    pub hands: Vec<HandDose>,
+    pub policy: String,
 }
 
 /// Combined output returned by [`deal`]. Callers MUST keep `key` separate from `deck`.
@@ -160,7 +193,6 @@ struct Candidate {
     content_sha256: String,
     tokens: BTreeSet<String>,
     simhash: u64,
-    priority: u64,
 }
 
 /// Flatten markdown table rows, heading prefixes, bold/italic wrappers, and list bullets into
@@ -286,7 +318,7 @@ fn extract_candidate(
     stratum: Stratum,
     clusters: &BTreeMap<SourceId, SourceId>,
     equalize: bool,
-    priority: u64,
+    _priority: u64,
 ) -> Option<Candidate> {
     if inactive(s, st_id) {
         return None;
@@ -328,7 +360,7 @@ fn extract_candidate(
     if rendered_text.trim().is_empty() {
         return None;
     }
-    let content_key = content_norm(&rendered_text);
+    let content_key = content_norm(&equalize_quote(&rendered_text));
     let content_sha256 = sha256_hex(content_key.as_bytes());
     let tokens = tokenize(&rendered_text);
     let simhash = diverge::simhash(&rendered_text);
@@ -344,7 +376,6 @@ fn extract_candidate(
         content_sha256,
         tokens,
         simhash,
-        priority,
     })
 }
 
@@ -361,7 +392,7 @@ fn order_remote_clusters(
         return items;
     }
     // Sort deterministically by content-addressed seed hash first (zero ID-order dependence).
-    items.sort_by_cached_key(|c| seeded_key(seed, Stratum::RemoteCluster, &c.content_sha256));
+    // The first anchor is already ranked by corpus rarity.
     let mut ordered = Vec::with_capacity(items.len());
     ordered.push(items.remove(0));
     while !items.is_empty() && ordered.len() < max_picks {
@@ -391,275 +422,566 @@ fn order_remote_clusters(
 const MAX_HANDS: usize = 1024;
 const MAX_PER_HAND: usize = 1024;
 
-/// Deal disjoint equalized plain-prose hands across Friction, RemoteCluster, and RareMotif.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DealOptions {
+    pub include_derived: bool,
+    pub no_jepa: bool,
+}
+
+#[derive(Clone)]
+struct Packet {
+    ids: [StatementId; 2],
+    evidence: Vec<StatementId>,
+    kind: &'static str,
+    score: Rat,
+    tie: String,
+}
+struct Pool<'a> {
+    seed: &'a str,
+    cards: BTreeMap<StatementId, Candidate>,
+    frequency: BTreeMap<String, usize>,
+    packets: Vec<Packet>,
+    endpoints: BTreeSet<String>,
+    derived: Vec<(Vec<StatementId>, String)>,
+}
+impl Pool<'_> {
+    fn pair(&mut self, kind: &'static str, ids: &[StatementId], strength: Rat) {
+        if ids.len() < 2 || ids.iter().any(|id| !self.cards.contains_key(id)) {
+            return;
+        }
+        let mut endpoints: Vec<_> = ids.iter().collect();
+        endpoints.sort_by_key(|id| &self.cards[*id].content_sha256);
+        endpoints.dedup_by_key(|id| &self.cards[*id].content_key);
+        // Retain full provenance even when only two quotes fit.
+        let mut best: Option<Packet> = None;
+        for (i, &a) in endpoints.iter().enumerate() {
+            for &b in &endpoints[..i] {
+                let (x, y) = (&self.cards[a], &self.cards[b]);
+                if x.content_key == y.content_key {
+                    continue;
+                }
+                let atom = |card: &Candidate| -> i128 {
+                    let sum: usize = card.tokens.iter().map(|w| self.frequency[w]).sum();
+                    (sum.max(1) as i128) * 16 / card.tokens.len().max(1) as i128 + 1
+                };
+                let cross = if x.cluster != y.cluster { 2 } else { 1 };
+                let Ok(score) = Rat::new(cross, atom(x) + atom(y)).and_then(|r| r.mul(strength))
+                else {
+                    continue;
+                };
+                let tie = sha256_hex(
+                    format!("{}|{}|{}", self.seed, x.content_sha256, y.content_sha256).as_bytes(),
+                );
+                let p = Packet {
+                    ids: [a.clone(), b.clone()],
+                    evidence: ids.to_vec(),
+                    kind,
+                    score,
+                    tie,
+                };
+                if best.as_ref().is_none_or(|v| packet_order(&p, v).is_lt()) {
+                    best = Some(p);
+                }
+            }
+        }
+        if let Some(p) = best {
+            for id in &p.ids {
+                self.endpoints.insert(self.cards[id].content_key.clone());
+            }
+            self.packets.push(p);
+        }
+    }
+}
+fn packet_order(a: &Packet, b: &Packet) -> std::cmp::Ordering {
+    b.score
+        .cmp_checked(a.score)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| a.tie.cmp(&b.tie))
+        .then_with(|| a.kind.cmp(b.kind))
+}
+
+fn clean(text: &str) -> bool {
+    !text
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|w| {
+            let w = w.to_ascii_lowercase();
+            [
+                "st_",
+                "src_",
+                "ent_",
+                "meas_",
+                "stmt_",
+                "hyp_",
+                "lnk_",
+                "ms_",
+                "source_id",
+                "statement_id",
+                "derived_counterfactual",
+                "remote_cluster",
+                "rare_motif",
+            ]
+            .iter()
+            .any(|p| w.starts_with(p))
+        })
+}
+
+fn motif_vertices(s: &State, scope: Option<&InquiryId>) -> usize {
+    let mut ids = BTreeSet::new();
+    let mut refined = BTreeSet::new();
+    for h in s
+        .hyperlinks
+        .values()
+        .filter(|h| within(s, &h.statement, scope) && !inactive(s, &h.statement))
+    {
+        ids.extend(h.members.iter().map(|m| &m.entity));
+        if let Some(l) = &h.refines {
+            refined.insert(l);
+        }
+    }
+    for l in s.links.values().filter(|l| {
+        within(s, &l.statement, scope) && !inactive(s, &l.statement) && !refined.contains(&l.id)
+    }) {
+        ids.extend([&l.src, &l.dst]);
+    }
+    ids.len()
+}
+fn dose(n: usize, total: usize) -> Option<Rat> {
+    Rat::new(n as i128, total as i128).ok()
+}
+
 pub fn deal(
     s: &State,
     texts: &BTreeMap<SourceId, String>,
     req: DealRequest<'_>,
 ) -> Result<DealOutcome, String> {
-    if req.hands == 0 || req.per_hand == 0 {
-        return Err("hands and per_hand must be at least 1".into());
+    deal_with_options(s, texts, req, DealOptions::default())
+}
+
+/// Packet selection is atomic. Unpaired context, if available, is ranked by
+/// source diversity and rarity, never counted as a hinge or sampled uniformly.
+pub fn deal_with_options(
+    s: &State,
+    texts: &BTreeMap<SourceId, String>,
+    req: DealRequest<'_>,
+    options: DealOptions,
+) -> Result<DealOutcome, String> {
+    if !(1..=MAX_HANDS).contains(&req.hands) || !(1..=MAX_PER_HAND).contains(&req.per_hand) {
+        return Err("hands and per_hand must be between 1 and 1024".into());
     }
-    if req.hands > MAX_HANDS || req.per_hand > MAX_PER_HAND {
-        return Err(format!(
-            "hands ({}) and per_hand ({}) must be at most {}",
-            req.hands, req.per_hand, MAX_HANDS
-        ));
-    }
-    let target_total = req
-        .hands
-        .checked_mul(req.per_hand)
-        .ok_or_else(|| "hands * per_hand overflow".to_owned())?;
+    let target = req.hands * req.per_hand;
     let clusters = causal::canonical_sources(s);
-
-    // 1. Collect Friction stratum from live conservation, gates, and expectations.
-    let analysis = gates::analysis(s, req.scope, texts)?;
-    let worlds = worlds::from_analysis(s, &analysis, &[])?;
-    let (gate_report, precedents) = gates::with_precedents(s, req.scope, &analysis, texts);
-    let near = crate::near::from_analysis(s, req.scope, &analysis, &[]);
-    let expect_report = expect::from_analysis(s, &analysis, &worlds, &near, precedents)?;
-
-    let mut friction_ids = BTreeSet::<StatementId>::new();
-    for g in &gate_report.gates {
-        if let Gate::Open { condition, .. } = g {
-            friction_ids.insert(condition.clone());
-        }
-    }
-    for c in &analysis.gauge.conflicts {
-        friction_ids.extend(c.statements.iter().cloned());
-    }
-    for f in &analysis.balances.findings {
-        friction_ids.extend(f.statements.iter().cloned());
-    }
-    for sig in &analysis.balances.residuals {
-        friction_ids.extend(sig.statements.iter().cloned());
-    }
-    for shift in &expect_report.provenance_shifts {
-        friction_ids.extend(shift.statements.iter().cloned());
-    }
-    for exp in expect_report
-        .ledger
-        .iter()
-        .chain(&expect_report.structural_silences)
-    {
-        if matches!(
-            exp.outcome,
-            expect::Outcome::Broken | expect::Outcome::Silent
-        ) && let expect::Licence::Quoted(st_id) = &exp.licence
-        {
-            friction_ids.insert(st_id.clone());
-        }
-    }
-
-    // 2. Collect RareMotif stratum from repaired rarity/FDR motif bridges.
-    let mut bridges = motif::bisociate(s, req.scope, 32);
-    bridges.sort_by(|a, b| {
-        let a_ok = a.estimated_fdr <= motif::MAX_FDR;
-        let b_ok = b.estimated_fdr <= motif::MAX_FDR;
-        b_ok.cmp(&a_ok)
-            .then_with(|| b.rarity_bits.total_cmp(&a.rarity_bits))
-            .then_with(|| b.score.total_cmp(&a.score))
-    });
-    let mut motif_ids = Vec::<(StatementId, u64)>::new();
-    let mut seen_motif_st = BTreeSet::new();
-    for (rank, br) in bridges.iter().enumerate() {
-        for st_id in &br.examples {
-            if seen_motif_st.insert(st_id.clone()) {
-                motif_ids.push((st_id.clone(), rank as u64));
-            }
-        }
-    }
-
-    // Build deduplicated pools (precedence: Friction > RareMotif > RemoteCluster).
-    let mut claimed_content = BTreeSet::<String>::new();
-
-    let mut friction_pool = Vec::new();
-    for st_id in &friction_ids {
-        if !within(s, st_id, req.scope) {
-            continue;
-        }
+    let a = gates::analysis(s, req.scope, texts)?;
+    let (report, precedents) = gates::with_precedents(s, req.scope, &a, texts);
+    let near = crate::near::from_analysis(s, req.scope, &a, &[]);
+    let worlds = worlds::from_analysis(s, &a, &[])?;
+    let expected = expect::from_analysis(s, &a, &worlds, &near, precedents)?;
+    let p = crate::program::from_analysis(s, req.scope, &a, &report);
+    let pred = crate::predict::from_analysis(s, req.scope, &a, &p, !options.no_jepa);
+    let mut pool = Pool {
+        seed: req.seed,
+        cards: BTreeMap::new(),
+        frequency: BTreeMap::new(),
+        packets: vec![],
+        endpoints: BTreeSet::new(),
+        derived: vec![],
+    };
+    for id in s.statements.keys().filter(|id| within(s, id, req.scope)) {
         if let Some(c) = extract_candidate(
             s,
-            st_id,
-            Stratum::Friction,
-            &clusters,
-            req.equalize_format,
-            0,
-        ) && claimed_content.insert(c.content_key.clone())
-        {
-            friction_pool.push(c);
-        }
-    }
-    friction_pool
-        .sort_by_cached_key(|c| seeded_key(req.seed, Stratum::Friction, &c.content_sha256));
-
-    let mut motif_pool = Vec::new();
-    for (st_id, rank) in motif_ids {
-        if !within(s, &st_id, req.scope) {
-            continue;
-        }
-        if let Some(c) = extract_candidate(
-            s,
-            &st_id,
-            Stratum::RareMotif,
-            &clusters,
-            req.equalize_format,
-            rank,
-        ) && claimed_content.insert(c.content_key.clone())
-        {
-            motif_pool.push(c);
-        }
-    }
-    motif_pool.sort_by(|a, b| {
-        a.priority.cmp(&b.priority).then_with(|| {
-            seeded_key(req.seed, Stratum::RareMotif, &a.content_sha256).cmp(&seeded_key(
-                req.seed,
-                Stratum::RareMotif,
-                &b.content_sha256,
-            ))
-        })
-    });
-
-    // 3. Collect RemoteCluster stratum: best quote per canonical source cluster (plus spillover).
-    let mut by_cluster = BTreeMap::<SourceId, Vec<Candidate>>::new();
-    for st_id in s.statements.keys() {
-        if !within(s, st_id, req.scope) {
-            continue;
-        }
-        let Some(c) = extract_candidate(
-            s,
-            st_id,
+            id,
             Stratum::RemoteCluster,
             &clusters,
             req.equalize_format,
             0,
-        ) else {
-            continue;
-        };
-        if claimed_content.contains(&c.content_key) {
-            continue;
-        }
-        let Some(cluster) = c.cluster.clone() else {
-            continue;
-        };
-        by_cluster.entry(cluster).or_default().push(c);
-    }
-
-    let mut primary_remote = Vec::new();
-    let mut secondary_remote = Vec::new();
-    for mut list in by_cluster.into_values() {
-        // Deduplicate within cluster by content_key deterministically (content-hash, never ID).
-        list.sort_by(|a, b| {
-            b.tokens.len().cmp(&a.tokens.len()).then_with(|| {
-                seeded_key(req.seed, Stratum::RemoteCluster, &a.content_sha256).cmp(&seeded_key(
-                    req.seed,
-                    Stratum::RemoteCluster,
-                    &b.content_sha256,
-                ))
-            })
-        });
-        let mut first = true;
-        for cand in list {
-            if !claimed_content.insert(cand.content_key.clone()) {
-                continue;
+        ) && clean(&c.rendered_text)
+        {
+            for w in &c.tokens {
+                *pool.frequency.entry(w.clone()).or_default() += 1;
             }
-            if first {
-                primary_remote.push(cand);
-                first = false;
-            } else {
-                secondary_remote.push(cand);
-            }
+            pool.cards.insert(id.clone(), c);
         }
     }
-    let mut remote_pool = order_remote_clusters(primary_remote, req.seed, target_total);
-    secondary_remote
-        .sort_by_cached_key(|c| seeded_key(req.seed, Stratum::RemoteCluster, &c.content_sha256));
-    remote_pool.extend(secondary_remote);
-
-    let pool_sizes = StratumCounts {
-        friction: friction_pool.len(),
-        remote_cluster: remote_pool.len(),
-        rare_motif: motif_pool.len(),
-    };
-
-    // Deal strictly without replacement across hands using an independent per-hand stratum
-    // cursor so every hand cycles evenly through all populated strata regardless of `hands % k`.
-    let mut strata: [std::collections::VecDeque<Candidate>; 3] =
-        [friction_pool.into(), remote_pool.into(), motif_pool.into()];
-    let mut hands_raw: Vec<Vec<Candidate>> = (0..req.hands).map(|_| Vec::new()).collect();
-    let mut cursors: Vec<usize> = (0..req.hands).map(|h| h % 3).collect();
-    let mut dealt = 0usize;
-
-    for slot in 0..req.per_hand {
-        for (h_idx, hand) in hands_raw.iter_mut().enumerate() {
-            let mut picked = None;
-            for offset in 0..3 {
-                let s_idx = (cursors[h_idx] + offset) % 3;
-                if let Some(c) = strata[s_idx].pop_front() {
-                    picked = Some(c);
-                    cursors[h_idx] = (s_idx + 1) % 3;
-                    break;
+    let mut singles = BTreeSet::new();
+    for g in &report.gates {
+        if let Gate::Open { condition, .. } = g {
+            singles.insert(condition.clone());
+            for link in s.hyperlinks.values().filter(|h| h.statement == *condition) {
+                for m in link
+                    .members
+                    .iter()
+                    .filter(|m| !matches!(m.role, HyperRole::Condition | HyperRole::Inhibitor))
+                {
+                    let related = s
+                        .mentions
+                        .iter()
+                        .filter_map(|(st, e)| (e == &m.entity).then_some(st))
+                        .chain(
+                            s.measurements
+                                .values()
+                                .filter_map(|r| (r.entity == m.entity).then_some(&r.statement)),
+                        );
+                    for st in related.filter(|id| *id != condition) {
+                        pool.pair(
+                            "open_gate",
+                            &[condition.clone(), st.clone()],
+                            Rat::integer(2),
+                        );
+                    }
                 }
             }
-            if let Some(card) = picked {
-                hand.push(card);
-                dealt += 1;
-            } else {
-                break;
+        }
+    }
+    for c in &a.gauge.conflicts {
+        pool.pair("gauge", &c.statements, Rat::integer(4));
+    }
+    for f in &a.balances.findings {
+        pool.pair("balance", &f.statements, Rat::integer(4));
+    }
+    for x in &a.balances.residuals {
+        pool.pair("residual", &x.statements, Rat::integer(3));
+        pool.derived.push((
+            x.statements.clone(),
+            format!("The stated parts leave a remainder in {}.", x.interval),
+        ));
+    }
+    for x in &a.balances.rollups {
+        if x.residual.sign() != 0 {
+            let ids: Vec<_> = x.statements.iter().cloned().collect();
+            pool.pair("control_volume", &ids, Rat::integer(3));
+            pool.derived.push((
+                ids,
+                format!(
+                    "The total minus the stated parts is in {} {}.",
+                    x.residual, x.unit
+                ),
+            ));
+        }
+    }
+    for x in &a.forks {
+        if let (Some(u), Some(v)) = (s.measurements.get(&x.a), s.measurements.get(&x.b)) {
+            pool.pair(
+                "basis_fork",
+                &[u.statement.clone(), v.statement.clone()],
+                Rat::integer(3),
+            );
+        }
+    }
+    for x in &expected.provenance_shifts {
+        pool.pair("provenance", &x.statements, Rat::integer(3));
+    }
+    for item in &near.items {
+        if let crate::near::NearMissKind::MetricSplit {
+            entity,
+            metric_a,
+            metric_b,
+            period,
+            dim_key,
+        } = item
+        {
+            let rows = |metric: &str| {
+                a.index
+                    .slots
+                    .iter()
+                    .filter(|(k, _)| {
+                        &k.entity == entity
+                            && k.metric == metric
+                            && &k.period == period
+                            && crate::near::dimension_key(&k.dim) == *dim_key
+                    })
+                    .flat_map(|(_, rs)| rs.iter().map(|r| &r.m.statement))
+                    .collect::<Vec<_>>()
+            };
+            let right = rows(metric_b);
+            for x in rows(metric_a) {
+                for &y in &right {
+                    if matches!((pool.cards.get(x),pool.cards.get(y)),(Some(l),Some(r)) if l.cluster!=r.cluster)
+                    {
+                        pool.pair("metric_split", &[x.clone(), y.clone()], Rat::integer(2));
+                    }
+                }
             }
         }
-        if dealt < (slot + 1) * req.hands {
-            break;
+    }
+    for h in &a.holes.holes {
+        if h.kind == crate::conservation::HoleKind::RatioLeg {
+            pool.pair("ratio_hole", &h.licensed_by, Rat::integer(2));
+        }
+        // Only use the precommitted arithmetic, with every licensing quote present.
+        if h.closes_cycle && !h.arithmetic.is_empty() {
+            pool.derived
+                .push((h.licensed_by.clone(), h.arithmetic.clone()));
         }
     }
-
-    // Shuffle card order inside each hand by content-addressed seed hash so position never leaks stratum!
-    let mut blind_hands = Vec::with_capacity(req.hands);
-    let mut key_entries = Vec::with_capacity(dealt);
-    for (idx, mut cards) in hands_raw.into_iter().enumerate() {
-        let hand_num = idx + 1;
+    for x in &pred.tier_a {
+        if x.energy.gap.n == 0 {
+            continue;
+        }
+        let mut ids = vec![x.statement.clone()];
+        ids.extend(x.evidence.iter().cloned());
+        let strength = x
+            .energy
+            .e_exact
+            .add(Rat::ONE)
+            .and_then(|v| v.mul(Rat::ONE.add(x.energy.parallax)?))
+            .unwrap_or(Rat::ONE);
+        pool.pair("exact_surprise", &ids, strength);
+        if let Some(m) = s.measurements.get(&x.measurement) {
+            pool.derived.push((
+                ids,
+                format!(
+                    "The two ranges for {} are separated by {} in canonical units.",
+                    m.metric, x.energy.gap
+                ),
+            ));
+        }
+    }
+    if let Ok(trace) = p.run(crate::program::Query::Base) {
+        for t in trace.tipping_points {
+            let Some(l) = p
+                .trusted_assumptions
+                .cost_0
+                .iter()
+                .find(|l| l.var == t.variable)
+            else {
+                continue;
+            };
+            for &r in &t.binding {
+                let Some(rule) = p.rules.get(r) else { continue };
+                let bound = match rule {
+                    crate::program::Rule::AtLeast(_, b) | crate::program::Rule::AtMost(_, b) => *b,
+                    _ => continue,
+                };
+                let Some(other) = p.trusted_assumptions.cost_0.iter().find(|l| l.var == bound)
+                else {
+                    continue;
+                };
+                let before = pool.packets.len();
+                pool.pair(
+                    "threshold",
+                    &[l.statement.clone(), other.statement.clone()],
+                    Rat::integer(4),
+                );
+                if let Some(packet) = pool.packets.get_mut(before) {
+                    packet.evidence = t.statements.clone();
+                }
+            }
+            pool.derived.push((
+                t.statements,
+                format!(
+                    "Increasing {} by {} in canonical units reaches the stated boundary at {}.",
+                    l.metric, t.increment, t.level
+                ),
+            ));
+        }
+    }
+    if motif_vertices(s, req.scope) >= 32 {
+        for b in motif::bisociate(s, req.scope, 32) {
+            if b.tag == crate::discover::EpistemicTag::Signal
+                && Rat::decimal(&b.estimated_fdr.to_string())
+                    .and_then(|q| q.mul(Rat::integer(5)))
+                    .and_then(|q| q.cmp_checked(Rat::ONE))
+                    .is_ok_and(|o| !o.is_gt())
+            {
+                pool.pair("motif", &b.examples, Rat::integer(2));
+            }
+        }
+    }
+    pool.packets.sort_by(packet_order);
+    let mut used = BTreeSet::new();
+    let mut hands: Vec<Vec<Candidate>> = vec![vec![]; req.hands];
+    let mut hinge_counts = vec![0; req.hands];
+    let mut private = BTreeMap::new();
+    let mut selected = 0;
+    let start = (motif::hash(req.seed.as_bytes()) % req.hands as u64) as usize;
+    let mut cursor = start;
+    let mut friction = BTreeSet::new();
+    let mut motifs = BTreeSet::new();
+    for packet in &pool.packets {
+        let [x, y] = packet.ids.each_ref().map(|id| &pool.cards[id]);
+        let stratum = if packet.kind == "motif" {
+            Stratum::RareMotif
+        } else {
+            Stratum::Friction
+        };
+        let set = if stratum == Stratum::RareMotif {
+            &mut motifs
+        } else {
+            &mut friction
+        };
+        set.extend([x.content_key.clone(), y.content_key.clone()]);
+        if used.contains(&x.content_key) || used.contains(&y.content_key) {
+            continue;
+        }
+        let Some(h) = (0..req.hands)
+            .map(|j| (cursor + j) % req.hands)
+            .find(|&j| hands[j].len() + 2 <= req.per_hand)
+        else {
+            continue;
+        };
+        selected += 1;
+        for mut c in [x.clone(), y.clone()] {
+            c.stratum = stratum;
+            used.insert(c.content_key.clone());
+            private.insert(
+                c.content_key.clone(),
+                (
+                    Some(selected),
+                    packet.kind,
+                    packet.evidence.clone(),
+                    Some(packet.score),
+                ),
+            );
+            hands[h].push(c);
+        }
+        hinge_counts[h] += 2;
+        cursor = (h + 1) % req.hands;
+    }
+    let mut other = vec![];
+    let mut open = vec![];
+    let mut seen = pool.endpoints.clone();
+    for (id, card) in &pool.cards {
+        if !seen.insert(card.content_key.clone()) {
+            continue;
+        }
+        if singles.contains(id) {
+            friction.insert(card.content_key.clone());
+            let mut c = card.clone();
+            c.stratum = Stratum::Friction;
+            open.push(c);
+        } else if !card.tokens.is_empty() {
+            other.push(card.clone());
+        }
+    }
+    // Context is explicitly non-hinge, chosen by scarcity and lexical
+    // separation. Every endpoint of an unplaced packet stays unavailable.
+    let pool_sizes = StratumCounts {
+        friction: friction.len(),
+        rare_motif: motifs.difference(&friction).count(),
+        remote_cluster: other.len(),
+    };
+    let rank = |c: &Candidate| {
+        let frequency: usize = c.tokens.iter().map(|w| pool.frequency[w]).sum();
+        (
+            frequency * 1024 / c.tokens.len().max(1),
+            seeded_key(req.seed, c.stratum, &c.content_sha256),
+        )
+    };
+    open.sort_by_cached_key(rank);
+    other.sort_by_cached_key(rank);
+    let mut other = order_remote_clusters(other, req.seed, target).into_iter();
+    let mut open = open.into_iter();
+    for pos in 0..req.per_hand {
+        for j in 0..req.hands {
+            let h = (j + start) % req.hands;
+            if hands[h].len() > pos {
+                continue;
+            }
+            let next = if pos % 2 == 0 {
+                open.next().or_else(|| other.next())
+            } else {
+                other.next().or_else(|| open.next())
+            };
+            if let Some(card) = next {
+                used.insert(card.content_key.clone());
+                hands[h].push(card);
+            }
+        }
+    }
+    let raw = hands.iter().map(Vec::len).sum::<usize>();
+    let mut audit = vec![];
+    let mut entries = vec![];
+    let mut blind = vec![];
+    for (idx, mut cards) in hands.into_iter().enumerate() {
+        let hand = idx + 1;
+        let base = cards.len();
+        if options.include_derived {
+            let ids: BTreeSet<_> = cards.iter().map(|c| &c.statement_id).collect();
+            if let Some((support, body)) = pool.derived.iter().find(|(support, body)| {
+                !support.is_empty()
+                    && support.iter().all(|st| ids.contains(st))
+                    && clean(body)
+                    && !used.contains(&content_norm(body))
+            }) {
+                let mut derived = pool.cards[&support[0]].clone();
+                derived.rendered_text = equalize_quote(body);
+                derived.content_key = content_norm(&derived.rendered_text);
+                derived.content_sha256 = sha256_hex(derived.content_key.as_bytes());
+                derived.stratum = Stratum::DerivedCounterfactual;
+                derived.source_id = None;
+                derived.source_title = None;
+                derived.verbatim_quote.clear();
+                if used.insert(derived.content_key.clone()) {
+                    private.insert(
+                        derived.content_key.clone(),
+                        (None, "derived_counterfactual", support.clone(), None),
+                    );
+                    cards.push(derived);
+                }
+            }
+        }
+        audit.push(HandDose {
+            hand,
+            raw: base,
+            delivered: cards.len(),
+            hinge_cards: hinge_counts[idx],
+            hinge_dose: dose(hinge_counts[idx], cards.len()),
+            shortfall: req.per_hand - base,
+        });
         cards.sort_by_cached_key(|c| {
-            sha256_hex(format!("{}|hand{hand_num}|{}", req.seed, c.content_sha256).as_bytes())
+            sha256_hex(format!("{}|hand{hand}|{}", req.seed, c.content_sha256).as_bytes())
         });
-        let mut blind_cards = Vec::with_capacity(cards.len());
-        for (c_idx, card) in cards.into_iter().enumerate() {
-            let card_id = format!("H{hand_num}-C{}", c_idx + 1);
-            blind_cards.push(BlindCard {
+        let mut rendered = vec![];
+        for (index, c) in cards.into_iter().enumerate() {
+            let card_id = format!("H{hand}-C{}", index + 1);
+            let (packet, kind, evidence, score) = private
+                .remove(&c.content_key)
+                .unwrap_or_else(|| (None, "ranked_context", vec![c.statement_id.clone()], None));
+            entries.push(KeyEntry {
+                hand,
                 card_id: card_id.clone(),
-                text: card.rendered_text,
+                stratum: c.stratum,
+                statement_id: c.statement_id,
+                source_id: c.source_id,
+                source_title: c.source_title,
+                verbatim_quote: c.verbatim_quote,
+                content_sha256: c.content_sha256,
+                packet,
+                kind: kind.to_owned(),
+                evidence,
+                score,
             });
-            key_entries.push(KeyEntry {
-                hand: hand_num,
+            rendered.push(BlindCard {
                 card_id,
-                stratum: card.stratum,
-                statement_id: card.statement_id,
-                source_id: card.source_id,
-                source_title: card.source_title,
-                verbatim_quote: card.verbatim_quote,
-                content_sha256: card.content_sha256,
+                text: c.rendered_text,
             });
         }
-        blind_hands.push(BlindHand {
-            hand: hand_num,
-            cards: blind_cards,
+        blind.push(BlindHand {
+            hand,
+            cards: rendered,
         });
     }
-
+    let delivered = entries.len();
     let deck = BlindDeck {
-        seed: req.seed.to_owned(),
         hands_requested: req.hands,
         per_hand_requested: req.per_hand,
-        dealt_total: dealt,
-        shortfall: target_total.saturating_sub(dealt),
+        dealt_total: delivered,
+        shortfall: target - raw,
         disjoint: true,
         equalized: req.equalize_format,
-        hands: blind_hands,
+        hands: blind,
     };
     let key = DealKey {
-        seed: req.seed.to_owned(),
+        seed: req.seed.into(),
         equalized: req.equalize_format,
         pool_sizes,
-        entries: key_entries,
+        entries,
+        shortfall: target - raw,
+        raw,
+        delivered,
+        hinge_cards: 2 * selected,
+        hinge_dose: dose(2 * selected, delivered),
+        hands: audit,
+        policy: "ranked disjoint greedy pairs, then ranked non-hinge context".into(),
     };
     Ok(DealOutcome { deck, key })
 }

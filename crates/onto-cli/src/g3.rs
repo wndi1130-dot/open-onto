@@ -35,11 +35,46 @@ fn display(s: &State, d: &view::Dossier, profile: &str, scqa: bool) -> Value {
     result
 }
 
+pub(super) fn world(dir: &Path, args: &Value) -> Result<Value, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        action: String,
+        mode: String,
+        inquiry: Option<String>,
+        #[serde(rename = "do")]
+        set: Option<String>,
+        shift: Option<String>,
+        regime: Option<String>,
+        certificate: Option<String>,
+        #[serde(default)]
+        no_jepa: bool,
+    }
+    let r: Request = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+    if r.action != "world" || !matches!(r.mode.as_str(), "check" | "run" | "verify") {
+        return Err("expected world check, run or verify".into());
+    }
+    let intervention = Intervention {
+        set: r.set,
+        shift: r.shift,
+        regime: r.regime,
+    };
+    conserve::world_value(
+        dir,
+        &r.mode,
+        r.inquiry.as_deref(),
+        &intervention,
+        r.certificate.as_deref(),
+        r.no_jepa,
+    )
+}
+
 pub fn call(store: &Store, name: &str, args: &Value) -> Result<Value, String> {
     let get = |key: &str| args.get(key).and_then(Value::as_str);
     let inquiry = get("inquiry");
     if name == "onto_sim" {
         return match get("action").unwrap_or("check") {
+            "world" => world(&store.root, args),
             "check" => sim::check(get("expr").ok_or("expr required")?, get("against"))
                 .map(|r| json!(r))
                 .map_err(|e| e.to_string()),
@@ -132,7 +167,12 @@ pub fn call(store: &Store, name: &str, args: &Value) -> Result<Value, String> {
 
 fn execute(dir: &Path, json: bool, cmd: Cmd) -> Result<(), String> {
     let started = Instant::now();
-    let store = Store::open_existing(dir).map_err(|e| e.to_string())?;
+    let store = if matches!(cmd, Cmd::View { record: true, .. }) {
+        Store::open_existing(dir)
+    } else {
+        Store::open_existing_readonly(dir)
+    }
+    .map_err(|e| e.to_string())?;
     let result = match cmd {
         Cmd::View {
             query,
