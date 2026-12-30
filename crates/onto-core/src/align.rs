@@ -3078,6 +3078,164 @@ pub fn verify_by_closure(
     })
 }
 
+/// Summary of one candidate's exact 3-arm dyadic-rational supermartingale after
+/// synchronous held-out block evaluation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SynchronousCandidateSummary {
+    pub candidate_id: u32,
+    pub claim_id: String,
+    pub e_value: String,
+    pub wins: u16,
+    pub losses: u16,
+    pub ties: u16,
+    pub eligible: u16,
+    pub selected_ebh: bool,
+    pub crossed_anytime_fwer: bool,
+}
+
+/// End-to-end report for small-vault synchronous e-value / e-BH alignment.
+#[derive(Clone, Debug, Serialize)]
+pub struct SynchronousEvalReport {
+    pub candidates: Vec<SynchronousCandidateSummary>,
+    pub selected_claim_ids: Vec<String>,
+    pub checked: usize,
+    pub findings: Vec<Finding>,
+    pub forks: Vec<pack::WitnessBundle>,
+    pub cost0_identical: bool,
+    pub cost0_sha256: String,
+}
+
+/// Evaluate a frozen set of masked candidate bridge claims on a synchronous
+/// family of origin-disjoint held-out blocks using `UnifiedEProcess` + exact
+/// `e_bh` (finite-sample FDR <= `design.alpha` under arbitrary cross-candidate
+/// dependence). Every candidate claim must match a live number-blind task on
+/// the current snapshot; Cost-0 hard tensions are verified byte-identical.
+pub fn apply_synchronous_evalue(
+    s: &State,
+    scope: Option<&InquiryId>,
+    texts: &BTreeMap<SourceId, String>,
+    candidate_claims: &BTreeMap<u32, BridgeClaim>,
+    design: crate::kernel::evalue_align::SynchronousDesign,
+    steps: &[crate::kernel::evalue_align::SyncBlockStep],
+) -> Result<SynchronousEvalReport, String> {
+    use crate::kernel::evalue_align::SynchronousFamily;
+    let base = crate::gates::analysis(s, scope, texts)?;
+    let available = tasks(s, scope, &base)?;
+    let before = cost_zero(pack::bundles_from(s, scope, &base).iter())?;
+
+    if candidate_claims.len() != design.candidates.len()
+        || !design
+            .candidates
+            .iter()
+            .all(|cid| candidate_claims.contains_key(cid))
+    {
+        return Err("candidate claims must match frozen synchronous design 1-to-1".into());
+    }
+
+    // Verify every candidate claim against a real, number-blind, uncontested task
+    // on this snapshot before looking at held-out outcomes.
+    let mut verified_map: BTreeMap<u32, (&BridgeClaim, &BTreeSet<MeasurementId>)> = BTreeMap::new();
+    let mut seen_hashes = BTreeSet::new();
+    for (&cid, claim) in candidate_claims {
+        if claim.retracted || !claim.evidence_against.is_empty() || claim.id.trim().is_empty() {
+            return Err(format!("invalid or contested bridge claim {}", claim.id));
+        }
+        let task = available
+            .iter()
+            .find(|t| {
+                t.is_real()
+                    && t.claim.relation == claim.relation
+                    && t.claim.entity == claim.entity
+                    && t.claim.left == claim.left
+                    && t.claim.right == claim.right
+                    && t.claim.masked_input_sha256 == claim.masked_input_sha256
+                    && t.claim.evidence_for == claim.evidence_for
+            })
+            .ok_or_else(|| format!("unverified masked bridge claim {}", claim.id))?;
+        if !seen_hashes.insert(claim.masked_input_sha256.as_str()) {
+            return Err(format!(
+                "duplicate masked input in synchronous family: {}",
+                claim.id
+            ));
+        }
+        verified_map.insert(cid, (claim, &task.witnesses));
+    }
+
+    let mut family = SynchronousFamily::freeze(design)
+        .map_err(|stop| format!("synchronous family rejected: {stop:?}"))?;
+    for step in steps {
+        family
+            .advance_block(step.clone())
+            .map_err(|stop| format!("synchronous block rejected: {stop:?}"))?;
+    }
+
+    let selected_ids: BTreeSet<u32> = family
+        .select_ebh()
+        .map_err(|stop| format!("e-BH selection failed: {stop:?}"))?
+        .into_iter()
+        .collect();
+    let fwer_ids: BTreeSet<u32> = family.select_anytime_fwer().into_iter().collect();
+
+    let anchors = layer_zero(s, scope, &base);
+    let mut active: Vec<Accepted<'_>> = Vec::new();
+    let mut selected_claim_ids = Vec::new();
+    let mut candidates = Vec::new();
+    for (&cid, &(claim, witnesses)) in &verified_map {
+        let ev = family
+            .evidence(cid)
+            .map_err(|stop| format!("missing evidence: {stop:?}"))?;
+        let sel = selected_ids.contains(&cid);
+        let conflict_anchor = anchors
+            .iter()
+            .any(|a| conflicting_choices(s, (claim, witnesses), (&a.claim, &a.witnesses)));
+        let conflict_active = active
+            .iter()
+            .any(|&other| conflicting_choices(s, (claim, witnesses), other));
+        let admitted = sel && !conflict_anchor && !conflict_active;
+        if admitted {
+            selected_claim_ids.push(claim.id.clone());
+            active.push((claim, witnesses));
+        }
+        candidates.push(SynchronousCandidateSummary {
+            candidate_id: cid,
+            claim_id: claim.id.clone(),
+            e_value: ev.e.to_string(),
+            wins: ev.wins,
+            losses: ev.losses,
+            ties: ev.ties,
+            eligible: ev.eligible,
+            selected_ebh: admitted,
+            crossed_anytime_fwer: fwer_ids.contains(&cid),
+        });
+    }
+
+    active.extend(anchors.iter().map(|a| (&a.claim, &a.witnesses)));
+    let (checked, findings) = conditional(s, scope, texts, &base, &active, &[]);
+    let forks = findings
+        .iter()
+        .map(|f| pack::balance_bundle(s, &base.index, f))
+        .collect::<Result<Vec<_>, _>>()?;
+    let replay = crate::gates::analysis(s, scope, texts)?;
+    let current = pack::bundles_from(s, scope, &replay);
+    let after = cost_zero(current.iter().chain(&forks))?;
+    if before != after
+        || forks
+            .iter()
+            .any(|f| f.kind != pack::BundleKind::Fork || f.assumption_cost == 0)
+    {
+        return Err("synchronous e-value overlay changed hard tensions".into());
+    }
+    Ok(SynchronousEvalReport {
+        candidates,
+        selected_claim_ids,
+        checked,
+        findings,
+        forks,
+        cost0_identical: true,
+        cost0_sha256: sha256_hex(&before),
+    })
+}
+
 /// Check a numerical equality certificate on an explicitly feasible system
 /// of equalities. This cannot authorize a bridge or produce a SpentTicket.
 pub fn verify_column_consistency(

@@ -11,7 +11,7 @@ pub enum Calibrator {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrozenCalibrator(Rat);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EValue(Rat);
+pub struct EValue(pub(super) Rat);
 
 impl Calibrator {
     pub fn freeze(self) -> Checked<FrozenCalibrator> {

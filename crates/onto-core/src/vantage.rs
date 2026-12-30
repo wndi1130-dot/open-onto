@@ -194,6 +194,136 @@ fn subject(slot: &str) -> &str {
 struct Draft {
     raw: String,
     words: String,
+    numbers: BTreeSet<String>,
+}
+
+fn canonical_number_tokens(s: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let sign_neg = matches!(bytes[i], b'-') || s[i..].starts_with('−');
+        let sign_pos = bytes[i] == b'+';
+        let sign_len = if s[i..].starts_with('−') {
+            '−'.len_utf8()
+        } else if sign_neg || sign_pos {
+            1
+        } else {
+            0
+        };
+        let num_start = i + sign_len;
+        if num_start >= bytes.len() || !bytes[num_start].is_ascii_digit() {
+            i += s[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        // Reject numbers glued to an alphanumeric/identifier prefix (e.g., `VCH-01`, `s12`).
+        let glued_before = i > 0
+            && s[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '/' | '-' | '−' | '+'));
+        let mut end = num_start;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_digit()
+                || (matches!(bytes[end], b',' | b'.')
+                    && end + 1 < bytes.len()
+                    && bytes[end + 1].is_ascii_digit()))
+        {
+            end += 1;
+        }
+        let glued_after = end < bytes.len()
+            && s[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '/' | '-' | '−' | '+'));
+        if !glued_before && !glued_after {
+            let core = &s[num_start..end];
+            // Strip thousands separators (commas followed by 3 digits) and canonicalize decimal zeros.
+            let stripped = core.replace(',', "");
+            if stripped.bytes().filter(|&b| b == b'.').count() <= 1 {
+                let mut norm = if let Some((int_p, frac_p)) = stripped.split_once('.') {
+                    let int_clean = int_p.trim_start_matches('0');
+                    let int_clean = if int_clean.is_empty() { "0" } else { int_clean };
+                    let frac_clean = frac_p.trim_end_matches('0');
+                    if frac_clean.is_empty() {
+                        int_clean.to_owned()
+                    } else {
+                        format!("{int_clean}.{frac_clean}")
+                    }
+                } else {
+                    let int_clean = stripped.trim_start_matches('0');
+                    if int_clean.is_empty() {
+                        "0".to_owned()
+                    } else {
+                        int_clean.to_owned()
+                    }
+                };
+                if sign_neg && norm != "0" {
+                    norm.insert(0, '-');
+                }
+                out.insert(norm);
+            }
+        }
+        i = end;
+    }
+    out
+}
+
+fn gate_anchors(quote: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut strong = BTreeSet::new();
+    for num in canonical_number_tokens(quote) {
+        if num.len() >= 2 || num.contains('.') {
+            strong.insert(format!("n:{num}"));
+        }
+    }
+    for raw_tok in quote.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_') {
+        let tok = raw_tok.trim_matches(|c: char| c == '-' || c == '_');
+        if tok.len() < 2 {
+            continue;
+        }
+        let has_alpha = tok.chars().any(char::is_alphabetic);
+        let has_digit = tok.chars().any(|c| c.is_ascii_digit());
+        let upper_cnt = tok.chars().filter(|c| c.is_ascii_uppercase()).count();
+        if (has_alpha && has_digit) || upper_cnt >= 2 {
+            strong.insert(format!("c:{}", name_key(tok)));
+        }
+    }
+    let mut stems = BTreeSet::new();
+    for word in name_key(quote).split_whitespace() {
+        if word.len() >= 6
+            && word.chars().all(char::is_alphabetic)
+            && !matches!(
+                word,
+                "because"
+                    | "however"
+                    | "without"
+                    | "between"
+                    | "within"
+                    | "through"
+                    | "during"
+                    | "should"
+                    | "would"
+                    | "could"
+                    | "whether"
+                    | "remains"
+                    | "remain"
+                    | "already"
+                    | "pending"
+                    | "assuming"
+                    | "separate"
+                    | "separately"
+                    | "require"
+                    | "requires"
+                    | "requiring"
+                    | "against"
+                    | "before"
+                    | "across"
+            )
+        {
+            stems.insert(word.to_owned());
+        }
+    }
+    (strong, stems)
 }
 
 impl Draft {
@@ -204,7 +334,16 @@ impl Draft {
         } else {
             format!(" {} ", name_key(&raw))
         };
-        Self { raw, words }
+        let numbers = if raw.is_empty() {
+            BTreeSet::new()
+        } else {
+            canonical_number_tokens(&raw)
+        };
+        Self {
+            raw,
+            words,
+            numbers,
+        }
     }
 
     fn mentions(&self, phrase: &str) -> bool {
@@ -242,6 +381,55 @@ impl Draft {
                     .strip_prefix(['.', ','])
                     .is_some_and(|p| p.starts_with(digit))
         })
+    }
+
+    /// Canonical numeric match: matches exact `value(raw)` or any canonical numeric
+    /// token in `raw` (so `7.80%` matches `7.8%`, `+36.0 %` matches `36%`,
+    /// `839,000 kg (839 t)` matches `839 t`), while keeping `-345`, `3450`, and
+    /// `345.1` strictly distinct from `345`.
+    fn covers_raw(&self, raw: &str) -> bool {
+        if self.raw.is_empty() || raw.is_empty() {
+            return false;
+        }
+        if self.value(raw) {
+            return true;
+        }
+        let toks = canonical_number_tokens(raw);
+        !toks.is_empty() && toks.iter().any(|t| self.numbers.contains(t))
+    }
+
+    /// Deterministic anchor recall for `Gate::Open` in engaged `--complement` mode:
+    /// a gate is covered when >= 80% of its distinctive acronyms/codes/numbers
+    /// (with >= 2 strong anchors) already appear in the draft, or when a pure-prose
+    /// gate with no strong anchors has >= 60% of its distinctive content stems covered.
+    fn covers_gate_quote(&self, quote: &str) -> bool {
+        if self.raw.is_empty() || quote.is_empty() {
+            return false;
+        }
+        let (strong, stems) = gate_anchors(quote);
+        if strong.len() >= 2 {
+            let hit = strong
+                .iter()
+                .filter(|a| {
+                    if let Some(num) = a.strip_prefix("n:") {
+                        self.numbers.contains(num)
+                    } else if let Some(code) = a.strip_prefix("c:") {
+                        !code.is_empty() && self.words.contains(&format!(" {code} "))
+                    } else {
+                        false
+                    }
+                })
+                .count();
+            return hit * 5 >= strong.len() * 4;
+        }
+        if strong.is_empty() && stems.len() >= 4 {
+            let hit = stems
+                .iter()
+                .filter(|w| self.words.contains(&format!(" {w} ")))
+                .count();
+            return hit * 5 >= stems.len() * 3;
+        }
+        false
     }
 }
 
@@ -642,7 +830,13 @@ fn provenance(
     out
 }
 
-fn gate_lines(s: &State, scope: Option<&InquiryId>, page: &mut Page, report: &gates::GatesReport) {
+fn gate_lines(
+    s: &State,
+    scope: Option<&InquiryId>,
+    page: &mut Page,
+    report: &gates::GatesReport,
+    engaged: bool,
+) {
     let targets = gates::condition_targets(s, scope);
     for gate in &report.gates {
         match gate {
@@ -664,10 +858,11 @@ fn gate_lines(s: &State, scope: Option<&InquiryId>, page: &mut Page, report: &ga
                     .collect::<BTreeSet<_>>();
                 let cited = members().any(|id| page.draft.cites(id))
                     || page.draft.mentions(quote)
-                    || !entities.is_empty()
+                    || (!entities.is_empty()
                         && entities
                             .iter()
-                            .all(|id| page.draft.mentions(s.display_entity_name(id)));
+                            .all(|id| page.draft.mentions(s.display_entity_name(id))))
+                    || (engaged && page.draft.covers_gate_quote(quote));
                 let source = format!("“{}” [{condition}]", excerpt(quote, 180));
                 let missing = if entities.len() > 1 {
                     "At least one condition here has no other mention in scope."
@@ -923,8 +1118,8 @@ fn basis_and_scope_splits(s: &State, a: &Analysis<'_>, page: &mut Page) {
                 if !((same_period && diff_scope) || cy_fy || both_named_basis) {
                     continue;
                 }
-                let has_x = page.draft.value(&x.raw_norm) || page.draft.cites(x.statement);
-                let has_y = page.draft.value(&y.raw_norm) || page.draft.cites(y.statement);
+                let has_x = page.draft.covers_raw(&x.raw_norm) || page.draft.cites(x.statement);
+                let has_y = page.draft.covers_raw(&y.raw_norm) || page.draft.cites(y.statement);
                 let covered = has_x && has_y;
                 let partial_hit = has_x != has_y;
                 let mx = (x.interval.lo + x.interval.hi) * 0.5;
@@ -986,7 +1181,13 @@ fn basis_and_scope_splits(s: &State, a: &Analysis<'_>, page: &mut Page) {
 
 /// Surface uncovered single-origin copy floods from `a.slot_pressure` even when
 /// no balance-law world contradiction exists.
-fn copy_flood_lines(s: &State, a: &Analysis<'_>, who_says_it: &[Attribution], page: &mut Page) {
+fn copy_flood_lines(
+    s: &State,
+    a: &Analysis<'_>,
+    who_says_it: &[Attribution],
+    page: &mut Page,
+    engaged: bool,
+) {
     let existing: BTreeSet<&str> = who_says_it
         .iter()
         .map(|r| r.slot.rsplit_once(" [").map_or(r.slot.as_str(), |(n, _)| n))
@@ -1001,6 +1202,12 @@ fn copy_flood_lines(s: &State, a: &Analysis<'_>, who_says_it: &[Attribution], pa
             "shared origin",
             "copy flood",
             "not independent",
+            "same source",
+            "shared source",
+            "single source",
+            "same table",
+            "reprinted",
+            "duplicate source",
         ],
     );
     let mut emitted = 0usize;
@@ -1017,6 +1224,13 @@ fn copy_flood_lines(s: &State, a: &Analysis<'_>, who_says_it: &[Attribution], pa
                     .and_then(|mid| s.measurements.get(mid))
                     .map(|m| m.raw.trim().to_owned())
                     .unwrap_or_else(|| amount(group.value));
+                if engaged
+                    && sp.values.len() < 2
+                    && !page.draft.covers_raw(&raw_val)
+                    && !group.statements.iter().any(|id| page.draft.cites(id))
+                {
+                    continue;
+                }
                 let cite = group
                     .statements
                     .first()
@@ -1811,6 +2025,116 @@ fn audit_draft(
     findings
 }
 
+fn draft_engages_vault(s: &State, a: &Analysis<'_>, page: &Page, has_complement: bool) -> bool {
+    if !has_complement || page.draft.raw.is_empty() {
+        return false;
+    }
+    if page.covered > 0 {
+        return true;
+    }
+    for (slot, readings) in &a.index.slots {
+        let name = s.display_entity_name(&slot.entity);
+        if name_key(name).len() >= 3 && page.draft.mentions(name) {
+            return true;
+        }
+        for r in readings {
+            if page.draft.cites(&r.m.statement) || page.draft.covers_raw(r.m.raw.trim()) {
+                return true;
+            }
+        }
+    }
+    s.statements.keys().any(|id| page.draft.cites(id))
+}
+
+fn coupled_kernel_lines(
+    s: &State,
+    prog: &program::WorldProgram,
+    world_stmts: &BTreeSet<StatementId>,
+    page: &mut Page,
+) {
+    let Ok(report) = crate::kernel::bridge::solve_world(s, prog, "") else {
+        return;
+    };
+    let mut emitted = 0usize;
+    for comp in &report.components {
+        if emitted >= 2 {
+            break;
+        }
+        if comp.farkas.proof_verified
+            && matches!(comp.farkas.status.as_str(), "repaired" | "irreparable")
+        {
+            let origins: Vec<&str> = comp
+                .origin_mus
+                .as_ref()
+                .filter(|m| m.proof_verified)
+                .map(|m| m.minimal_origins.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            let covered_by_worlds = !comp.farkas.farkas_dual.is_empty()
+                && comp.farkas.farkas_dual.iter().all(|d| {
+                    !d.origins.is_empty()
+                        && d.origins
+                            .iter()
+                            .all(|o| world_stmts.iter().any(|id| id.as_str() == o))
+                });
+            if covered_by_worlds {
+                continue;
+            }
+            let vars = comp
+                .variables
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let orig_tag = if origins.is_empty() {
+                String::new()
+            } else {
+                format!(" (minimal origins: {})", origins.join(", "))
+            };
+            let covered = !comp.variables.is_empty()
+                && comp
+                    .variables
+                    .iter()
+                    .take(2)
+                    .all(|v| page.draft.mentions(subject(v)))
+                && comp
+                    .farkas
+                    .l1_cost
+                    .as_deref()
+                    .is_some_and(|c| page.draft.covers_raw(c));
+            let line = format!(
+                "Coupled conflict — {} across {vars}{orig_tag}.",
+                comp.farkas.status
+            );
+            page.add(DECISION, 1, line, covered);
+            emitted += 1;
+        } else if let Some(h1) = comp
+            .sheaf_h1
+            .as_ref()
+            .filter(|h| h.proof_verified && h.obstruction.is_some())
+        {
+            let vars = comp
+                .variables
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let obs = h1.obstruction.as_deref().unwrap_or("cycle mismatch");
+            let covered = !comp.variables.is_empty()
+                && comp
+                    .variables
+                    .iter()
+                    .take(2)
+                    .all(|v| page.draft.mentions(subject(v)))
+                && page.draft.covers_raw(obs);
+            let line = format!("Ratio-cycle obstruction — {vars}: holonomy {obs}.");
+            page.add(DECISION, 1, line, covered);
+            emitted += 1;
+        }
+    }
+}
+
 fn assemble(
     s: &State,
     a: &Analysis<'_>,
@@ -1834,6 +2158,7 @@ fn assemble(
         }
     }
     let who_says_it = provenance(s, a, &worlds, &checks, &mut page);
+    let engaged = draft_engages_vault(s, a, &page, req.complement.is_some());
     let draft_audit = req
         .complement
         .map(|raw| audit_draft(s, a, &worlds, &who_says_it, raw))
@@ -1843,7 +2168,7 @@ fn assemble(
     }
     gauge_conflict_lines(a, &worlds, &mut page);
     basis_and_scope_splits(s, a, &mut page);
-    copy_flood_lines(s, a, &who_says_it, &mut page);
+    copy_flood_lines(s, a, &who_says_it, &mut page, engaged);
     // Lazy Tier-A exact parallax & WorldProgram tipping points (zero-JEPA, pure exact).
     // Only emit when conflicts or a draft exist (H9: clean balanced vaults add no tension)
     // and skip single-slot vaults without laws so H8 100-doc latency stays untouched.
@@ -1859,6 +2184,9 @@ fn assemble(
             }
         }
         let prog = program::from_analysis(s, req.scope, a, &report);
+        if engaged && worlds.is_empty() {
+            coupled_kernel_lines(s, &prog, &world_stmts, &mut page);
+        }
         let pred = predict::from_analysis(s, req.scope, a, &prog, false);
         let mut tier_a: Vec<_> = pred
             .tier_a
@@ -1880,8 +2208,8 @@ fn assemble(
             let obs = amount(surp.observed);
             let exp = amount(surp.predicted);
             let covered = page.draft.cites(&surp.statement)
-                && page.draft.value(&obs)
-                && page.draft.value(&exp);
+                && page.draft.covers_raw(&obs)
+                && page.draft.covers_raw(&exp);
             let line = format!(
                 "Parallax — {} ({}): observed {obs} vs exact predicted {exp} via {} [{}].",
                 surp.measurement, surp.period, surp.channel, surp.statement
@@ -1899,34 +2227,57 @@ fn assemble(
                     .names
                     .get(&tp.variable)
                     .map_or("variable", String::as_str);
+                let unit = prog
+                    .trusted_assumptions
+                    .cost_0
+                    .iter()
+                    .find(|l| l.var == tp.variable)
+                    .map(|l| l.unit.as_str())
+                    .unwrap_or("");
+                if engaged && (unit.is_empty() || tp.statements.is_empty()) {
+                    continue;
+                }
+                let unit_suffix = if unit.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {unit}")
+                };
+                let cite = tp
+                    .statements
+                    .first()
+                    .map(|id| format!(" [{id}]"))
+                    .unwrap_or_default();
                 let level = number(tp.level);
                 let inc = number(tp.increment);
-                let covered = page.draft.mentions(name) && page.draft.value(&level);
-                let line =
-                    format!("Tipping point — {name} crosses constraint at {level} (delta {inc}).");
+                let covered = page.draft.mentions(name) && page.draft.covers_raw(&level);
+                let line = format!(
+                    "Tipping point — {name} crosses constraint at {level}{unit_suffix} (delta {inc}{unit_suffix}){cite}."
+                );
                 page.add(NEXT, 3, line, covered);
             }
         }
     }
-    gate_lines(s, req.scope, &mut page, &report);
-    radar_lines(s, &mut page, &report.radar);
-    if let Some(target) = &near.top_target {
-        page.add(
-            NEXT,
-            5,
-            format!(
-                "{} ({} unchecked laws.)",
-                target.prompt_hint, target.laws_unlocked
-            ),
-            false,
-        );
-    }
-    for e in &expect.structural_silences {
-        if matches!(
-            e.outcome,
-            crate::expect::Outcome::Denied | crate::expect::Outcome::NotExtracted
-        ) {
-            page.add(RADAR, 6, format!("{} — {}", e.about, e.detail), false);
+    gate_lines(s, req.scope, &mut page, &report, engaged);
+    if !engaged {
+        radar_lines(s, &mut page, &report.radar);
+        if let Some(target) = &near.top_target {
+            page.add(
+                NEXT,
+                5,
+                format!(
+                    "{} ({} unchecked laws.)",
+                    target.prompt_hint, target.laws_unlocked
+                ),
+                false,
+            );
+        }
+        for e in &expect.structural_silences {
+            if matches!(
+                e.outcome,
+                crate::expect::Outcome::Denied | crate::expect::Outcome::NotExtracted
+            ) {
+                page.add(RADAR, 6, format!("{} — {}", e.about, e.detail), false);
+            }
         }
     }
     for c in &expect.commitments {

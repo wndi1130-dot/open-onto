@@ -685,6 +685,156 @@ impl State {
             })
             .unwrap_or(id.as_str())
     }
+
+    /// D2 Core bitemporal replay: materialize the exact state known at transaction
+    /// time `known_at` and valid at world time `valid_at`.
+    ///
+    /// Invariants:
+    /// - Strictly complete batches with `batch.at <= known_at` are replayed (zero future leakage).
+    /// - Reordering or mutating batches after `known_at` produces a byte-identical state.
+    /// - `Supersede` records are active at `(known_at, valid_at)` iff their effective
+    ///   timestamp (`effective.to_start_ts()`, else `new.valid_from.to_start_ts()`, else `rec.at`)
+    ///   is `<= valid_at`, with later `withdrawn: true` records for the same `(old, new)`
+    ///   recorded at `<= known_at` restoring the superseded statement.
+    /// - Statements (and their measurements) whose `valid_from` begins strictly after
+    ///   `valid_at` are excluded from the `valid_at` snapshot.
+    pub fn at(batches: &[Batch], known_at: Ts, valid_at: Ts) -> Result<Self, ApplyError> {
+        let mut st = Self::default();
+        for batch in batches {
+            if batch.at <= known_at {
+                apply(&mut st, batch)?;
+            }
+        }
+        // Resolve supersessions active at `(known_at, valid_at)`.
+        let new_valid_starts: BTreeMap<StatementId, Ts> = st
+            .statements
+            .iter()
+            .filter_map(|(id, stmt)| {
+                stmt.valid_from
+                    .as_ref()
+                    .and_then(PartialDate::to_start_ts)
+                    .map(|ts| (id.clone(), ts))
+            })
+            .collect();
+        for history in st.supersedes.values_mut() {
+            history.retain(|rec| {
+                if rec.withdrawn && rec.effective.is_none() {
+                    return true;
+                }
+                let eff = rec
+                    .effective
+                    .as_ref()
+                    .and_then(PartialDate::to_start_ts)
+                    .or_else(|| {
+                        rec.new
+                            .as_ref()
+                            .and_then(|nid| new_valid_starts.get(nid).copied())
+                    })
+                    .unwrap_or(rec.at);
+                eff <= valid_at
+            });
+        }
+        st.supersedes.retain(|_, h| !h.is_empty());
+
+        // Exclude statements (and measurements backed by them) whose validity starts after `valid_at`.
+        let future_stmts: BTreeSet<StatementId> = st
+            .statements
+            .iter()
+            .filter_map(|(id, stmt)| {
+                stmt.valid_from
+                    .as_ref()
+                    .and_then(PartialDate::to_start_ts)
+                    .filter(|&start| start > valid_at)
+                    .map(|_| id.clone())
+            })
+            .collect();
+        if !future_stmts.is_empty() {
+            st.statements.retain(|id, _| !future_stmts.contains(id));
+            st.measurements
+                .retain(|_, m| !future_stmts.contains(&m.statement));
+            st.links.retain(|_, l| !future_stmts.contains(&l.statement));
+            st.hyperlinks
+                .retain(|_, h| !future_stmts.contains(&h.statement));
+            st.laws.retain(|id, _| !future_stmts.contains(id));
+            st.frames.retain(|id, _| !future_stmts.contains(id));
+            st.conflicts
+                .retain(|(a, b), _| !future_stmts.contains(a) && !future_stmts.contains(b));
+        }
+        Ok(st)
+    }
+}
+
+/// D2 Core temporal kind separating point-in-time stocks from integral flows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemporalKind {
+    StockPoint(Ts),
+    FlowInterval { from: Ts, to: Ts },
+}
+
+/// Query window against which a measurement's temporal kind is checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemporalQuery {
+    Point(Ts),
+    Interval { from: Ts, to: Ts },
+}
+
+/// Classify a measurement's grounded temporal support into `StockPoint` vs `FlowInterval`.
+pub fn temporal_kind(m: &Measurement) -> Option<TemporalKind> {
+    match &m.kind {
+        QuantityKind::Stock { at } | QuantityKind::Intensive { at, .. } => {
+            at.as_ref()?.to_end_ts().map(TemporalKind::StockPoint)
+        }
+        QuantityKind::Flow { from, to } => {
+            let lo = from.as_ref()?.to_start_ts()?;
+            let hi = to.as_ref()?.to_end_ts()?;
+            (lo <= hi).then_some(TemporalKind::FlowInterval { from: lo, to: hi })
+        }
+    }
+}
+
+/// Enforce `StockPoint` vs `FlowInterval` temporal discipline:
+/// - A `StockPoint(t)` answers point-as-of queries `Point(v)` iff `t <= v` and is never
+///   treated as an interval flow integral.
+/// - A `FlowInterval { from, to }` answers `Interval { from: q_from, to: q_to }` iff the
+///   intervals match exactly, and explicitly refuses slicing across any proper sub-interval
+///   or interior point without a licensed additive partition bridge.
+pub fn check_temporal_query(m: &Measurement, query: TemporalQuery) -> Result<bool, &'static str> {
+    let Some(kind) = temporal_kind(m) else {
+        return Ok(false);
+    };
+    match (kind, query) {
+        (TemporalKind::StockPoint(t), TemporalQuery::Point(v)) => Ok(t <= v),
+        (TemporalKind::StockPoint(_), TemporalQuery::Interval { .. }) => {
+            Err("stock point cannot be evaluated as a flow interval")
+        }
+        (TemporalKind::FlowInterval { from, to }, TemporalQuery::Point(v)) => {
+            if v >= from && v <= to {
+                Err("flow interval cannot be sliced to a point instant without a partition")
+            } else {
+                Ok(false)
+            }
+        }
+        (
+            TemporalKind::FlowInterval { from, to },
+            TemporalQuery::Interval {
+                from: q_from,
+                to: q_to,
+            },
+        ) => {
+            if q_from > q_to {
+                return Err("invalid query interval");
+            }
+            if from == q_from && to == q_to {
+                Ok(true)
+            } else if q_from >= from && q_to <= to {
+                Err(
+                    "flow interval cannot be sliced across a proper sub-interval without a partition",
+                )
+            } else {
+                Ok(false)
+            }
+        }
+    }
 }
 
 fn source_ts(src: &Source, mode: TimeMode) -> Ts {
