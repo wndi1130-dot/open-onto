@@ -2,6 +2,9 @@
 //! min-plus means <=. Each arc retains its document and input position.
 use crate::kernel::{Checked, Rat, Stop, graph_alg::tarjan, lin::Budget, rat::require};
 
+pub mod parametric;
+pub use parametric::*;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Semiring {
     MaxPlus,

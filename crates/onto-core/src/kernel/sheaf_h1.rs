@@ -5,8 +5,10 @@ use crate::kernel::{
     rat::require,
 };
 mod certificate;
+pub mod coprime;
 mod graph;
 pub use certificate::*;
+pub use coprime::*;
 pub use graph::*;
 
 /// The dimensions are explicit even when a block has zero rows.

@@ -8,7 +8,7 @@ use crate::{
         Answer, Checked, Rat, Stop,
         dm_decomp::Bipartite,
         farkas_repair::{Cardinality, Constraint as FarkasConstraint, Optimum, Problem},
-        lin::Budget,
+        lin::{Budget, RequestMeter},
         origin_mus::{self, Conflict as MusConflict, Relation, Row as MusRow, System, Why},
         sheaf_h1::{Edge as SheafEdge, Graph as SheafGraph, Kind as SheafKind},
         tropical::{Arc as TropArc, Constraint as TropBound, Extremum, Semiring, TropicalGraph},
@@ -19,6 +19,9 @@ use crate::{
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+
+mod frontier;
+pub use frontier::{AmGmReport, CoprimeReport, DiagnosticOrigin, ParametricTropicalReport};
 
 const MAX_FARKAS_VARS: usize = 128;
 const MAX_FARKAS_ROWS: usize = 128;
@@ -141,6 +144,8 @@ pub struct ComponentReport {
     pub sheaf_h1: Option<SheafH1Report>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tropical: Option<TropicalReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parametric_tropical: Option<ParametricTropicalReport>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -151,11 +156,18 @@ pub struct KernelWorldReport {
     pub all_proofs_verified: bool,
     pub dm_decomp: DmSummary,
     pub components: Vec<ComponentReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amgm: Option<AmGmReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coprime: Option<CoprimeReport>,
     pub skipped_nonlinear_rules: usize,
     pub skipped_unresolved_guards: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub limitations: Vec<String>,
 }
+
+/// The v5.2 name remains the return type of `solve_world`.
+pub type WorldSolveReport = KernelWorldReport;
 
 struct LinearRow {
     rule_index: Option<usize>,
@@ -622,10 +634,28 @@ fn collect_linear_system(state: &State, program: &WorldProgram) -> Result<Collec
     })
 }
 
+/// Preserve the old per-pass cap while also accounting for the work in
+/// the shared request. A refused pass still pays for its completed steps.
+fn legacy_pass<T>(
+    meter: &mut RequestMeter,
+    replay: bool,
+    run: impl FnOnce(&mut Budget) -> Checked<T>,
+) -> Checked<T> {
+    meter.with_budget(replay, |remaining| {
+        let cap = Budget::default();
+        let initial = remaining.steps.min(cap.steps);
+        let mut pass = Budget::new(initial, remaining.cells.min(cap.cells));
+        let result = run(&mut pass);
+        remaining.steps -= initial - pass.steps;
+        result
+    })
+}
+
 fn run_dm(
     var_names: &[String],
     rows: &[LinearRow],
     observed_interval_cols: &BTreeSet<usize>,
+    meter: &mut RequestMeter,
 ) -> Result<DmSummary, String> {
     let mut patterns: Vec<Vec<usize>> = rows
         .iter()
@@ -642,8 +672,7 @@ fn run_dm(
     let obs_iv_count = observed_interval_cols.len();
     let bip = Bipartite::new(var_names.len(), patterns)
         .map_err(|e| format!("dm_decomp build failed: {e}"))?;
-    let mut b_solve = Budget::default();
-    let dm = match bip.decompose(&mut b_solve) {
+    let dm = match legacy_pass(meter, false, |b| bip.decompose(b)) {
         Ok(d) => d,
         Err(Stop::Limit | Stop::Overflow) => {
             return Ok(DmSummary {
@@ -666,8 +695,7 @@ fn run_dm(
         }
         Err(e) => return Err(format!("dm_decomp solve failed: {e}")),
     };
-    let mut b_verify = Budget::default();
-    bip.verify(&dm, &mut b_verify)
+    legacy_pass(meter, true, |b| bip.verify(&dm, b))
         .map_err(|e| format!("dm_decomp verification failed: {e}"))?;
 
     let simultaneous_blocks = dm.well.iter().filter(|blk| blk.equations.len() > 1).count();
@@ -831,8 +859,12 @@ fn solve_component_farkas(
     c_rows: &[usize],
     all_rows: &[LinearRow],
     local_col: &BTreeMap<usize, usize>,
+    meter: &mut RequestMeter,
 ) -> Result<(FarkasReport, bool), String> {
-    if try_singleton_consistent(c_vars, c_rows, all_rows) {
+    if c_vars.len() == 1
+        && meter.charge_search(c_rows.len() as u64).is_ok()
+        && try_singleton_consistent(c_vars, c_rows, all_rows)
+    {
         return Ok((
             FarkasReport {
                 status: "consistent".into(),
@@ -881,8 +913,7 @@ fn solve_component_farkas(
         variables: nv,
         rows: f_rows,
     };
-    let mut b_l1 = Budget::default();
-    let opt = match prob.minimum_l1(&mut b_l1) {
+    let opt = match legacy_pass(meter, false, |b| prob.minimum_l1(b)) {
         Ok(o) => o,
         Err(Stop::Limit | Stop::Overflow) => {
             return Ok((
@@ -900,8 +931,7 @@ fn solve_component_farkas(
         }
         Err(e) => return Err(format!("farkas_repair solve failed: {e}")),
     };
-    let mut b_ver = Budget::default();
-    prob.verify_l1(&opt, &mut b_ver)
+    legacy_pass(meter, true, |b| prob.verify_l1(&opt, b))
         .map_err(|e| format!("farkas_repair verification failed: {e}"))?;
 
     match opt {
@@ -940,13 +970,11 @@ fn solve_component_farkas(
                 })
                 .collect();
 
-            let mut b_card = Budget::default();
-            let (min_card, min_card_rows) = match prob
-                .minimum_cardinality(CARDINALITY_MAX_NODES, &mut b_card)
-            {
+            let (min_card, min_card_rows) = match legacy_pass(meter, false, |b| {
+                prob.minimum_cardinality(CARDINALITY_MAX_NODES, b)
+            }) {
                 Ok(card) => {
-                    let mut b_cver = Budget::default();
-                    prob.verify_cardinality(&card, &mut b_cver)
+                    legacy_pass(meter, true, |b| prob.verify_cardinality(&card, b))
                         .map_err(|e| format!("cardinality verification failed: {e}"))?;
                     match card {
                         Cardinality::Minimum(ms) => (
@@ -1018,6 +1046,7 @@ fn solve_component_mus(
     c_rows: &[usize],
     all_rows: &[LinearRow],
     local_col: &BTreeMap<usize, usize>,
+    meter: &mut RequestMeter,
 ) -> Result<OriginMusReport, String> {
     if c_vars.len() > MAX_MUS_VARS || c_rows.len() > MAX_MUS_ROWS {
         return Ok(OriginMusReport {
@@ -1099,8 +1128,7 @@ fn solve_component_mus(
         why,
         rows: mus_rows,
     };
-    let mut b_solve = Budget::default();
-    let ans = sys.core(&mut b_solve);
+    let ans = legacy_pass(meter, false, |b| Ok(sys.core(b))).unwrap_or_else(Answer::Unknown);
     if let Answer::Unknown(stop) = ans {
         return Ok(OriginMusReport {
             status: format!("unknown:{stop:?}"),
@@ -1110,8 +1138,7 @@ fn solve_component_mus(
             proof_verified: false,
         });
     }
-    let mut b_ver = Budget::default();
-    sys.verify(&ans, &mut b_ver)
+    legacy_pass(meter, true, |b| sys.verify(&ans, b))
         .map_err(|e| format!("origin_mus verification failed: {e}"))?;
 
     let map_dual = |dual: &origin_mus::Dual| -> Vec<DualEntry> {
@@ -1169,6 +1196,7 @@ fn solve_component_sheaf(
     c_rows: &[usize],
     all_rows: &[LinearRow],
     local_col: &BTreeMap<usize, usize>,
+    meter: &mut RequestMeter,
 ) -> Result<Option<(SheafH1Report, bool)>, String> {
     let mut edges = Vec::new();
     let mut edge_row_ids = Vec::new();
@@ -1238,9 +1266,11 @@ fn solve_component_sheaf(
         vertices,
         edges,
     };
-    let mut b_solve = Budget::default();
-    match graph.localize(&mut b_solve) {
+    match legacy_pass(meter, false, |b| Ok(graph.localize(b))).unwrap_or_else(Answer::Unknown) {
         Answer::Proved(sec) => {
+            meter
+                .charge_replay(graph.edges.len() as u64)
+                .map_err(|e| format!("sheaf section verification failed: {e}"))?;
             if sec.values.len() != graph.vertices {
                 return Err("sheaf section length mismatch".into());
             }
@@ -1274,13 +1304,9 @@ fn solve_component_sheaf(
             )))
         }
         Answer::Refuted(conf) => {
-            let mut b_ver = Budget::default();
-            graph
-                .verify_cycle(&conf.cycle, &mut b_ver)
+            legacy_pass(meter, true, |b| graph.verify_cycle(&conf.cycle, b))
                 .map_err(|e| format!("sheaf cycle verification failed: {e}"))?;
-            let mut b_dual = Budget::default();
-            graph
-                .additive_dual(&conf.cycle, &mut b_dual)
+            legacy_pass(meter, true, |b| graph.additive_dual(&conf.cycle, b))
                 .map_err(|e| format!("sheaf dual verification failed: {e}"))?;
             let cycle_edges: Vec<usize> = conf
                 .cycle
@@ -1343,6 +1369,8 @@ fn solve_component_tropical(
     c_rows: &[usize],
     all_rows: &[LinearRow],
     local_col: &BTreeMap<usize, usize>,
+    meter: &mut RequestMeter,
+    inspect_projection: impl FnOnce(&TropicalGraph, &[usize], usize, &mut RequestMeter),
 ) -> Result<Option<TropicalReport>, String> {
     let has_ineq = c_rows
         .iter()
@@ -1371,11 +1399,15 @@ fn solve_component_tropical(
 
     let mut arcs = Vec::new();
     let mut bounds = Vec::new();
+    let mut arc_rows = Vec::new();
+    let mut bound_rows = Vec::new();
     let mut dropped_rows = 0usize;
 
     for &ri in c_rows {
         let r = &all_rows[ri];
         let doc = doc_id(&r.origins);
+        let old_arcs = arcs.len();
+        let old_bounds = bounds.len();
         match (r.relation, r.terms.as_slice()) {
             // c0 * x + c1 * y <= rhs with c0 + c1 == 0, c0 != 0
             (Relation::AtMost, &[(v0, c0), (v1, c1)])
@@ -1467,6 +1499,8 @@ fn solve_component_tropical(
                 dropped_rows += 1;
             }
         }
+        arc_rows.extend(std::iter::repeat_n(ri, arcs.len() - old_arcs));
+        bound_rows.extend(std::iter::repeat_n(ri, bounds.len() - old_bounds));
     }
     if arcs.is_empty() && bounds.len() < 2 {
         return Ok(None);
@@ -1477,8 +1511,9 @@ fn solve_component_tropical(
         vertices: c_vars.len(),
         arcs,
     };
-    let mut b_build = Budget::default();
-    let lifted = match base.with_bounds(Semiring::MinPlus, &bounds, &mut b_build) {
+    let lifted = match legacy_pass(meter, false, |b| {
+        base.with_bounds(Semiring::MinPlus, &bounds, b)
+    }) {
         Ok(g) => g,
         Err(Stop::Limit | Stop::Overflow) => {
             return Ok(Some(TropicalReport {
@@ -1495,8 +1530,7 @@ fn solve_component_tropical(
         }
         Err(e) => return Err(format!("tropical lift failed: {e}")),
     };
-    let mut b_solve = Budget::default();
-    let analysis = match lifted.analyze(Semiring::MinPlus, &mut b_solve) {
+    let analysis = match legacy_pass(meter, false, |b| lifted.analyze(Semiring::MinPlus, b)) {
         Ok(a) => a,
         Err(Stop::Limit | Stop::Overflow) => {
             return Ok(Some(TropicalReport {
@@ -1513,10 +1547,15 @@ fn solve_component_tropical(
         }
         Err(e) => return Err(format!("tropical solve failed: {e}")),
     };
-    let mut b_ver = Budget::default();
-    lifted
-        .verify(Semiring::MinPlus, &analysis, &mut b_ver)
-        .map_err(|e| format!("tropical verification failed: {e}"))?;
+    legacy_pass(meter, true, |b| {
+        lifted.verify(Semiring::MinPlus, &analysis, b)
+    })
+    .map_err(|e| format!("tropical verification failed: {e}"))?;
+
+    // with_bounds appends the lifted bounds after the original arcs. Keep
+    // the exact source row even when different rules share a document.
+    arc_rows.extend(bound_rows);
+    inspect_projection(&lifted, &arc_rows, dropped_rows, meter);
 
     let infeasible = analysis.infeasible();
     let (critical_mean, critical_total, cycle_origins) = match &analysis.extremum {
@@ -1562,10 +1601,35 @@ fn solve_component_tropical(
     }))
 }
 
+fn diagnostic<T>(
+    name: &str,
+    result: Checked<Option<T>>,
+    limitations: &mut Vec<String>,
+) -> Option<T> {
+    match result {
+        Ok(value) => value,
+        Err(e) => {
+            limitations.push(format!("{name} diagnostic unavailable ({e})"));
+            None
+        }
+    }
+}
+
 pub fn solve_world(
     state: &State,
     program: &WorldProgram,
     snapshot: &str,
+) -> Result<KernelWorldReport, String> {
+    solve_world_metered(state, program, snapshot, &mut RequestMeter::default())
+}
+
+/// All coupled searches and replays share the caller's remaining allowance.
+/// Exhaustion cannot turn a partial linear solve into a proof.
+pub fn solve_world_metered(
+    state: &State,
+    program: &WorldProgram,
+    snapshot: &str,
+    meter: &mut RequestMeter,
 ) -> Result<KernelWorldReport, String> {
     let CollectedSystem {
         var_names,
@@ -1574,8 +1638,9 @@ pub fn solve_world(
         skipped_nonlinear,
         skipped_unresolved_guards,
     } = collect_linear_system(state, program)?;
-    let dm = run_dm(&var_names, &rows, &observed_interval_cols)?;
+    let dm = run_dm(&var_names, &rows, &observed_interval_cols, meter)?;
     let comps = connected_components(var_names.len(), &rows);
+    let mut limitations = program.limitations.clone();
 
     let mut comp_reports = Vec::with_capacity(comps.len());
     let mut has_irreparable = false;
@@ -1596,7 +1661,7 @@ pub fn solve_world(
         let ineqs = c_rows.len() - eqs;
 
         let (farkas, conflict_detected) =
-            solve_component_farkas(&c_vars, &c_rows, &rows, &local_col)?;
+            solve_component_farkas(&c_vars, &c_rows, &rows, &local_col, meter)?;
         if !farkas.proof_verified {
             all_verified = false;
             has_partial = true;
@@ -1608,7 +1673,7 @@ pub fn solve_world(
         }
 
         let origin_mus = if conflict_detected {
-            let mus = solve_component_mus(&c_vars, &c_rows, &rows, &local_col)?;
+            let mus = solve_component_mus(&c_vars, &c_rows, &rows, &local_col, meter)?;
             if !mus.proof_verified {
                 all_verified = false;
                 has_partial = true;
@@ -1618,7 +1683,7 @@ pub fn solve_world(
             None
         };
 
-        let sheaf_h1 = match solve_component_sheaf(&c_vars, &c_rows, &rows, &local_col)? {
+        let sheaf_h1 = match solve_component_sheaf(&c_vars, &c_rows, &rows, &local_col, meter)? {
             Some((sh, non_editable_obstruction)) => {
                 if !sh.proof_verified {
                     all_verified = false;
@@ -1636,7 +1701,21 @@ pub fn solve_world(
             None => None,
         };
 
-        let tropical = solve_component_tropical(&c_vars, &c_rows, &rows, &local_col)?;
+        let mut parametric_tropical = None;
+        let tropical = solve_component_tropical(
+            &c_vars,
+            &c_rows,
+            &rows,
+            &local_col,
+            meter,
+            |graph, row_ids, dropped, meter| {
+                parametric_tropical = diagnostic(
+                    "parametric_tropical",
+                    frontier::parametric(graph, row_ids, &rows, dropped, program, meter),
+                    &mut limitations,
+                );
+            },
+        )?;
         if let Some(tr) = &tropical {
             if !tr.proof_verified {
                 all_verified = false;
@@ -1657,10 +1736,24 @@ pub fn solve_world(
             origin_mus,
             sheaf_h1,
             tropical,
+            parametric_tropical,
         });
     }
 
-    let mut limitations = program.limitations.clone();
+    // Product and quotient rules may connect distinct linear components.
+    // Their verified cuts therefore belong to the world, not one component.
+    let (amgm, coprime) = if skipped_nonlinear > 0 {
+        (
+            diagnostic("amgm", frontier::amgm(program, meter), &mut limitations),
+            diagnostic(
+                "coprime",
+                frontier::coprime(program, meter),
+                &mut limitations,
+            ),
+        )
+    } else {
+        (None, None)
+    };
     if skipped_nonlinear > 0 {
         has_partial = true;
         limitations.push(format!(
@@ -1694,6 +1787,8 @@ pub fn solve_world(
         all_proofs_verified: all_verified,
         dm_decomp: dm,
         components: comp_reports,
+        amgm,
+        coprime,
         skipped_nonlinear_rules: skipped_nonlinear,
         skipped_unresolved_guards,
         limitations,
